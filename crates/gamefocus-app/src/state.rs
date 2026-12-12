@@ -10,6 +10,7 @@ use gamefocus_core::services::config::ConfigService;
 use gamefocus_core::services::cpu_topology::CpuTopologyInfo;
 use gamefocus_core::services::discord_games::{DiscordDatabaseStats, DiscordGamesService};
 use gamefocus_core::services::discovery::{GameBarRegistryWatcher, GameDiscoveryService};
+use gamefocus_core::services::foreground_hook::ForegroundHookService;
 use gamefocus_core::services::gpu_preference::GpuPreferenceService;
 use gamefocus_core::services::monitor::GameMonitorService;
 use gamefocus_core::services::power_plan::PowerPlanInfo;
@@ -54,6 +55,7 @@ pub struct AppState {
     pub is_elevated: bool,
     pub _single_instance: Mutex<Option<SingleInstanceGuard>>,
     pub _game_bar_watcher: Mutex<Option<GameBarRegistryWatcher>>,
+    pub _foreground_hook: Mutex<Option<ForegroundHookService>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -211,6 +213,9 @@ pub fn shutdown_application_cleanly(app: &AppHandle) {
         *guard = None;
     }
     if let Ok(mut guard) = state._game_bar_watcher.lock() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = state._foreground_hook.lock() {
         *guard = None;
     }
     let app_for_exit = app.clone();

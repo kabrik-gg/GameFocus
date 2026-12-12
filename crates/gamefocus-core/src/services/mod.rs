@@ -4,6 +4,8 @@ pub mod defender;
 pub mod discord_games;
 pub mod discovery;
 pub mod dnd;
+pub mod etw_telemetry;
+pub mod foreground_hook;
 pub mod gpu_preference;
 pub mod monitor;
 pub mod network_qos;

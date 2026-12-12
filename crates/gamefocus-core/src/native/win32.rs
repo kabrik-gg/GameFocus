@@ -62,6 +62,10 @@ pub const QUNS_RUNNING_D3D_FULL_SCREEN: i32 = 3;
 pub const REG_NOTIFY_CHANGE_NAME: u32 = 0x0000_0001;
 pub const REG_NOTIFY_CHANGE_LAST_SET: u32 = 0x0000_0004;
 
+pub const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+pub const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
+pub const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
+
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[repr(C)]
@@ -356,6 +360,57 @@ fn advapi_extra() -> &'static AdvapiExtraApi {
             reg_notify_change_key_value: load_proc(hmod, b"RegNotifyChangeKeyValue\0"),
         }
     })
+}
+
+struct User32ExtraApi {
+    set_win_event_hook:
+        Option<unsafe extern "system" fn(u32, u32, HMODULE, usize, u32, u32, u32) -> HANDLE>,
+    unhook_win_event: Option<unsafe extern "system" fn(HANDLE) -> i32>,
+}
+
+fn user32_extra() -> &'static User32ExtraApi {
+    static API: OnceLock<User32ExtraApi> = OnceLock::new();
+    API.get_or_init(|| unsafe {
+        let name = to_wide_null("user32.dll");
+        let hmod = LoadLibraryW(name.as_ptr());
+        User32ExtraApi {
+            set_win_event_hook: load_proc(hmod, b"SetWinEventHook\0"),
+            unhook_win_event: load_proc(hmod, b"UnhookWinEvent\0"),
+        }
+    })
+}
+
+pub unsafe fn set_win_event_hook(
+    event_min: u32,
+    event_max: u32,
+    hmod_win_event_proc: HMODULE,
+    pfn_win_event_proc: usize,
+    id_process: u32,
+    id_thread: u32,
+    dw_flags: u32,
+) -> HANDLE {
+    let Some(f) = user32_extra().set_win_event_hook else {
+        return std::ptr::null_mut();
+    };
+    f(
+        event_min,
+        event_max,
+        hmod_win_event_proc,
+        pfn_win_event_proc,
+        id_process,
+        id_thread,
+        dw_flags,
+    )
+}
+
+pub unsafe fn unhook_win_event(hook: HANDLE) -> bool {
+    if hook.is_null() {
+        return true;
+    }
+    let Some(f) = user32_extra().unhook_win_event else {
+        return false;
+    };
+    f(hook) != 0
 }
 
 unsafe fn load_proc<T: Copy>(hmod: HMODULE, name: &[u8]) -> Option<T> {

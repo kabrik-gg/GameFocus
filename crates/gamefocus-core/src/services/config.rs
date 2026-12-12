@@ -82,6 +82,8 @@ impl ConfigService {
         config.pro_balance_trigger_seconds = config.pro_balance_trigger_seconds.clamp(1, 30);
         config.standby_purge_threshold_mb = config.standby_purge_threshold_mb.clamp(256, 32768);
         config.network_throttle_limit_kbps = config.network_throttle_limit_kbps.clamp(64, 100000);
+        config.ping_spike_threshold_kbps = config.ping_spike_threshold_kbps.clamp(128, 51200);
+        config.ping_spike_trigger_seconds = config.ping_spike_trigger_seconds.clamp(1, 15);
 
         if config.global_hotkey_preset.trim().is_empty() {
             config.global_hotkey_preset = "Ctrl+Alt+G".to_string();

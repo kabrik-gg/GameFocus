@@ -12,7 +12,7 @@ use gamefocus_core::models::{
     ActiveGameInfo, AppConfig, AppRule, GameEntry, GameProfileMode, GameProfileOverride,
     GameSource, ThrottleAction,
 };
-use gamefocus_core::native::audio::get_active_audio_process_ids;
+use gamefocus_core::native::audio::{get_active_audio_process_ids, get_active_audio_sessions};
 use gamefocus_core::native::win32::{
     get_memory_priority, get_process_default_cpu_sets, reg_delete_value,
     ProcessPowerThrottlingState, ScopedHandle, BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS,
@@ -27,6 +27,11 @@ use gamefocus_core::services::discord_games::{
     parse_raw_discord_json, DiscordGameDatabase, DiscordGamesService,
 };
 use gamefocus_core::services::discovery::GameDiscoveryService;
+use gamefocus_core::services::etw_telemetry::{
+    parse_kernel_network_event, rank_stutter_suspect, EtwTelemetryBackend, EtwTickDelta,
+    FrameTimeAnalyzer, StutterSuspectInput,
+};
+use gamefocus_core::services::foreground_hook::ForegroundHookService;
 use gamefocus_core::services::gpu_preference::GpuPreferenceService;
 use gamefocus_core::services::monitor::{GameMonitorService, MonitorDependencies};
 use gamefocus_core::services::network_qos::NetworkQoSService;
@@ -53,6 +58,7 @@ struct MockProcessController {
     throttled: Mutex<HashMap<u32, ThrottleAction>>,
     throttled_cpu_sets: Mutex<HashMap<u32, Option<Vec<u32>>>>,
     suspended: Mutex<HashSet<u32>>,
+    fast_resumed: Mutex<Vec<u32>>,
     boosted: Mutex<HashSet<u32>>,
     trimmed: Mutex<HashSet<u32>>,
     restored: Mutex<Vec<u32>>,
@@ -68,6 +74,7 @@ impl MockProcessController {
             throttled: Mutex::new(HashMap::new()),
             throttled_cpu_sets: Mutex::new(HashMap::new()),
             suspended: Mutex::new(HashSet::new()),
+            fast_resumed: Mutex::new(Vec::new()),
             boosted: Mutex::new(HashSet::new()),
             trimmed: Mutex::new(HashSet::new()),
             restored: Mutex::new(Vec::new()),
@@ -159,6 +166,19 @@ impl ProcessController for MockProcessController {
     fn trim_working_set(&self, pid: u32) -> f64 {
         self.trimmed.lock().unwrap().insert(pid);
         12.5
+    }
+    fn resume_process_fast(&self, pid: u32) -> bool {
+        self.suspended.lock().unwrap().remove(&pid);
+        self.fast_resumed.lock().unwrap().push(pid);
+        true
+    }
+    fn query_process_name_by_pid(&self, pid: u32) -> Option<String> {
+        self.processes
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|p| p.pid == pid)
+            .map(|p| p.process_name.clone())
     }
     fn kill_process(&self, _pid: u32, _expected_start_time_utc: Option<DateTime<Utc>>) -> bool {
         true
@@ -255,6 +275,8 @@ fn test_rules_engine_protection_audio_per_game_profiles() {
         cpu_total_time_ms: 0.0,
         working_set_mb: 50.0,
         has_visible_window: false,
+        disk_io_bytes: 0,
+        page_fault_count: 0,
         is_playing_audio: false,
     };
     assert_eq!(
@@ -279,6 +301,8 @@ fn test_rules_engine_protection_audio_per_game_profiles() {
         cpu_total_time_ms: 0.0,
         working_set_mb: 100.0,
         has_visible_window: false,
+        disk_io_bytes: 0,
+        page_fault_count: 0,
         is_playing_audio: true,
     };
     assert_eq!(
@@ -303,6 +327,8 @@ fn test_rules_engine_protection_audio_per_game_profiles() {
         cpu_total_time_ms: 0.0,
         working_set_mb: 300.0,
         has_visible_window: true,
+        disk_io_bytes: 0,
+        page_fault_count: 0,
         is_playing_audio: false,
     };
     assert_eq!(
@@ -400,6 +426,8 @@ fn test_monitor_lifecycle_boost_suspend_trim_probalance_pause_battery_suggestion
             cpu_total_time_ms: 100.0,
             working_set_mb: 1200.0,
             has_visible_window: true,
+            disk_io_bytes: 0,
+            page_fault_count: 0,
             is_playing_audio: true,
         },
         RunningProcessSnapshot {
@@ -411,6 +439,8 @@ fn test_monitor_lifecycle_boost_suspend_trim_probalance_pause_battery_suggestion
             cpu_total_time_ms: 50.0,
             working_set_mb: 500.0,
             has_visible_window: false,
+            disk_io_bytes: 0,
+            page_fault_count: 0,
             is_playing_audio: false,
         },
         RunningProcessSnapshot {
@@ -422,6 +452,8 @@ fn test_monitor_lifecycle_boost_suspend_trim_probalance_pause_battery_suggestion
             cpu_total_time_ms: 10.0,
             working_set_mb: 30.0,
             has_visible_window: false,
+            disk_io_bytes: 0,
+            page_fault_count: 0,
             is_playing_audio: false,
         },
     ];
@@ -455,6 +487,8 @@ fn test_monitor_lifecycle_boost_suspend_trim_probalance_pause_battery_suggestion
         cpu_total_time_ms: 0.0,
         working_set_mb: 200.0,
         has_visible_window: false,
+        disk_io_bytes: 0,
+        page_fault_count: 0,
         is_playing_audio: false,
     }];
     let _ = svc.run_single_tick(); // baseline CPU sample
@@ -759,6 +793,10 @@ fn test_live_system_services_smoke() {
 
     let _on_battery = PowerStatusService.is_on_battery();
     let _audio = get_active_audio_process_ids();
+    let audio_snap = get_active_audio_sessions();
+    assert!(audio_snap.all_pids().len() >= audio_snap.render_pids.len());
+    let fg_hook = ForegroundHookService::start(|_| {});
+    drop(fg_hook);
     let plans = PowerPlanService.get_available_plans();
     assert!(!plans.is_empty());
     let topo = CpuTopologyService.detect();
@@ -897,6 +935,8 @@ fn test_discord_database_parse_cache_and_match() {
         cpu_total_time_ms: 10.0,
         working_set_mb: 1500.0,
         has_visible_window: true,
+        disk_io_bytes: 0,
+        page_fault_count: 0,
         is_playing_audio: true,
     }];
     let snap_on = monitor.run_single_tick();
@@ -948,6 +988,8 @@ fn test_d3d_fullscreen_auto_activation() {
         cpu_total_time_ms: 20.0,
         working_set_mb: 900.0,
         has_visible_window: true,
+        disk_io_bytes: 0,
+        page_fault_count: 0,
         is_playing_audio: true,
     }];
     *mock.fg_window.lock().unwrap() = Some(ForegroundWindowInfo {
@@ -1112,6 +1154,8 @@ fn test_background_cpu_sets_applied_and_game_and_anticheats_untouched() {
             cpu_total_time_ms: 0.0,
             working_set_mb: 2500.0,
             has_visible_window: true,
+            disk_io_bytes: 0,
+            page_fault_count: 0,
             is_playing_audio: true,
         },
         RunningProcessSnapshot {
@@ -1123,6 +1167,8 @@ fn test_background_cpu_sets_applied_and_game_and_anticheats_untouched() {
             cpu_total_time_ms: 0.0,
             working_set_mb: 600.0,
             has_visible_window: false,
+            disk_io_bytes: 0,
+            page_fault_count: 0,
             is_playing_audio: false,
         },
         RunningProcessSnapshot {
@@ -1134,6 +1180,8 @@ fn test_background_cpu_sets_applied_and_game_and_anticheats_untouched() {
             cpu_total_time_ms: 0.0,
             working_set_mb: 40.0,
             has_visible_window: false,
+            disk_io_bytes: 0,
+            page_fault_count: 0,
             is_playing_audio: false,
         },
         RunningProcessSnapshot {
@@ -1145,6 +1193,8 @@ fn test_background_cpu_sets_applied_and_game_and_anticheats_untouched() {
             cpu_total_time_ms: 0.0,
             working_set_mb: 20.0,
             has_visible_window: false,
+            disk_io_bytes: 0,
+            page_fault_count: 0,
             is_playing_audio: false,
         },
         RunningProcessSnapshot {
@@ -1156,6 +1206,8 @@ fn test_background_cpu_sets_applied_and_game_and_anticheats_untouched() {
             cpu_total_time_ms: 0.0,
             working_set_mb: 35.0,
             has_visible_window: false,
+            disk_io_bytes: 0,
+            page_fault_count: 0,
             is_playing_audio: false,
         },
         RunningProcessSnapshot {
@@ -1167,6 +1219,8 @@ fn test_background_cpu_sets_applied_and_game_and_anticheats_untouched() {
             cpu_total_time_ms: 0.0,
             working_set_mb: 30.0,
             has_visible_window: false,
+            disk_io_bytes: 0,
+            page_fault_count: 0,
             is_playing_audio: false,
         },
         RunningProcessSnapshot {
@@ -1178,6 +1232,8 @@ fn test_background_cpu_sets_applied_and_game_and_anticheats_untouched() {
             cpu_total_time_ms: 0.0,
             working_set_mb: 45.0,
             has_visible_window: false,
+            disk_io_bytes: 0,
+            page_fault_count: 0,
             is_playing_audio: false,
         },
     ];
@@ -1239,6 +1295,8 @@ fn test_rule_presets_and_session_exemption() {
             cpu_total_time_ms: 0.0,
             working_set_mb: 700.0,
             has_visible_window: true,
+            disk_io_bytes: 0,
+            page_fault_count: 0,
             is_playing_audio: true,
         },
         RunningProcessSnapshot {
@@ -1250,6 +1308,8 @@ fn test_rule_presets_and_session_exemption() {
             cpu_total_time_ms: 0.0,
             working_set_mb: 250.0,
             has_visible_window: false,
+            disk_io_bytes: 0,
+            page_fault_count: 0,
             is_playing_audio: false,
         },
     ];
@@ -1274,6 +1334,8 @@ fn test_rule_presets_and_session_exemption() {
         cpu_total_time_ms: 0.0,
         working_set_mb: 700.0,
         has_visible_window: true,
+        disk_io_bytes: 0,
+        page_fault_count: 0,
         is_playing_audio: true,
     });
     let s3 = monitor.run_single_tick();
@@ -1325,6 +1387,8 @@ fn test_session_offenders_recorded_in_stats() {
             cpu_total_time_ms: 0.0,
             working_set_mb: 1000.0,
             has_visible_window: true,
+            disk_io_bytes: 0,
+            page_fault_count: 0,
             is_playing_audio: true,
         },
         RunningProcessSnapshot {
@@ -1336,6 +1400,8 @@ fn test_session_offenders_recorded_in_stats() {
             cpu_total_time_ms: 0.0,
             working_set_mb: 450.0,
             has_visible_window: false,
+            disk_io_bytes: 0,
+            page_fault_count: 0,
             is_playing_audio: false,
         },
     ];
@@ -1472,6 +1538,8 @@ fn test_force_mode_overrides_paused_monitoring() {
         cpu_total_time_ms: 0.0,
         working_set_mb: 200.0,
         has_visible_window: false,
+        disk_io_bytes: 0,
+        page_fault_count: 0,
         is_playing_audio: false,
     }];
 
@@ -1536,6 +1604,8 @@ fn test_session0_safe_throttling_and_no_suspend() {
         cpu_total_time_ms: 0.0,
         working_set_mb: 120.0,
         has_visible_window: false,
+        disk_io_bytes: 0,
+        page_fault_count: 0,
         is_playing_audio: false,
     };
     let fan_snap = RunningProcessSnapshot {
@@ -1547,6 +1617,8 @@ fn test_session0_safe_throttling_and_no_suspend() {
         cpu_total_time_ms: 0.0,
         working_set_mb: 24.0,
         has_visible_window: false,
+        disk_io_bytes: 0,
+        page_fault_count: 0,
         is_playing_audio: false,
     };
     let game_snap = RunningProcessSnapshot {
@@ -1558,6 +1630,8 @@ fn test_session0_safe_throttling_and_no_suspend() {
         cpu_total_time_ms: 0.0,
         working_set_mb: 2048.0,
         has_visible_window: true,
+        disk_io_bytes: 0,
+        page_fault_count: 0,
         is_playing_audio: true,
     };
 
@@ -1659,6 +1733,8 @@ fn test_smart_trim_on_game_start_suspended_and_memory_priority() {
             cpu_total_time_ms: 0.0,
             working_set_mb: 2048.0,
             has_visible_window: true,
+            disk_io_bytes: 0,
+            page_fault_count: 0,
             is_playing_audio: true,
         },
         RunningProcessSnapshot {
@@ -1670,6 +1746,8 @@ fn test_smart_trim_on_game_start_suspended_and_memory_priority() {
             cpu_total_time_ms: 0.0,
             working_set_mb: 450.0,
             has_visible_window: false,
+            disk_io_bytes: 0,
+            page_fault_count: 0,
             is_playing_audio: false,
         },
         RunningProcessSnapshot {
@@ -1681,6 +1759,8 @@ fn test_smart_trim_on_game_start_suspended_and_memory_priority() {
             cpu_total_time_ms: 0.0,
             working_set_mb: 320.0,
             has_visible_window: false,
+            disk_io_bytes: 0,
+            page_fault_count: 0,
             is_playing_audio: false,
         },
     ];
@@ -1762,6 +1842,7 @@ fn test_per_game_profile_overrides_resolution_and_roundtrip() {
             enable_do_not_disturb: Some(true),
             pause_windows_update: Some(true),
             pause_windows_search: Some(true),
+            ..Default::default()
         },
     );
 
@@ -1836,6 +1917,8 @@ fn test_per_game_profile_overrides_resolution_and_roundtrip() {
             cpu_total_time_ms: 0.0,
             working_set_mb: 3000.0,
             has_visible_window: true,
+            disk_io_bytes: 0,
+            page_fault_count: 0,
             is_playing_audio: true,
         },
         RunningProcessSnapshot {
@@ -1847,6 +1930,8 @@ fn test_per_game_profile_overrides_resolution_and_roundtrip() {
             cpu_total_time_ms: 0.0,
             working_set_mb: 250.0,
             has_visible_window: false,
+            disk_io_bytes: 0,
+            page_fault_count: 0,
             is_playing_audio: false,
         },
     ];
@@ -1939,6 +2024,8 @@ fn test_smart_trim_does_not_double_count_repeated_trims_per_pid() {
             cpu_total_time_ms: 0.0,
             working_set_mb: 1500.0,
             has_visible_window: true,
+            disk_io_bytes: 0,
+            page_fault_count: 0,
             is_playing_audio: true,
         },
         RunningProcessSnapshot {
@@ -1950,6 +2037,8 @@ fn test_smart_trim_does_not_double_count_repeated_trims_per_pid() {
             cpu_total_time_ms: 0.0,
             working_set_mb: 300.0,
             has_visible_window: false,
+            disk_io_bytes: 0,
+            page_fault_count: 0,
             is_playing_audio: false,
         },
     ];
@@ -1978,4 +2067,642 @@ fn test_smart_trim_does_not_double_count_repeated_trims_per_pid() {
     assert_eq!(loaded[0].total_trimmed_mb, 12.5);
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_wasapi_audio_group_protection_and_comm_apps() {
+    let mock = Arc::new(MockProcessController::new());
+    let mut cfg = AppConfig::create_default();
+    cfg.restore_delay_seconds = 0;
+    cfg.skip_audio_playing_processes = true;
+    cfg.work_to_game_freeze_enabled = true;
+    cfg.smart_trim_enabled = true;
+    cfg.smart_trim_on_game_start = false;
+    cfg.smart_trim_memory_threshold_percent = 95;
+
+    let game = GameEntry {
+        id: "manual:audiogame".into(),
+        name: "Audio Game".into(),
+        source: GameSource::Manual,
+        executable_names: vec!["audiogame".into()],
+        is_manual: true,
+        is_enabled: true,
+        ..Default::default()
+    };
+
+    let monitor = GameMonitorService::new(
+        mock.clone(),
+        cfg,
+        vec![game],
+        None,
+        MonitorDependencies::default(),
+    );
+
+    // Chrome has two processes: audio utility (is_playing_audio=true) and tab renderer (false).
+    // Discord and OBS are silent right now, yet protected from Work-to-Game Freeze.
+    *mock.processes.lock().unwrap() = vec![
+        RunningProcessSnapshot {
+            pid: 7000,
+            process_name: "audiogame".into(),
+            executable_path: Some(r"D:\Games\audiogame.exe".into()),
+            session_id: 1,
+            start_time_utc: None,
+            cpu_total_time_ms: 0.0,
+            working_set_mb: 1200.0,
+            has_visible_window: true,
+            disk_io_bytes: 0,
+            page_fault_count: 0,
+            is_playing_audio: true,
+        },
+        RunningProcessSnapshot {
+            pid: 7001,
+            process_name: "chrome".into(),
+            executable_path: Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe".into()),
+            session_id: 1,
+            start_time_utc: None,
+            cpu_total_time_ms: 0.0,
+            working_set_mb: 90.0,
+            has_visible_window: false,
+            disk_io_bytes: 0,
+            page_fault_count: 0,
+            is_playing_audio: true,
+        },
+        RunningProcessSnapshot {
+            pid: 7002,
+            process_name: "chrome".into(),
+            executable_path: Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe".into()),
+            session_id: 1,
+            start_time_utc: None,
+            cpu_total_time_ms: 0.0,
+            working_set_mb: 520.0,
+            has_visible_window: true,
+            disk_io_bytes: 0,
+            page_fault_count: 0,
+            is_playing_audio: false,
+        },
+        RunningProcessSnapshot {
+            pid: 7003,
+            process_name: "discord".into(),
+            executable_path: Some(r"C:\Apps\Discord\Discord.exe".into()),
+            session_id: 1,
+            start_time_utc: None,
+            cpu_total_time_ms: 0.0,
+            working_set_mb: 350.0,
+            has_visible_window: false,
+            disk_io_bytes: 0,
+            page_fault_count: 0,
+            is_playing_audio: false,
+        },
+        RunningProcessSnapshot {
+            pid: 7004,
+            process_name: "obs64".into(),
+            executable_path: Some(r"C:\Program Files\obs-studio\bin\64bit\obs64.exe".into()),
+            session_id: 1,
+            start_time_utc: None,
+            cpu_total_time_ms: 0.0,
+            working_set_mb: 400.0,
+            has_visible_window: false,
+            disk_io_bytes: 0,
+            page_fault_count: 0,
+            is_playing_audio: false,
+        },
+    ];
+
+    let snap1 = monitor.run_single_tick();
+    assert!(snap1.is_game_mode_active);
+    assert_eq!(snap1.audio_protected_count, 2);
+    assert_eq!(snap1.frozen_work_apps_count, 0);
+    assert!(!mock.suspended.lock().unwrap().contains(&7001));
+    assert!(!mock.suspended.lock().unwrap().contains(&7002));
+    assert!(!mock.suspended.lock().unwrap().contains(&7003));
+    assert!(!mock.suspended.lock().unwrap().contains(&7004));
+
+    // Stop audio in Chrome -> entire Chrome group freezes with Work Freeze + trims RAM, while Discord/OBS stay protected.
+    mock.processes.lock().unwrap()[1].is_playing_audio = false;
+    let snap2 = monitor.run_single_tick();
+    assert_eq!(snap2.frozen_work_apps_count, 2);
+    assert!(mock.suspended.lock().unwrap().contains(&7001));
+    assert!(mock.suspended.lock().unwrap().contains(&7002));
+    assert!(mock.trimmed.lock().unwrap().contains(&7001));
+    assert!(mock.trimmed.lock().unwrap().contains(&7002));
+    assert!(!mock.throttled.lock().unwrap().contains_key(&7003));
+    assert!(!mock.throttled.lock().unwrap().contains_key(&7004));
+}
+
+#[test]
+fn test_work_to_game_freeze_instant_alt_tab_unfreeze_and_updater_pause() {
+    let mock = Arc::new(MockProcessController::new());
+    let clock = Arc::new(Mutex::new(Utc::now()));
+    let clock_fn = {
+        let c = Arc::clone(&clock);
+        Arc::new(move || *c.lock().unwrap())
+    };
+
+    let mut cfg = AppConfig::create_default();
+    cfg.restore_delay_seconds = 0;
+    cfg.work_to_game_freeze_enabled = true;
+    cfg.pause_background_updaters_in_game = true;
+    cfg.throttle_session0_background_in_game = true;
+    cfg.smart_trim_enabled = true;
+    cfg.smart_trim_on_game_start = false;
+    cfg.smart_trim_memory_threshold_percent = 95;
+
+    let game = GameEntry {
+        id: "manual:wtggame".into(),
+        name: "WTG Game".into(),
+        source: GameSource::Manual,
+        executable_names: vec!["wtggame".into()],
+        is_manual: true,
+        is_enabled: true,
+        ..Default::default()
+    };
+
+    let monitor = GameMonitorService::new(
+        mock.clone(),
+        cfg,
+        vec![game],
+        Some(clock_fn),
+        MonitorDependencies::default(),
+    );
+
+    *mock.processes.lock().unwrap() = vec![
+        RunningProcessSnapshot {
+            pid: 8000,
+            process_name: "wtggame".into(),
+            executable_path: Some(r"D:\Games\wtggame.exe".into()),
+            session_id: 1,
+            start_time_utc: None,
+            cpu_total_time_ms: 0.0,
+            working_set_mb: 2000.0,
+            has_visible_window: true,
+            disk_io_bytes: 0,
+            page_fault_count: 0,
+            is_playing_audio: true,
+        },
+        RunningProcessSnapshot {
+            pid: 8001,
+            process_name: "code".into(),
+            executable_path: Some(r"C:\Users\Test\AppData\Local\Programs\Microsoft VS Code\Code.exe".into()),
+            session_id: 1,
+            start_time_utc: None,
+            cpu_total_time_ms: 0.0,
+            working_set_mb: 400.0,
+            has_visible_window: true,
+            disk_io_bytes: 0,
+            page_fault_count: 0,
+            is_playing_audio: false,
+        },
+        RunningProcessSnapshot {
+            pid: 8002,
+            process_name: "code".into(),
+            executable_path: Some(r"C:\Users\Test\AppData\Local\Programs\Microsoft VS Code\Code.exe".into()),
+            session_id: 1,
+            start_time_utc: None,
+            cpu_total_time_ms: 0.0,
+            working_set_mb: 650.0,
+            has_visible_window: false,
+            disk_io_bytes: 0,
+            page_fault_count: 0,
+            is_playing_audio: false,
+        },
+        RunningProcessSnapshot {
+            pid: 8003,
+            process_name: "googleupdate".into(),
+            executable_path: Some(r"C:\Program Files (x86)\Google\Update\GoogleUpdate.exe".into()),
+            session_id: 1,
+            start_time_utc: None,
+            cpu_total_time_ms: 0.0,
+            working_set_mb: 45.0,
+            has_visible_window: false,
+            disk_io_bytes: 0,
+            page_fault_count: 0,
+            is_playing_audio: false,
+        },
+        RunningProcessSnapshot {
+            pid: 8004,
+            process_name: "officeclicktorun".into(),
+            executable_path: Some(r"C:\Program Files\Common Files\Microsoft Shared\ClickToRun\OfficeClickToRun.exe".into()),
+            session_id: 0,
+            start_time_utc: None,
+            cpu_total_time_ms: 0.0,
+            working_set_mb: 80.0,
+            has_visible_window: false,
+            disk_io_bytes: 0,
+            page_fault_count: 0,
+            is_playing_audio: false,
+        },
+    ];
+
+    let snap1 = monitor.run_single_tick();
+    assert!(snap1.is_game_mode_active);
+    assert_eq!(snap1.frozen_work_apps_count, 2);
+    assert_eq!(snap1.paused_updaters_count, 1);
+    assert!(mock.suspended.lock().unwrap().contains(&8001));
+    assert!(mock.suspended.lock().unwrap().contains(&8002));
+    assert!(mock.suspended.lock().unwrap().contains(&8003));
+    // Session 0 updater must be clamped to Idle (never suspended!)
+    assert!(!mock.suspended.lock().unwrap().contains(&8004));
+    assert_eq!(
+        mock.throttled.lock().unwrap().get(&8004),
+        Some(&ThrottleAction::Idle)
+    );
+
+    // Instant Alt+Tab into VS Code main window (pid 8001) BEFORE next monitor tick:
+    let resumed = monitor.handle_foreground_change(8001);
+    assert_eq!(resumed, 2);
+    assert!(!mock.suspended.lock().unwrap().contains(&8001));
+    assert!(!mock.suspended.lock().unwrap().contains(&8002));
+    {
+        let fast = mock.fast_resumed.lock().unwrap();
+        assert!(fast.contains(&8001));
+        assert!(fast.contains(&8002));
+    }
+
+    // Even if user Alt+Tabs back into the game immediately (at +2s < 10s cooldown),
+    // VS Code stays unfrozen during the 10s Alt+Tab grace cooldown.
+    *clock.lock().unwrap() += chrono::Duration::seconds(2);
+    let snap2 = monitor.run_single_tick();
+    assert_eq!(snap2.frozen_work_apps_count, 0);
+    assert!(!mock.suspended.lock().unwrap().contains(&8001));
+    assert!(!mock.suspended.lock().unwrap().contains(&8002));
+    assert!(mock.suspended.lock().unwrap().contains(&8003));
+
+    // After 10s cooldown expires (+12s), VS Code is frozen again while user stays in-game.
+    *clock.lock().unwrap() += chrono::Duration::seconds(12);
+    let snap3 = monitor.run_single_tick();
+    assert_eq!(snap3.frozen_work_apps_count, 2);
+    assert!(mock.suspended.lock().unwrap().contains(&8001));
+    assert!(mock.suspended.lock().unwrap().contains(&8002));
+}
+
+#[derive(Default)]
+struct MockEtwState {
+    active: bool,
+    start_calls: u32,
+    stop_calls: u32,
+    tracked_game_pids: Vec<u32>,
+    next_delta: EtwTickDelta,
+}
+
+struct MockEtwTelemetryBackend {
+    state: Arc<Mutex<MockEtwState>>,
+}
+
+impl EtwTelemetryBackend for MockEtwTelemetryBackend {
+    fn start(&self, game_pids: &[u32], _track_network: bool, _track_frames: bool) -> bool {
+        let mut st = self.state.lock().unwrap();
+        st.active = true;
+        st.start_calls += 1;
+        st.tracked_game_pids = game_pids.to_vec();
+        true
+    }
+
+    fn update_game_pids(&self, game_pids: &[u32]) {
+        self.state.lock().unwrap().tracked_game_pids = game_pids.to_vec();
+    }
+
+    fn drain_delta(&self) -> EtwTickDelta {
+        let mut st = self.state.lock().unwrap();
+        std::mem::take(&mut st.next_delta)
+    }
+
+    fn stop(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.active = false;
+        st.stop_calls += 1;
+    }
+
+    fn is_active(&self) -> bool {
+        self.state.lock().unwrap().active
+    }
+}
+
+#[test]
+fn test_etw_kernel_network_parser_and_frame_time_analyzer() {
+    let mut payload = [0u8; 8];
+    payload[0..4].copy_from_slice(&4321u32.to_le_bytes());
+    payload[4..8].copy_from_slice(&65536u32.to_le_bytes());
+    assert_eq!(parse_kernel_network_event(11, 999, &payload), Some((4321, 65536)));
+
+    // Header PID fallback when payload PID is 0 / u32::MAX
+    payload[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(parse_kernel_network_event(26, 777, &payload), Some((777, 65536)));
+
+    // Invalid event ID / zero or oversized size -> None
+    assert_eq!(parse_kernel_network_event(99, 777, &payload), None);
+    payload[4..8].copy_from_slice(&0u32.to_le_bytes());
+    assert_eq!(parse_kernel_network_event(10, 777, &payload), None);
+    payload[4..8].copy_from_slice(&(128u32 * 1024 * 1024).to_le_bytes());
+    assert_eq!(parse_kernel_network_event(10, 777, &payload), None);
+
+    // FrameTimeAnalyzer: 10 MHz QPC (1 ms = 10_000 ticks)
+    let mut analyzer = FrameTimeAnalyzer::new(10_000_000.0);
+    let mut qpc = 1_000_000i64;
+    let frame_step = 83_333i64; // ~8.333 ms (~120 FPS)
+    analyzer.record_present_qpc(100, qpc);
+    for _ in 0..60 {
+        qpc += frame_step;
+        analyzer.record_present_qpc(100, qpc);
+    }
+
+    // 85 ms stutter spike -> triggers 1 stutter
+    qpc += 850_000;
+    analyzer.record_present_qpc(100, qpc);
+    assert_eq!(analyzer.take_stutter_spikes().len(), 1);
+
+    // Immediate second spike within 2s -> debounced
+    qpc += 900_000;
+    analyzer.record_present_qpc(100, qpc);
+    assert_eq!(analyzer.take_stutter_spikes().len(), 0);
+    assert_eq!(analyzer.session_stutter_count(), 1);
+
+    let (live_fps, live_1pct) = analyzer.live_metrics();
+    assert!(live_fps.is_some());
+    assert!(live_1pct.is_some());
+    let (sess_fps, sess_1pct) = analyzer.session_metrics();
+    assert!(sess_fps.is_some());
+    assert!(sess_1pct.is_some());
+
+    // Suspect ranker picks disk-thrashing / CPU culprit with dominant cause
+    let suspect = rank_stutter_suspect(&[
+        StutterSuspectInput {
+            pid: 10,
+            process_name: "idle_app".into(),
+            cpu_percent: 0.5,
+            disk_mb_per_sec: 0.2,
+            page_faults_per_sec: 20.0,
+            network_kbps: 10.0,
+        },
+        StutterSuspectInput {
+            pid: 20,
+            process_name: "searchindexer".into(),
+            cpu_percent: 3.0,
+            disk_mb_per_sec: 12.0,
+            page_faults_per_sec: 400.0,
+            network_kbps: 0.0,
+        },
+    ])
+    .expect("expected stutter culprit");
+    assert_eq!(suspect.process_name, "searchindexer");
+    assert_eq!(suspect.dominant_cause, "Диск I/O");
+}
+
+#[test]
+fn test_live_ping_spike_guard_and_stutter_blame_and_before_after_telemetry() {
+    let mock = Arc::new(MockProcessController::new());
+    *mock.mem_load.lock().unwrap() = 50;
+
+    let etw_state = Arc::new(Mutex::new(MockEtwState::default()));
+    let etw_backend = Box::new(MockEtwTelemetryBackend {
+        state: Arc::clone(&etw_state),
+    });
+
+    let start = Utc::now();
+    let clock = Arc::new(Mutex::new(start));
+    let clock_fn = {
+        let c = Arc::clone(&clock);
+        Arc::new(move || *c.lock().unwrap())
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "gf_stage3_test_{}",
+        start.timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let _ = fs::create_dir_all(&tmp_dir);
+    let stats_service = SessionStatsService::new(Some(tmp_dir.clone()));
+
+    let mut cfg = AppConfig::create_default();
+    cfg.monitoring_enabled = true;
+    cfg.restore_delay_seconds = 0;
+    cfg.default_action = ThrottleAction::BelowNormal;
+    cfg.ping_spike_guard_enabled = true;
+    cfg.ping_spike_threshold_kbps = 1024;
+    cfg.ping_spike_trigger_seconds = 3;
+    cfg.stutter_blame_enabled = true;
+    cfg.smart_trim_enabled = false;
+
+    let games = vec![GameEntry {
+        id: "steam:stage3game".into(),
+        name: "Stage 3 Game".into(),
+        source: GameSource::Steam,
+        install_directory: Some(r"D:\Games\Stage3".into()),
+        executable_names: vec!["stage3game".into()],
+        executable_path: Some(r"D:\Games\Stage3\stage3game.exe".into()),
+        is_manual: false,
+        is_enabled: true,
+    }];
+
+    let monitor = GameMonitorService::new(
+        Arc::clone(&mock) as Arc<dyn ProcessController>,
+        cfg,
+        games,
+        Some(clock_fn),
+        MonitorDependencies {
+            session_stats_service: Some(stats_service),
+            etw_telemetry: Some(etw_backend),
+            ..Default::default()
+        },
+    );
+
+    // 1. Pre-game idle ticks (CPU 40% baseline -> ~10s elapsed between ticks)
+    *mock.processes.lock().unwrap() = vec![RunningProcessSnapshot {
+        pid: 3001,
+        process_name: "chrome".into(),
+        executable_path: None,
+        session_id: 1,
+        start_time_utc: None,
+        cpu_total_time_ms: 0.0,
+        working_set_mb: 350.0,
+        has_visible_window: false,
+        disk_io_bytes: 0,
+        page_fault_count: 0,
+        is_playing_audio: false,
+    }];
+    let idle1 = monitor.run_single_tick();
+    assert!(!idle1.is_etw_active);
+    assert_eq!(etw_state.lock().unwrap().start_calls, 0);
+
+    *clock.lock().unwrap() += chrono::Duration::seconds(2);
+    *mock.processes.lock().unwrap() = vec![RunningProcessSnapshot {
+        pid: 3001,
+        process_name: "chrome".into(),
+        executable_path: None,
+        session_id: 1,
+        start_time_utc: None,
+        cpu_total_time_ms: 800.0, // 40% of 2s
+        working_set_mb: 350.0,
+        has_visible_window: false,
+        disk_io_bytes: 0,
+        page_fault_count: 0,
+        is_playing_audio: false,
+    }];
+    let idle2 = monitor.run_single_tick();
+    assert!(!idle2.is_game_mode_active);
+    assert!(!idle2.is_etw_active);
+
+    // 2. Enter Game Mode: game starts + ETW activates
+    *clock.lock().unwrap() += chrono::Duration::seconds(2);
+    *mock.processes.lock().unwrap() = vec![
+        RunningProcessSnapshot {
+            pid: 9001,
+            process_name: "stage3game".into(),
+            executable_path: Some(r"D:\Games\Stage3\stage3game.exe".into()),
+            session_id: 1,
+            start_time_utc: None,
+            cpu_total_time_ms: 500.0,
+            working_set_mb: 2048.0,
+            has_visible_window: true,
+            disk_io_bytes: 0,
+            page_fault_count: 0,
+            is_playing_audio: true,
+        },
+        RunningProcessSnapshot {
+            pid: 3001,
+            process_name: "chrome".into(),
+            executable_path: None,
+            session_id: 1,
+            start_time_utc: None,
+            cpu_total_time_ms: 900.0, // drops to ~5% background CPU
+            working_set_mb: 350.0,
+            has_visible_window: false,
+            disk_io_bytes: 0,
+            page_fault_count: 0,
+            is_playing_audio: false,
+        },
+        RunningProcessSnapshot {
+            pid: 3002,
+            process_name: "steamwebhelper".into(),
+            executable_path: None,
+            session_id: 1,
+            start_time_utc: None,
+            cpu_total_time_ms: 0.0,
+            working_set_mb: 250.0,
+            has_visible_window: false,
+            disk_io_bytes: 100 * 1024 * 1024,
+            page_fault_count: 1000,
+            is_playing_audio: false,
+        },
+    ];
+
+    // Simulate ETW tick with heavy network spike on chrome (pid 3001): 4 MB over 2s = 2048 KB/s
+    etw_state.lock().unwrap().next_delta = EtwTickDelta {
+        network_bytes_by_pid: [(3001, 4 * 1024 * 1024)].into_iter().collect(),
+        live_fps: Some(118.5),
+        live_one_percent_low_fps: Some(84.0),
+        session_avg_fps: Some(118.5),
+        session_one_percent_low_fps: Some(84.0),
+        stutter_spikes_ms: Vec::new(),
+        session_stutter_count: 0,
+    };
+
+    let s1 = monitor.run_single_tick();
+    assert!(s1.is_game_mode_active);
+    assert!(s1.is_etw_active);
+    assert_eq!(etw_state.lock().unwrap().start_calls, 1);
+    assert_eq!(s1.ping_guard_active_count, 0); // not yet 3s sustained
+
+    // +4s sustained > 1024 KB/s + DXGI stutter spike + disk I/O burst on steamwebhelper (3002)
+    *clock.lock().unwrap() += chrono::Duration::seconds(4);
+    *mock.processes.lock().unwrap() = vec![
+        RunningProcessSnapshot {
+            pid: 9001,
+            process_name: "stage3game".into(),
+            executable_path: Some(r"D:\Games\Stage3\stage3game.exe".into()),
+            session_id: 1,
+            start_time_utc: None,
+            cpu_total_time_ms: 2500.0,
+            working_set_mb: 2048.0,
+            has_visible_window: true,
+            disk_io_bytes: 0,
+            page_fault_count: 0,
+            is_playing_audio: true,
+        },
+        RunningProcessSnapshot {
+            pid: 3001,
+            process_name: "chrome".into(),
+            executable_path: None,
+            session_id: 1,
+            start_time_utc: None,
+            cpu_total_time_ms: 1000.0, // ~2.5%
+            working_set_mb: 350.0,
+            has_visible_window: false,
+            disk_io_bytes: 0,
+            page_fault_count: 0,
+            is_playing_audio: false,
+        },
+        RunningProcessSnapshot {
+            pid: 3002,
+            process_name: "steamwebhelper".into(),
+            executable_path: None,
+            session_id: 1,
+            start_time_utc: None,
+            cpu_total_time_ms: 120.0, // ~3%
+            working_set_mb: 250.0,
+            has_visible_window: false,
+            disk_io_bytes: 160 * 1024 * 1024, // +60 MB over 4s = 15 MB/s
+            page_fault_count: 5000,
+            is_playing_audio: false,
+        },
+    ];
+    etw_state.lock().unwrap().next_delta = EtwTickDelta {
+        network_bytes_by_pid: [(3001, 8 * 1024 * 1024)].into_iter().collect(), // 2048 KB/s
+        live_fps: Some(116.0),
+        live_one_percent_low_fps: Some(72.0),
+        session_avg_fps: Some(117.2),
+        session_one_percent_low_fps: Some(76.5),
+        stutter_spikes_ms: vec![78.4],
+        session_stutter_count: 1,
+    };
+
+    let s2 = monitor.run_single_tick();
+    assert_eq!(s2.ping_guard_active_count, 1);
+    assert_eq!(
+        mock.throttled.lock().unwrap().get(&3001),
+        Some(&ThrottleAction::Idle)
+    );
+    let chrome_info = s2
+        .throttled_processes
+        .iter()
+        .find(|p| p.pid == 3001)
+        .expect("chrome throttled");
+    assert_eq!(chrome_info.reason_tag, "Ping Guard");
+
+    assert_eq!(s2.stutter_count, 1);
+    assert_eq!(s2.recent_stutters.len(), 1);
+    assert_eq!(s2.recent_stutters[0].culprit_process, "steamwebhelper");
+    assert_eq!(s2.recent_stutters[0].dominant_cause, "Диск I/O");
+
+    // 3. Game closes -> ETW stops and Before/After session record is saved
+    *clock.lock().unwrap() += chrono::Duration::seconds(2);
+    *mock.processes.lock().unwrap() = vec![RunningProcessSnapshot {
+        pid: 3001,
+        process_name: "chrome".into(),
+        executable_path: None,
+        session_id: 1,
+        start_time_utc: None,
+        cpu_total_time_ms: 1050.0,
+        working_set_mb: 350.0,
+        has_visible_window: false,
+        disk_io_bytes: 0,
+        page_fault_count: 0,
+        is_playing_audio: false,
+    }];
+    let s3 = monitor.run_single_tick();
+    assert!(!s3.is_game_mode_active);
+    assert!(!s3.is_etw_active);
+    assert_eq!(etw_state.lock().unwrap().stop_calls, 1);
+
+    let saved = SessionStatsService::new(Some(tmp_dir.clone())).load_all();
+    assert_eq!(saved.len(), 1);
+    let rec = &saved[0];
+    assert!(rec.baseline_background_cpu_percent.is_some());
+    assert!(rec.cpu_saved_percent.is_some());
+    assert_eq!(rec.avg_fps, Some(117.2));
+    assert_eq!(rec.one_percent_low_fps, Some(76.5));
+    assert_eq!(rec.stutter_count, 1);
+    assert_eq!(rec.ping_spike_interventions, 1);
+    assert_eq!(rec.top_stutter_culprits.len(), 1);
+    assert_eq!(rec.top_stutter_culprits[0].process_name, "steamwebhelper");
+
+    let _ = fs::remove_dir_all(&tmp_dir);
 }

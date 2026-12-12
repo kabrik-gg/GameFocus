@@ -13,9 +13,139 @@ pub enum RulePresetKind {
     BrowsersAndIde,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedThrottleDecision {
+    pub action: ThrottleAction,
+    pub reason_tag: String,
+}
+
 pub struct RulesEngine;
 
 impl RulesEngine {
+    pub fn protected_audio_comm_apps() -> &'static HashSet<&'static str> {
+        static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+        SET.get_or_init(|| {
+            [
+                "discord",
+                "discordptb",
+                "discordcanary",
+                "dorion",
+                "vesktop",
+                "teamspeak",
+                "ts3client_win64",
+                "ts5client",
+                "mumble",
+                "spotify",
+                "yandexmusic",
+                "musicbee",
+                "foobar2000",
+                "aimp",
+                "voicemeeter",
+                "voicemeeterpro",
+                "voicemeeter8",
+                "obs64",
+                "obs32",
+                "streamlabs obs",
+                "nvidia broadcast",
+                "rtxvoice",
+                "telegram",
+            ]
+            .into_iter()
+            .collect()
+        })
+    }
+
+    pub fn work_freeze_processes() -> &'static HashSet<&'static str> {
+        static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+        SET.get_or_init(|| {
+            [
+                // Браузеры
+                "chrome",
+                "msedge",
+                "firefox",
+                "opera",
+                "opera_gx",
+                "brave",
+                "vivaldi",
+                "yandex",
+                "browser",
+                "waterfox",
+                "zen",
+                "arc",
+                "thorium",
+                "floorp",
+                // IDE и редакторы
+                "code",
+                "cursor",
+                "windsurf",
+                "antigravity",
+                "idea64",
+                "pycharm64",
+                "clion64",
+                "rustrover64",
+                "webstorm64",
+                "rider64",
+                "goland64",
+                "phpstorm64",
+                "datagrip64",
+                "studio64",
+                "devenv",
+                "sublime_text",
+                "zed",
+                // Тяжёлые рабочие / Electron-приложения
+                "obsidian",
+                "notion",
+                "slack",
+                "teams",
+                "ms-teams",
+                "figma",
+                "postman",
+                "insomnia",
+                "docker desktop",
+                "githubdesktop",
+                "fork",
+                "sourcetree",
+                "clickup",
+                "linear",
+            ]
+            .into_iter()
+            .collect()
+        })
+    }
+
+    pub fn background_updaters() -> &'static HashSet<&'static str> {
+        static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+        SET.get_or_init(|| {
+            [
+                "googleupdate",
+                "googleupdater",
+                "edgeupdate",
+                "microsoftedgeupdate",
+                "braveupdate",
+                "opera_autoupdate",
+                "vivaldi_update_notifier",
+                "software_reporter_tool",
+                "officeclicktorun",
+                "onedriveupdater",
+                "onedrivestandaloneupdater",
+                "dropboxupdate",
+                "googledrivefs",
+                "adobearmservice",
+                "adobeupdateservice",
+                "adobedesktopservice",
+                "ccxprocess",
+                "armsvc",
+                "lghub_updater",
+                "maintenanceservice",
+                "eabackgroundservice",
+                "eaupdater",
+                "epicgameslauncherupdater",
+                "jetbrains-toolbox",
+            ]
+            .into_iter()
+            .collect()
+        })
+    }
     pub fn common_browsers() -> &'static HashSet<&'static str> {
         static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
         SET.get_or_init(|| {
@@ -102,23 +232,61 @@ impl RulesEngine {
         game_specific_rules: Option<&[AppRule]>,
         override_default_action: Option<ThrottleAction>,
     ) -> ThrottleAction {
+        let empty_set = HashSet::new();
+        Self::resolve_decision(
+            proc_snap,
+            config,
+            active_game_pids,
+            active_game_dirs,
+            current_pid,
+            active_profile,
+            game_specific_rules,
+            override_default_action,
+            &empty_set,
+            false,
+            false,
+            &empty_set,
+        )
+        .action
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_decision(
+        proc_snap: &RunningProcessSnapshot,
+        config: &AppConfig,
+        active_game_pids: &HashSet<u32>,
+        active_game_dirs: &[String],
+        current_pid: u32,
+        active_profile: GameProfileMode,
+        game_specific_rules: Option<&[AppRule]>,
+        override_default_action: Option<ThrottleAction>,
+        active_audio_names: &HashSet<String>,
+        work_to_game_freeze: bool,
+        pause_background_updaters: bool,
+        recently_unfrozen_names: &HashSet<String>,
+    ) -> ResolvedThrottleDecision {
+        let ignore = || ResolvedThrottleDecision {
+            action: ThrottleAction::Ignore,
+            reason_tag: String::new(),
+        };
+
         if proc_snap.pid <= 4 || proc_snap.pid == current_pid {
-            return ThrottleAction::Ignore;
+            return ignore();
         }
 
         if active_game_pids.contains(&proc_snap.pid) {
-            return ThrottleAction::Ignore;
+            return ignore();
         }
 
         if ProtectedProcesses::is_hard_protected(&proc_snap.process_name) {
-            return ThrottleAction::Ignore;
+            return ignore();
         }
 
         if let Some(exe_path) = proc_snap.executable_path.as_deref() {
             if !exe_path.trim().is_empty() && !active_game_dirs.is_empty() {
                 for dir in active_game_dirs {
                     if Self::is_path_inside_directory(exe_path, dir) {
-                        return ThrottleAction::Ignore;
+                        return ignore();
                     }
                 }
             }
@@ -129,7 +297,7 @@ impl RulesEngine {
             && (!config.throttle_session0_background_in_game
                 || !ProtectedProcesses::is_safe_throttleable_session0(&normalized_name))
         {
-            return ThrottleAction::Ignore;
+            return ignore();
         }
 
         let mut matched_rule: Option<&AppRule> = None;
@@ -160,42 +328,104 @@ impl RulesEngine {
             }
         };
 
-        if config.skip_audio_playing_processes && proc_snap.is_playing_audio {
+        let is_audio_protected = config.skip_audio_playing_processes
+            && (proc_snap.is_playing_audio || active_audio_names.contains(&normalized_name));
+
+        if is_audio_protected {
             if matched_rule.is_none()
                 || matched_rule.is_some_and(|r| r.action == ThrottleAction::Ignore)
             {
-                return ThrottleAction::Ignore;
+                return ignore();
             }
         }
 
         if let Some(rule) = matched_rule {
-            return clamp_session0(rule.action);
-        }
-
-        if let Some(explicit_default) = override_default_action {
-            return clamp_session0(explicit_default);
-        }
-
-        if active_profile == GameProfileMode::Relaxed {
-            if Self::common_browsers().contains(normalized_name.as_str()) {
-                return ThrottleAction::Ignore;
-            }
-            return if config.default_action == ThrottleAction::Ignore {
-                ThrottleAction::Ignore
+            let act = clamp_session0(rule.action);
+            let tag = if proc_snap.session_id == 0 {
+                "Session 0".to_string()
+            } else if act == ThrottleAction::Suspend {
+                "Заморожен".to_string()
             } else {
-                ThrottleAction::EcoQoSOnly
+                String::new()
+            };
+            return ResolvedThrottleDecision {
+                action: act,
+                reason_tag: tag,
             };
         }
 
-        if active_profile == GameProfileMode::Competitive {
+        if pause_background_updaters
+            && Self::background_updaters().contains(normalized_name.as_str())
+        {
+            let act = clamp_session0(ThrottleAction::Suspend);
+            let tag = if proc_snap.session_id == 0 {
+                "Session 0".to_string()
+            } else {
+                "Апдейтер".to_string()
+            };
+            return ResolvedThrottleDecision {
+                action: act,
+                reason_tag: tag,
+            };
+        }
+
+        if work_to_game_freeze
+            && proc_snap.session_id != 0
+            && Self::work_freeze_processes().contains(normalized_name.as_str())
+            && !Self::protected_audio_comm_apps().contains(normalized_name.as_str())
+            && !recently_unfrozen_names.contains(&normalized_name)
+        {
+            return ResolvedThrottleDecision {
+                action: ThrottleAction::Suspend,
+                reason_tag: "Work Freeze".to_string(),
+            };
+        }
+
+        if let Some(explicit_default) = override_default_action {
+            let act = clamp_session0(explicit_default);
+            let tag = if proc_snap.session_id == 0 {
+                "Session 0".to_string()
+            } else if act == ThrottleAction::Suspend {
+                "Заморожен".to_string()
+            } else {
+                String::new()
+            };
+            return ResolvedThrottleDecision {
+                action: act,
+                reason_tag: tag,
+            };
+        }
+
+        let default_act = if active_profile == GameProfileMode::Relaxed {
+            if Self::common_browsers().contains(normalized_name.as_str()) {
+                return ignore();
+            }
+            if config.default_action == ThrottleAction::Ignore {
+                ThrottleAction::Ignore
+            } else {
+                ThrottleAction::EcoQoSOnly
+            }
+        } else if active_profile == GameProfileMode::Competitive {
             let competitive_action = match config.default_action {
                 ThrottleAction::BelowNormal | ThrottleAction::EcoQoSOnly => ThrottleAction::Idle,
                 other => other,
             };
-            return clamp_session0(competitive_action);
-        }
+            clamp_session0(competitive_action)
+        } else {
+            clamp_session0(config.default_action)
+        };
 
-        clamp_session0(config.default_action)
+        let tag = if proc_snap.session_id == 0 {
+            "Session 0".to_string()
+        } else if default_act == ThrottleAction::Suspend {
+            "Заморожен".to_string()
+        } else {
+            String::new()
+        };
+        ResolvedThrottleDecision {
+            action: default_act,
+            reason_tag: tag,
+        }
     }
 
     pub fn is_eligible_fullscreen_game_candidate(

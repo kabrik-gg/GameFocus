@@ -925,3 +925,20 @@ input[type="checkbox"] {
   font-size: 12px;
   z-index: 60;
 }
+
+.stutter-banner {
+  background: var(--bg-card);
+  border: 1px solid var(--warning);
+  border-radius: 8px;
+  padding: 10px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ba-sub {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  margin-top: 4px;
+}

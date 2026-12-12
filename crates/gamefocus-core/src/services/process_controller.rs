@@ -12,8 +12,8 @@ use windows_sys::Win32::System::ProcessStatus::{
 };
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessId, GetPriorityClass, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
-    SetPriorityClass, TerminateProcess,
+    GetCurrentProcessId, GetPriorityClass, GetProcessIoCounters, GetProcessTimes, OpenProcess,
+    QueryFullProcessImageNameW, SetPriorityClass, TerminateProcess, IO_COUNTERS,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
@@ -35,7 +35,7 @@ use crate::native::win32::{
     PROCESS_SET_QUOTA, PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE,
 };
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct RunningProcessSnapshot {
     pub pid: u32,
     pub process_name: String,
@@ -44,6 +44,8 @@ pub struct RunningProcessSnapshot {
     pub start_time_utc: Option<DateTime<Utc>>,
     pub cpu_total_time_ms: f64,
     pub working_set_mb: f64,
+    pub disk_io_bytes: u64,
+    pub page_fault_count: u32,
     pub has_visible_window: bool,
     pub is_playing_audio: bool,
 }
@@ -126,6 +128,8 @@ pub trait ProcessController: Send + Sync {
 
     fn apply_game_boost(&self, pid: u32, boost_priority: bool) -> BoostApplyResult;
     fn trim_working_set(&self, pid: u32) -> f64;
+    fn resume_process_fast(&self, pid: u32) -> bool;
+    fn query_process_name_by_pid(&self, pid: u32) -> Option<String>;
     fn kill_process(&self, pid: u32, expected_start_time_utc: Option<DateTime<Utc>>) -> bool;
     fn restore_process(&self, request: &RestoreProcessRequest) -> bool;
 }
@@ -162,15 +166,26 @@ impl Win32ProcessController {
         None
     }
 
-    fn query_working_set_mb(handle: windows_sys::Win32::Foundation::HANDLE) -> f64 {
+    fn query_memory_stats(handle: windows_sys::Win32::Foundation::HANDLE) -> (f64, u32) {
         unsafe {
             let mut pmc: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
             pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
             if K32GetProcessMemoryInfo(handle, &mut pmc, pmc.cb) != 0 {
-                return ((pmc.WorkingSetSize as f64) / (1024.0 * 1024.0) * 10.0).round() / 10.0;
+                let ws_mb = ((pmc.WorkingSetSize as f64) / (1024.0 * 1024.0) * 10.0).round() / 10.0;
+                return (ws_mb, pmc.PageFaultCount);
             }
         }
-        0.0
+        (0.0, 0)
+    }
+
+    fn query_disk_io_bytes(handle: windows_sys::Win32::Foundation::HANDLE) -> u64 {
+        unsafe {
+            let mut io: IO_COUNTERS = std::mem::zeroed();
+            if GetProcessIoCounters(handle, &mut io) != 0 {
+                return io.ReadTransferCount.saturating_add(io.WriteTransferCount);
+            }
+        }
+        0
     }
 
     fn get_visible_window_pids() -> HashSet<u32> {
@@ -314,12 +329,17 @@ impl ProcessController for Win32ProcessController {
                             let mut start_time_utc = None;
                             let mut cpu_total_ms = 0.0;
                             let mut working_set_mb = 0.0;
+                            let mut page_fault_count = 0u32;
+                            let mut disk_io_bytes = 0u64;
 
                             let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
                             if !h.is_null() {
                                 let _h_guard = ScopedHandle(h);
                                 exe_path = Self::query_executable_path(h);
-                                working_set_mb = Self::query_working_set_mb(h);
+                                let (ws_mb, faults) = Self::query_memory_stats(h);
+                                working_set_mb = ws_mb;
+                                page_fault_count = faults;
+                                disk_io_bytes = Self::query_disk_io_bytes(h);
                                 let mut creation: FILETIME = std::mem::zeroed();
                                 let mut exit: FILETIME = std::mem::zeroed();
                                 let mut kernel: FILETIME = std::mem::zeroed();
@@ -345,6 +365,8 @@ impl ProcessController for Win32ProcessController {
                                 start_time_utc,
                                 cpu_total_time_ms: cpu_total_ms,
                                 working_set_mb,
+                                disk_io_bytes,
+                                page_fault_count,
                                 has_visible_window: visible_pids.contains(&pid),
                                 is_playing_audio: audio_pids.contains(&pid),
                             });
@@ -659,16 +681,44 @@ impl ProcessController for Win32ProcessController {
             }
             let _guard = ScopedHandle(handle);
 
-            let before_mb = Self::query_working_set_mb(handle);
+            let before_mb = Self::query_memory_stats(handle).0;
             if K32EmptyWorkingSet(handle) == 0 {
                 return 0.0;
             }
-            let after_mb = Self::query_working_set_mb(handle);
+            let after_mb = Self::query_memory_stats(handle).0;
             let freed = before_mb - after_mb;
             if freed > 0.0 {
                 (freed * 10.0).round() / 10.0
             } else {
                 0.0
+            }
+        }
+    }
+
+    fn resume_process_fast(&self, pid: u32) -> bool {
+        unsafe {
+            let handle = OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid);
+            if handle.is_null() {
+                return false;
+            }
+            let _guard = ScopedHandle(handle);
+            nt_resume_process(handle) == 0
+        }
+    }
+
+    fn query_process_name_by_pid(&self, pid: u32) -> Option<String> {
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return None;
+            }
+            let _guard = ScopedHandle(handle);
+            let path = Self::query_executable_path(handle)?;
+            let norm = AppRule::normalize_process_name(Some(&path));
+            if norm.is_empty() {
+                None
+            } else {
+                Some(norm)
             }
         }
     }

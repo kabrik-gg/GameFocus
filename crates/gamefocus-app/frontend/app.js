@@ -123,6 +123,45 @@
     return `${rem} с`;
   }
 
+  function normalizeProcName(name) {
+    return String(name || "")
+      .trim()
+      .replace(/\.exe$/i, "")
+      .toLowerCase();
+  }
+
+  function isAlwaysThrottledRule(name) {
+    const norm = normalizeProcName(name);
+    if (!norm) return false;
+    const rules = state.bootstrap?.config?.Rules || [];
+    return rules.some((r) => normalizeProcName(r.ProcessName) === norm && r.Action !== "Ignore");
+  }
+
+  function renderAlwaysThrottleBtnHtml(procName) {
+    const inRules = isAlwaysThrottledRule(procName);
+    if (inRules) {
+      return `<button class="btn-sm" disabled style="opacity:0.6; cursor:default;">В правилах</button>`;
+    }
+    return `<button class="btn-sm" data-always-throttle="${esc(procName)}">Всегда ограничивать в играх</button>`;
+  }
+
+  async function alwaysThrottleInGames(procName) {
+    const norm = normalizeProcName(procName);
+    if (!norm) return;
+    state.bootstrap.config = await invokeCmd("add_or_update_rule", {
+      scopeGameId: null,
+      processName: norm,
+      action: "Idle",
+      note: "Stutter Blame",
+    });
+    showToast(`${norm}.exe: правило «Всегда ограничивать в играх (Idle)» добавлено`);
+    if (state.tab === "overview") {
+      patchOverviewDynamic();
+    } else {
+      renderCurrentTab();
+    }
+  }
+
   function formatLogTime(ts) {
     if (!ts) return "--:--:--";
     const d = new Date(ts);
@@ -284,6 +323,38 @@
       if (snap.is_windows_update_paused) {
         pills.push(`<span class="opt-pill"><strong>WU / Search</strong> пауза</span>`);
       }
+      if ((snap.frozen_work_apps_count || 0) > 0) {
+        pills.push(
+          `<span class="opt-pill"><strong>Work Freeze</strong> ${snap.frozen_work_apps_count}</span>`
+        );
+      }
+      if ((snap.paused_updaters_count || 0) > 0) {
+        pills.push(
+          `<span class="opt-pill"><strong>Апдейтеры</strong> ${snap.paused_updaters_count}</span>`
+        );
+      }
+      if ((snap.audio_protected_count || 0) > 0) {
+        pills.push(
+          `<span class="opt-pill"><strong>WASAPI</strong> ${snap.audio_protected_count}</span>`
+        );
+      }
+      if (snap.live_fps != null) {
+        const low =
+          snap.live_one_percent_low_fps != null
+            ? ` · 1% ${Math.round(snap.live_one_percent_low_fps)}`
+            : "";
+        pills.push(`<span class="opt-pill"><strong>FPS</strong> ${Math.round(snap.live_fps)}${low}</span>`);
+      } else if (snap.is_etw_active) {
+        pills.push(`<span class="opt-pill"><strong>ETW</strong> активен</span>`);
+      }
+      if ((snap.ping_guard_active_count || 0) > 0) {
+        pills.push(
+          `<span class="opt-pill"><strong>Ping Guard</strong> ${snap.ping_guard_active_count}</span>`
+        );
+      }
+      if ((snap.stutter_count || 0) > 0) {
+        pills.push(`<span class="opt-pill"><strong>Фризы</strong> ${snap.stutter_count}</span>`);
+      }
     } else {
       pills.push(
         `<span class="opt-pill">Отслеживается игр: <strong>${trackedGamesCount}</strong></span>`
@@ -355,6 +426,35 @@
     `;
   }
 
+  function buildOverviewStutterBannerHtml() {
+    const snap = state.bootstrap?.snapshot;
+    const latest = snap?.is_game_mode_active && (snap.recent_stutters || [])[0];
+    if (!latest) return "";
+    const details = [
+      `CPU ${Number(latest.cpu_percent || 0).toFixed(1)}%`,
+      `Диск ${Number(latest.disk_mb_per_sec || 0).toFixed(1)} МБ/с`,
+    ];
+    if ((latest.page_faults_per_sec || 0) >= 100) {
+      details.push(`Page Faults ${Math.round(latest.page_faults_per_sec)}/с`);
+    }
+    if ((latest.network_kbps || 0) >= 64) {
+      details.push(`Сеть ${Math.round(latest.network_kbps)} КБ/с`);
+    }
+    return `
+      <div class="stutter-banner">
+        <div>
+          <strong>Stutter Blame:</strong> фриз ${Math.round(latest.frame_time_ms || 0)} мс —
+          виновник <span class="mono">${esc(latest.culprit_process)}.exe</span>
+          <span class="tag s0" style="margin-left:6px;">${esc(latest.dominant_cause)}</span>
+          <span style="font-size:11.5px; color:var(--text-secondary); margin-left:8px;">${esc(details.join(" · "))}</span>
+        </div>
+        <div style="display:flex; gap:8px; flex-shrink:0;">
+          ${renderAlwaysThrottleBtnHtml(latest.culprit_process)}
+        </div>
+      </div>
+    `;
+  }
+
   function buildOverviewRowsHtml() {
     const snap = state.bootstrap.snapshot;
     const q = state.overviewSearch.trim().toLowerCase();
@@ -375,7 +475,13 @@
         .map((p) => {
           const tags = [];
           if (p.is_suspended) {
-            tags.push(`<span class="tag frozen">Заморожен</span>`);
+            if (p.reason_tag === "Work Freeze") {
+              tags.push(`<span class="tag frozen">Work Freeze</span>`);
+            } else if (p.reason_tag === "Апдейтер") {
+              tags.push(`<span class="tag s0">Апдейтер</span>`);
+            } else {
+              tags.push(`<span class="tag frozen">Заморожен</span>`);
+            }
           } else {
             tags.push(`<span class="tag">${esc(p.applied_action)}</span>`);
             if (p.eco_qos_enabled) tags.push(`<span class="tag">EcoQoS</span>`);
@@ -384,6 +490,8 @@
           }
           if (p.memory_priority_lowered) tags.push(`<span class="tag ram">RAM</span>`);
           if (p.is_pro_balance) tags.push(`<span class="tag">ProBalance</span>`);
+          if (p.reason_tag === "Ping Guard") tags.push(`<span class="tag s0">Ping Guard</span>`);
+          if (p.reason_tag === "Апдейтер" && !p.is_suspended) tags.push(`<span class="tag s0">Апдейтер</span>`);
           if (p.reason_tag === "Session 0") tags.push(`<span class="tag s0">Session 0</span>`);
 
           const sub =
@@ -497,6 +605,11 @@
         showToast(`${name}.exe добавлен в белый список`);
       });
     });
+    document.querySelectorAll("#ov-stutter-banner [data-always-throttle]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        alwaysThrottleInGames(btn.getAttribute("data-always-throttle"));
+      });
+    });
   }
 
   function patchOverviewDynamic() {
@@ -504,12 +617,14 @@
     const snap = state.bootstrap?.snapshot || {};
     const hero = document.getElementById("ov-hero");
     const suggest = document.getElementById("ov-suggest");
+    const stutter = document.getElementById("ov-stutter-banner");
     const tCount = document.getElementById("ov-count-throttled");
     const aCount = document.getElementById("ov-count-all");
     const body = document.getElementById("ov-table-body");
     if (!hero || !body) return;
     hero.innerHTML = buildOverviewHeroHtml();
     suggest.innerHTML = buildOverviewSuggestHtml();
+    if (stutter) stutter.innerHTML = buildOverviewStutterBannerHtml();
     if (tCount) tCount.textContent = `Ограниченные (${(snap.throttled_processes || []).length})`;
     if (aCount) aCount.textContent = `Все (${(snap.background_processes || []).length})`;
     body.innerHTML = buildOverviewRowsHtml();
@@ -521,6 +636,7 @@
     ws.innerHTML = `
       <section class="hero-banner" id="ov-hero">${buildOverviewHeroHtml()}</section>
       <div id="ov-suggest">${buildOverviewSuggestHtml()}</div>
+      <div id="ov-stutter-banner">${buildOverviewStutterBannerHtml()}</div>
       <section class="list-card">
         <div class="list-head">
           <div class="section-title">Фоновые процессы во время игры</div>
@@ -987,6 +1103,79 @@
       .sort((a, b2) => b2.cpu * 10 + b2.ram / 100 - (a.cpu * 10 + a.ram / 100))
       .slice(0, 3);
 
+    const lastSession = sessions.length ? sessions[sessions.length - 1] : null;
+    const stutterCulpritsMap = new Map();
+    for (const s of sessions) {
+      for (const c of s.TopStutterCulprits || []) {
+        const key = normalizeProcName(c.ProcessName);
+        if (!key) continue;
+        const prev = stutterCulpritsMap.get(key) || {
+          name: c.ProcessName,
+          count: 0,
+          cause: c.DominantCause || "CPU",
+          peakScore: 0,
+        };
+        prev.count += c.StutterCount || 0;
+        if ((c.PeakScore || 0) >= prev.peakScore) {
+          prev.peakScore = c.PeakScore || 0;
+          prev.cause = c.DominantCause || prev.cause;
+        }
+        stutterCulpritsMap.set(key, prev);
+      }
+    }
+    const topStutterCulprits = Array.from(stutterCulpritsMap.values())
+      .sort((a, b2) => b2.count - a.count || b2.peakScore - a.peakScore)
+      .slice(0, 3);
+
+    const lastBeforeAfterCardHtml = lastSession
+      ? (() => {
+          const baseCpu =
+            lastSession.BaselineBackgroundCpuPercent != null
+              ? `${Number(lastSession.BaselineBackgroundCpuPercent).toFixed(1)}%`
+              : "—";
+          const gameCpu = `${Number(lastSession.AvgBackgroundCpuPercent || 0).toFixed(1)}%`;
+          const savedCpu =
+            lastSession.CpuSavedPercent != null && lastSession.CpuSavedPercent > 0
+              ? `−${Number(lastSession.CpuSavedPercent).toFixed(1)}%`
+              : "0.0%";
+          const fpsStr =
+            lastSession.AvgFps != null
+              ? `${Math.round(lastSession.AvgFps)} FPS`
+              : "—";
+          const lowStr =
+            lastSession.OnePercentLowFps != null
+              ? `1% Low: ${Math.round(lastSession.OnePercentLowFps)} FPS`
+              : "ETW FPS не активен";
+          return `
+            <div class="card">
+              <div class="section-title">Последняя сессия: До / После — ${esc(lastSession.GameName)}</div>
+              <div class="kpi-strip" style="margin-top:10px;">
+                <div class="kpi-cell">
+                  <div class="kpi-label">Фон CPU (До → В игре)</div>
+                  <div class="kpi-val">${esc(baseCpu)} → ${esc(gameCpu)}</div>
+                  <div class="ba-sub">Сэкономлено: ${esc(savedCpu)}</div>
+                </div>
+                <div class="kpi-cell">
+                  <div class="kpi-label">Освобождено SmartTrim</div>
+                  <div class="kpi-val">${esc(formatRamSmart(lastSession.TotalTrimmedMb || 0))}</div>
+                  <div class="ba-sub">ОЗУ до игры: ${lastSession.BaselineAvailableRamMb != null ? esc(formatRamSmart(lastSession.BaselineAvailableRamMb)) : "—"}</div>
+                </div>
+                <div class="kpi-cell">
+                  <div class="kpi-label">Кадры (Avg / 1% Low)</div>
+                  <div class="kpi-val">${esc(fpsStr)}</div>
+                  <div class="ba-sub">${esc(lowStr)}</div>
+                </div>
+                <div class="kpi-cell">
+                  <div class="kpi-label">Stutter / Ping Guard</div>
+                  <div class="kpi-val">${lastSession.StutterCount || 0} / ${lastSession.PingSpikeInterventions || 0}</div>
+                  <div class="ba-sub">Фризов / перехватов сети</div>
+                </div>
+              </div>
+            </div>
+          `;
+        })()
+      : "";
+
     ws.innerHTML = `
       <div class="kpi-strip">
         <div class="kpi-cell">
@@ -1024,6 +1213,31 @@
             .join("")}
         </div>
       </div>
+
+      ${lastBeforeAfterCardHtml}
+
+      ${
+        topStutterCulprits.length
+          ? `
+        <div class="card">
+          <div class="section-title">Виновники фризов (Stutter Blame)</div>
+          <div class="offenders-grid">
+            ${topStutterCulprits
+              .map(
+                (c) => `
+              <div class="offender-box">
+                <div class="mono" style="font-weight:600;">${esc(c.name)}.exe</div>
+                <div style="font-size:12px; color:var(--text-secondary);">Фризов: ${c.count} · Причина: ${esc(c.cause)}</div>
+                ${renderAlwaysThrottleBtnHtml(c.name)}
+              </div>
+            `
+              )
+              .join("")}
+          </div>
+        </div>
+      `
+          : ""
+      }
 
       ${
         topOffenders.length
@@ -1105,6 +1319,11 @@
         showToast(`${name}.exe добавлен в правила (Idle)`);
       });
     });
+    ws.querySelectorAll("[data-always-throttle]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        alwaysThrottleInGames(btn.getAttribute("data-always-throttle"));
+      });
+    });
   }
 
   function renderSettings(ws) {
@@ -1172,7 +1391,7 @@
           </div>
           ${state.hotkeyHint ? `<div style="font-size:11.5px; color:var(--warning);">${esc(state.hotkeyHint)}</div>` : ""}
           ${chk("UnthrottleForegroundApp", "Снимать ограничения с активного окна (Alt-Tab)")}
-          ${chk("SkipAudioPlayingProcesses", "Не трогать процессы со звуком")}
+          ${chk("SkipAudioPlayingProcesses", "Защищать процессы со звуком и микрофоном (WASAPI: Discord, музыка, OBS, браузер)")}
           ${chk("RequireVisibleGameWindow", "Требовать видимое окно игры")}
           ${chk("SuggestFullscreenGames", "Предлагать полноэкранные игры")}
           ${chk("DiscoverGameBarGames", "Отслеживать игры Xbox / Game Bar")}
@@ -1209,6 +1428,7 @@
             </select>
           </div>
           ${chk("SmartTrimOnGameStart", "Очищать RAM сразу при входе в игру (вкл. замороженные)")}
+          ${chk("WorkToGameFreezeEnabled", "Work-to-Game Freeze: замораживать браузеры, IDE и Electron со сбросом RAM (Alt+Tab < 50 мс)")}
           <div class="setting-row">
             <label class="check-label"><input type="checkbox" data-cfg-bool="PurgeStandbyMemoryEnabled" ${cfg.PurgeStandbyMemoryEnabled ? "checked" : ""} /><span>Очистка Standby ниже</span></label>
             <div style="display:flex; gap:6px; align-items:center;">
@@ -1264,6 +1484,7 @@
           </div>
           ${chk("PauseWindowsUpdateInGame", "Приостанавливать Windows Update и Delivery Optimization")}
           ${chk("PauseWindowsSearchInGame", "Приостанавливать индексацию Windows Search (WSearch)")}
+          ${chk("PauseBackgroundUpdatersInGame", "Агрессивно приостанавливать фоновые апдейтеры (браузеры, Office, Adobe, облака)")}
           ${chk("DeferDefenderScanInGame", "Откладывать плановую проверку Защитника Windows")}
           ${chk("PrioritizeGameNetworkDscp", "Приоритет сетевого трафика игры (DSCP 46)")}
           <div class="setting-row">
@@ -1277,6 +1498,28 @@
                 .join("")}
             </select>
           </div>
+          <div class="setting-row">
+            ${chk("PingSpikeGuardEnabled", "Live Ping-Spike Guard (ETW в игре)")}
+            <div style="display:flex; gap:6px;">
+              <select class="select-box" data-cfg-num="PingSpikeThresholdKbps">
+                ${[256, 512, 1024, 2048, 5120]
+                  .map(
+                    (v) =>
+                      `<option value="${v}" ${cfg.PingSpikeThresholdKbps === v ? "selected" : ""}>≥ ${v} КБ/с</option>`
+                  )
+                  .join("")}
+              </select>
+              <select class="select-box" data-cfg-num="PingSpikeTriggerSeconds">
+                ${[1, 2, 3, 5, 10]
+                  .map(
+                    (v) =>
+                      `<option value="${v}" ${cfg.PingSpikeTriggerSeconds === v ? "selected" : ""}>${v} с</option>`
+                  )
+                  .join("")}
+              </select>
+            </div>
+          </div>
+          ${chk("StutterBlameEnabled", "Live Stutter Blame Engine (ETW-детектор виновников фризов)")}
           <div class="setting-row">
             ${chk("TorrentControlEnabled", "Ограничивать торрент-клиент")}
             <div style="display:flex; gap:6px;">
@@ -1451,7 +1694,11 @@
       ov.NetworkThrottleLimitKbps != null ||
       ov.EnableDoNotDisturb != null ||
       ov.PauseWindowsUpdate != null ||
-      ov.PauseWindowsSearch != null
+      ov.PauseWindowsSearch != null ||
+      ov.WorkToGameFreeze != null ||
+      ov.PauseBackgroundUpdaters != null ||
+      ov.PingSpikeGuard != null ||
+      ov.StutterBlame != null
     );
   }
 
@@ -1586,6 +1833,22 @@
         <div class="profile-row">
           <span>Пауза Windows Search</span>
           ${triSelectHtml("pm-wsearch", ov.PauseWindowsSearch, cfg.PauseWindowsSearchInGame)}
+        </div>
+        <div class="profile-row">
+          <span>Work-to-Game Freeze (браузеры / IDE / Electron)</span>
+          ${triSelectHtml("pm-work-freeze", ov.WorkToGameFreeze, cfg.WorkToGameFreezeEnabled)}
+        </div>
+        <div class="profile-row">
+          <span>Пауза фоновых апдейтеров</span>
+          ${triSelectHtml("pm-updaters", ov.PauseBackgroundUpdaters, cfg.PauseBackgroundUpdatersInGame)}
+        </div>
+        <div class="profile-row">
+          <span>Live Ping-Spike Guard (ETW)</span>
+          ${triSelectHtml("pm-ping-guard", ov.PingSpikeGuard, cfg.PingSpikeGuardEnabled)}
+        </div>
+        <div class="profile-row">
+          <span>Live Stutter Blame Engine (ETW)</span>
+          ${triSelectHtml("pm-stutter-blame", ov.StutterBlame, cfg.StutterBlameEnabled)}
         </div>
       </div>
     `;
@@ -1773,6 +2036,10 @@
         EnableDoNotDisturb: readTriSelect("pm-dnd"),
         PauseWindowsUpdate: readTriSelect("pm-wu"),
         PauseWindowsSearch: readTriSelect("pm-wsearch"),
+        WorkToGameFreeze: readTriSelect("pm-work-freeze"),
+        PauseBackgroundUpdaters: readTriSelect("pm-updaters"),
+        PingSpikeGuard: readTriSelect("pm-ping-guard"),
+        StutterBlame: readTriSelect("pm-stutter-blame"),
       };
       state.bootstrap.config = await invokeCmd("set_game_profile_override", {
         id: gid,

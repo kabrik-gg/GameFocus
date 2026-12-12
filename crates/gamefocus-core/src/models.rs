@@ -40,6 +40,10 @@ pub struct GameProfileOverride {
     pub enable_do_not_disturb: Option<bool>,
     pub pause_windows_update: Option<bool>,
     pub pause_windows_search: Option<bool>,
+    pub work_to_game_freeze: Option<bool>,
+    pub pause_background_updaters: Option<bool>,
+    pub ping_spike_guard: Option<bool>,
+    pub stutter_blame: Option<bool>,
 }
 
 impl GameProfileOverride {
@@ -62,6 +66,10 @@ impl GameProfileOverride {
             || self.enable_do_not_disturb.is_some()
             || self.pause_windows_update.is_some()
             || self.pause_windows_search.is_some()
+            || self.work_to_game_freeze.is_some()
+            || self.pause_background_updaters.is_some()
+            || self.ping_spike_guard.is_some()
+            || self.stutter_blame.is_some()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -178,6 +186,15 @@ pub struct BackgroundOffenderRecord {
     pub peak_ram_mb: f64,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct StutterCulpritSummary {
+    pub process_name: String,
+    pub stutter_count: u32,
+    pub dominant_cause: String,
+    pub peak_score: f64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct GameSessionRecord {
@@ -192,6 +209,14 @@ pub struct GameSessionRecord {
     pub avg_background_cpu_percent: f64,
     pub standby_purge_count: i32,
     pub top_background_offenders: Vec<BackgroundOffenderRecord>,
+    pub baseline_background_cpu_percent: Option<f64>,
+    pub cpu_saved_percent: Option<f64>,
+    pub baseline_available_ram_mb: Option<f64>,
+    pub avg_fps: Option<f64>,
+    pub one_percent_low_fps: Option<f64>,
+    pub stutter_count: u32,
+    pub ping_spike_interventions: u32,
+    pub top_stutter_culprits: Vec<StutterCulpritSummary>,
 }
 
 impl Default for GameSessionRecord {
@@ -208,6 +233,14 @@ impl Default for GameSessionRecord {
             avg_background_cpu_percent: 0.0,
             standby_purge_count: 0,
             top_background_offenders: Vec::new(),
+            baseline_background_cpu_percent: None,
+            cpu_saved_percent: None,
+            baseline_available_ram_mb: None,
+            avg_fps: None,
+            one_percent_low_fps: None,
+            stutter_count: 0,
+            ping_spike_interventions: 0,
+            top_stutter_culprits: Vec::new(),
         }
     }
 }
@@ -236,6 +269,8 @@ pub struct AppConfig {
     pub smart_trim_enabled: bool,
     pub smart_trim_memory_threshold_percent: i32,
     pub smart_trim_on_game_start: bool,
+    pub work_to_game_freeze_enabled: bool,
+    pub pause_background_updaters_in_game: bool,
     pub skip_audio_playing_processes: bool,
     pub require_visible_game_window: bool,
     pub suggest_fullscreen_games: bool,
@@ -270,6 +305,10 @@ pub struct AppConfig {
     pub throttle_background_network_in_game: bool,
     pub network_throttle_limit_kbps: i32,
     pub prioritize_game_network_dscp: bool,
+    pub ping_spike_guard_enabled: bool,
+    pub ping_spike_threshold_kbps: u32,
+    pub ping_spike_trigger_seconds: u32,
+    pub stutter_blame_enabled: bool,
 
     pub rules: Vec<AppRule>,
     pub manual_games: Vec<GameEntry>,
@@ -304,6 +343,8 @@ impl Default for AppConfig {
             smart_trim_enabled: true,
             smart_trim_memory_threshold_percent: 60,
             smart_trim_on_game_start: true,
+            work_to_game_freeze_enabled: false,
+            pause_background_updaters_in_game: true,
             skip_audio_playing_processes: true,
             require_visible_game_window: true,
             suggest_fullscreen_games: true,
@@ -335,6 +376,10 @@ impl Default for AppConfig {
             throttle_background_network_in_game: false,
             network_throttle_limit_kbps: 512,
             prioritize_game_network_dscp: false,
+            ping_spike_guard_enabled: true,
+            ping_spike_threshold_kbps: 1024,
+            ping_spike_trigger_seconds: 3,
+            stutter_blame_enabled: true,
             rules: Vec::new(),
             manual_games: Vec::new(),
             disabled_discovered_game_ids: HashSet::new(),
@@ -445,6 +490,20 @@ pub struct ActivityLogEntry {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct StutterBlameEvent {
+    pub timestamp: DateTime<chrono::Local>,
+    pub frame_time_ms: f64,
+    pub culprit_process: String,
+    pub culprit_pid: u32,
+    pub dominant_cause: String,
+    pub cpu_percent: f64,
+    pub disk_mb_per_sec: f64,
+    pub page_faults_per_sec: f64,
+    pub network_kbps: f64,
+    pub score: f64,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct MonitorSnapshot {
     pub is_game_mode_active: bool,
@@ -457,6 +516,9 @@ pub struct MonitorSnapshot {
     pub active_profile: GameProfileMode,
     pub active_profile_has_overrides: bool,
     pub is_cpu_sets_active: bool,
+    pub frozen_work_apps_count: usize,
+    pub paused_updaters_count: usize,
+    pub audio_protected_count: usize,
     pub boosted_games_count: usize,
     pub is_power_plan_switched: bool,
     pub is_do_not_disturb_active: bool,
@@ -467,11 +529,17 @@ pub struct MonitorSnapshot {
     pub is_network_throttled: bool,
     pub is_game_dscp_active: bool,
     pub is_torrent_controlled: bool,
+    pub is_etw_active: bool,
+    pub live_fps: Option<f64>,
+    pub live_one_percent_low_fps: Option<f64>,
+    pub stutter_count: u32,
+    pub ping_guard_active_count: usize,
     pub suggested_game: Option<SuggestedGameInfo>,
     pub active_games: Vec<ActiveGameInfo>,
     pub hidden_game_processes: Vec<ActiveGameInfo>,
     pub throttled_processes: Vec<ThrottledProcessInfo>,
     pub background_processes: Vec<BackgroundProcessInfo>,
+    pub recent_stutters: Vec<StutterBlameEvent>,
     pub recent_logs: Vec<ActivityLogEntry>,
 }
 

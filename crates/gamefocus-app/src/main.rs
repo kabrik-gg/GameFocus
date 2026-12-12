@@ -17,6 +17,8 @@ use gamefocus_core::services::defender::DefenderControlService;
 use gamefocus_core::services::discord_games::DiscordGamesService;
 use gamefocus_core::services::discovery::{GameBarRegistryWatcher, GameDiscoveryService};
 use gamefocus_core::services::dnd::DoNotDisturbService;
+use gamefocus_core::services::etw_telemetry::Win32EtwTelemetryBackend;
+use gamefocus_core::services::foreground_hook::ForegroundHookService;
 use gamefocus_core::services::gpu_preference::GpuPreferenceService;
 use gamefocus_core::services::monitor::{
     GameMonitorService, MonitorCallbacks, MonitorDependencies,
@@ -138,6 +140,7 @@ fn main() {
             defender_control: Some(defender_control),
             standby_memory_service: Some(standby_memory_service),
             network_qos_service: Some(network_qos_service),
+            etw_telemetry: Some(Box::new(Win32EtwTelemetryBackend::new())),
             discord_database: Some(Arc::clone(&initial_discord_db)),
         },
     );
@@ -214,6 +217,7 @@ fn main() {
         is_elevated,
         _single_instance: Mutex::new(Some(single_instance)),
         _game_bar_watcher: Mutex::new(None),
+        _foreground_hook: Mutex::new(None),
     };
 
     let app = tauri::Builder::default()
@@ -358,6 +362,12 @@ fn main() {
             });
 
             monitor.start();
+
+            let monitor_for_fg = Arc::clone(&monitor);
+            let fg_hook = ForegroundHookService::start(move |fg_pid| {
+                let _ = monitor_for_fg.handle_foreground_change(fg_pid);
+            });
+            *handle.state::<AppState>()._foreground_hook.lock().unwrap() = Some(fg_hook);
 
             // 3. GameBar registry watcher -> refresh discovered games
             let h_gb = handle.clone();
