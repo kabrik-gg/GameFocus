@@ -1,0 +1,791 @@
+use std::collections::HashSet;
+
+use chrono::{DateTime, Utc};
+use windows_sys::Win32::Foundation::{BOOL, FILETIME, HWND, LPARAM, RECT};
+use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows_sys::Win32::System::ProcessStatus::{
+    K32EmptyWorkingSet, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+};
+use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcessId, GetPriorityClass, GetProcessAffinityMask, GetProcessTimes, OpenProcess,
+    QueryFullProcessImageNameW, SetPriorityClass, SetProcessAffinityMask, TerminateProcess,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
+};
+
+use crate::models::{AppRule, ThrottleAction};
+use crate::native::audio::get_active_audio_process_ids;
+use crate::services::protected::ProtectedProcesses;
+use crate::native::win32::{
+    filetime_to_ms, filetime_to_utc, from_wide_slice, get_memory_priority,
+    get_power_throttling_state, nt_query_io_priority, nt_resume_process, nt_set_io_priority,
+    nt_suspend_process, process_id_to_session_id, set_memory_priority, set_power_throttling_state,
+    ProcessPowerThrottlingState, ScopedHandle, ABOVE_NORMAL_PRIORITY_CLASS,
+    BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, IO_PRIORITY_VERY_LOW,
+    MEMORY_PRIORITY_VERY_LOW, MONITOR_DEFAULTTONEAREST, NORMAL_PRIORITY_CLASS,
+    PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SET_QUOTA,
+    PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE,
+};
+
+#[derive(Debug, Clone)]
+pub struct RunningProcessSnapshot {
+    pub pid: u32,
+    pub process_name: String,
+    pub executable_path: Option<String>,
+    pub session_id: u32,
+    pub start_time_utc: Option<DateTime<Utc>>,
+    pub cpu_total_time_ms: f64,
+    pub working_set_mb: f64,
+    pub has_visible_window: bool,
+    pub is_playing_audio: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ThrottleOptions {
+    pub action: ThrottleAction,
+    pub lower_io_priority: bool,
+    pub lower_memory_priority: bool,
+    pub restrict_affinity_mask: Option<usize>,
+    pub known_original_memory_priority: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ThrottleApplyResult {
+    pub success: bool,
+    pub original_priority_class: u32,
+    pub applied_priority_class: u32,
+    pub original_power_throttling: Option<ProcessPowerThrottlingState>,
+    pub original_io_priority: Option<i32>,
+    pub original_memory_priority: Option<u32>,
+    pub original_affinity_mask: Option<usize>,
+    pub eco_qos_enabled: bool,
+    pub io_priority_lowered: bool,
+    pub memory_priority_lowered: bool,
+    pub affinity_restricted: bool,
+    pub is_suspended: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BoostApplyResult {
+    pub success: bool,
+    pub original_priority_class: u32,
+    pub original_power_throttling: Option<ProcessPowerThrottlingState>,
+    pub original_affinity_mask: Option<usize>,
+    pub affinity_pinned: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RestoreProcessRequest {
+    pub pid: u32,
+    pub expected_start_time_utc: Option<DateTime<Utc>>,
+    pub original_priority_class: u32,
+    pub original_power_throttling: Option<ProcessPowerThrottlingState>,
+    pub original_io_priority: Option<i32>,
+    pub original_memory_priority: Option<u32>,
+    pub original_affinity_mask: Option<usize>,
+    pub was_suspended: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ForegroundWindowInfo {
+    pub pid: u32,
+    pub is_fullscreen: bool,
+    pub is_d3d_fullscreen: bool,
+    pub process_name: String,
+    pub executable_path: Option<String>,
+}
+
+pub trait ProcessController: Send + Sync {
+    fn current_process_id(&self) -> u32;
+    fn current_session_id(&self) -> u32;
+    fn get_session_processes(&self) -> Vec<RunningProcessSnapshot>;
+    fn get_foreground_process_id(&self) -> Option<u32>;
+    fn get_foreground_window_info(&self) -> Option<ForegroundWindowInfo>;
+    fn get_system_memory_load_percent(&self) -> i32;
+    fn get_available_physical_memory_mb(&self) -> u64;
+    fn get_active_audio_process_ids(&self) -> HashSet<u32>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_throttle(
+        &self,
+        pid: u32,
+        options: &ThrottleOptions,
+        known_original_priority: Option<u32>,
+        known_original_throttling: Option<ProcessPowerThrottlingState>,
+        known_original_io_priority: Option<i32>,
+        known_original_affinity: Option<usize>,
+        was_suspended: bool,
+    ) -> ThrottleApplyResult;
+
+    fn apply_game_boost(
+        &self,
+        pid: u32,
+        boost_priority: bool,
+        affinity_mask: Option<usize>,
+    ) -> BoostApplyResult;
+    fn trim_working_set(&self, pid: u32) -> f64;
+    fn kill_process(&self, pid: u32, expected_start_time_utc: Option<DateTime<Utc>>) -> bool;
+    fn restore_process(&self, request: &RestoreProcessRequest) -> bool;
+}
+
+pub struct Win32ProcessController {
+    current_pid: u32,
+    current_session_id: u32,
+}
+
+impl Default for Win32ProcessController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Win32ProcessController {
+    pub fn new() -> Self {
+        let current_pid = unsafe { GetCurrentProcessId() };
+        let current_session_id = process_id_to_session_id(current_pid).unwrap_or(0);
+        Self {
+            current_pid,
+            current_session_id,
+        }
+    }
+
+    fn query_executable_path(handle: windows_sys::Win32::Foundation::HANDLE) -> Option<String> {
+        unsafe {
+            let mut buf = [0u16; 1024];
+            let mut size = buf.len() as u32;
+            if QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut size) != 0 && size > 0 {
+                return Some(String::from_utf16_lossy(&buf[..size as usize]));
+            }
+        }
+        None
+    }
+
+    fn query_working_set_mb(handle: windows_sys::Win32::Foundation::HANDLE) -> f64 {
+        unsafe {
+            let mut pmc: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+            pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+            if K32GetProcessMemoryInfo(handle, &mut pmc, pmc.cb) != 0 {
+                return ((pmc.WorkingSetSize as f64) / (1024.0 * 1024.0) * 10.0).round() / 10.0;
+            }
+        }
+        0.0
+    }
+
+    fn get_visible_window_pids() -> HashSet<u32> {
+        unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            if IsWindowVisible(hwnd) != 0 {
+                let mut pid = 0u32;
+                let _ = GetWindowThreadProcessId(hwnd, &mut pid);
+                if pid > 4 {
+                    let set = &mut *(lparam as *mut HashSet<u32>);
+                    set.insert(pid);
+                }
+            }
+            1
+        }
+
+        let mut pids = HashSet::new();
+        unsafe {
+            let _ = EnumWindows(Some(enum_cb), &mut pids as *mut HashSet<u32> as LPARAM);
+        }
+        pids
+    }
+
+    fn apply_suspend(
+        pid: u32,
+        known_original_priority: Option<u32>,
+        known_original_throttling: Option<ProcessPowerThrottlingState>,
+        known_original_io_priority: Option<i32>,
+        known_original_memory_priority: Option<u32>,
+        known_original_affinity: Option<usize>,
+        lower_memory_priority: bool,
+        already_suspended: bool,
+    ) -> ThrottleApplyResult {
+        unsafe {
+            let mut handle = OpenProcess(
+                PROCESS_SUSPEND_RESUME
+                    | PROCESS_SET_INFORMATION
+                    | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            );
+            if handle.is_null() {
+                handle = OpenProcess(
+                    PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION,
+                    0,
+                    pid,
+                );
+            }
+            if handle.is_null() {
+                return ThrottleApplyResult::default();
+            }
+            let _guard = ScopedHandle(handle);
+
+            let mut original_priority = known_original_priority.unwrap_or_else(|| GetPriorityClass(handle));
+            if original_priority == 0 {
+                original_priority = NORMAL_PRIORITY_CLASS;
+            }
+
+            let original_memory_priority =
+                known_original_memory_priority.or_else(|| get_memory_priority(handle));
+            let mut memory_priority_lowered = false;
+            if lower_memory_priority {
+                memory_priority_lowered = set_memory_priority(handle, MEMORY_PRIORITY_VERY_LOW);
+            } else if let Some(orig_mem) = original_memory_priority {
+                let _ = set_memory_priority(handle, orig_mem);
+            }
+
+            let suspended = already_suspended || nt_suspend_process(handle) == 0;
+            if !suspended {
+                if memory_priority_lowered {
+                    if let Some(orig_mem) = original_memory_priority {
+                        let _ = set_memory_priority(handle, orig_mem);
+                    }
+                }
+                return ThrottleApplyResult::default();
+            }
+
+            ThrottleApplyResult {
+                success: true,
+                original_priority_class: original_priority,
+                applied_priority_class: original_priority,
+                original_power_throttling: known_original_throttling,
+                original_io_priority: known_original_io_priority,
+                original_memory_priority,
+                original_affinity_mask: known_original_affinity,
+                eco_qos_enabled: false,
+                io_priority_lowered: false,
+                memory_priority_lowered,
+                affinity_restricted: false,
+                is_suspended: true,
+            }
+        }
+    }
+}
+
+impl ProcessController for Win32ProcessController {
+    fn current_process_id(&self) -> u32 {
+        self.current_pid
+    }
+
+    fn current_session_id(&self) -> u32 {
+        self.current_session_id
+    }
+
+    fn get_session_processes(&self) -> Vec<RunningProcessSnapshot> {
+        let visible_pids = Self::get_visible_window_pids();
+        let audio_pids = self.get_active_audio_process_ids();
+        let mut results = Vec::new();
+
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap.is_null() || snap == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+                return results;
+            }
+            let _snap_guard = ScopedHandle(snap);
+
+            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+
+            if Process32FirstW(snap, &mut entry) == 0 {
+                return results;
+            }
+
+            loop {
+                let pid = entry.th32ProcessID;
+                if pid > 4 {
+                    if let Some(session_id) = process_id_to_session_id(pid) {
+                        let raw_name = from_wide_slice(&entry.szExeFile);
+                        let norm = AppRule::normalize_process_name(Some(&raw_name));
+                        let include = if norm.is_empty() {
+                            false
+                        } else if session_id == self.current_session_id {
+                            true
+                        } else if session_id == 0 {
+                            ProtectedProcesses::is_safe_throttleable_session0(&norm)
+                        } else {
+                            false
+                        };
+
+                        if include {
+                            let mut exe_path = None;
+                            let mut start_time_utc = None;
+                            let mut cpu_total_ms = 0.0;
+                            let mut working_set_mb = 0.0;
+
+                            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                            if !h.is_null() {
+                                let _h_guard = ScopedHandle(h);
+                                exe_path = Self::query_executable_path(h);
+                                working_set_mb = Self::query_working_set_mb(h);
+                                let mut creation: FILETIME = std::mem::zeroed();
+                                let mut exit: FILETIME = std::mem::zeroed();
+                                let mut kernel: FILETIME = std::mem::zeroed();
+                                let mut user: FILETIME = std::mem::zeroed();
+                                if GetProcessTimes(
+                                    h,
+                                    &mut creation,
+                                    &mut exit,
+                                    &mut kernel,
+                                    &mut user,
+                                ) != 0
+                                {
+                                    start_time_utc = filetime_to_utc(creation);
+                                    cpu_total_ms = filetime_to_ms(kernel) + filetime_to_ms(user);
+                                }
+                            }
+
+                            results.push(RunningProcessSnapshot {
+                                pid,
+                                process_name: norm,
+                                executable_path: exe_path,
+                                session_id,
+                                start_time_utc,
+                                cpu_total_time_ms: cpu_total_ms,
+                                working_set_mb,
+                                has_visible_window: visible_pids.contains(&pid),
+                                is_playing_audio: audio_pids.contains(&pid),
+                            });
+                        }
+                    }
+                }
+
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+
+        results
+    }
+
+    fn get_foreground_process_id(&self) -> Option<u32> {
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.is_null() {
+                return None;
+            }
+            let mut pid = 0u32;
+            let _ = GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid > 0 {
+                Some(pid)
+            } else {
+                None
+            }
+        }
+    }
+
+    fn get_foreground_window_info(&self) -> Option<ForegroundWindowInfo> {
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.is_null() || IsWindowVisible(hwnd) == 0 {
+                return None;
+            }
+            let mut pid = 0u32;
+            let _ = GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid <= 4 {
+                return None;
+            }
+
+            let mut is_fullscreen = false;
+            let mut rect: RECT = std::mem::zeroed();
+            if GetWindowRect(hwnd, &mut rect) != 0 {
+                let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                if !hmon.is_null() {
+                    let mut mi: MONITORINFO = std::mem::zeroed();
+                    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                    if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                        let w = rect.right - rect.left;
+                        let h = rect.bottom - rect.top;
+                        let mon_w = mi.rcMonitor.right - mi.rcMonitor.left;
+                        let mon_h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+                        is_fullscreen = mon_w > 0
+                            && mon_h > 0
+                            && w >= mon_w - 4
+                            && h >= mon_h - 4
+                            && rect.left <= mi.rcMonitor.left + 4
+                            && rect.top <= mi.rcMonitor.top + 4;
+                    }
+                }
+            }
+
+            let mut proc_name = String::new();
+            let mut exe_path = None;
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if !h.is_null() {
+                let _guard = ScopedHandle(h);
+                exe_path = Self::query_executable_path(h);
+                if let Some(ref p) = exe_path {
+                    proc_name = AppRule::normalize_process_name(Some(p));
+                }
+            }
+
+            let is_d3d_fullscreen = crate::native::win32::is_d3d_fullscreen_active();
+            is_fullscreen = is_fullscreen || is_d3d_fullscreen;
+
+            Some(ForegroundWindowInfo {
+                pid,
+                is_fullscreen,
+                is_d3d_fullscreen,
+                process_name: proc_name,
+                executable_path: exe_path,
+            })
+        }
+    }
+
+    fn get_system_memory_load_percent(&self) -> i32 {
+        unsafe {
+            let mut mem: MEMORYSTATUSEX = std::mem::zeroed();
+            mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+            if GlobalMemoryStatusEx(&mut mem) != 0 {
+                return (mem.dwMemoryLoad as i32).clamp(0, 100);
+            }
+        }
+        0
+    }
+
+    fn get_available_physical_memory_mb(&self) -> u64 {
+        unsafe {
+            let mut mem: MEMORYSTATUSEX = std::mem::zeroed();
+            mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+            if GlobalMemoryStatusEx(&mut mem) != 0 {
+                return mem.ullAvailPhys / (1024 * 1024);
+            }
+        }
+        0
+    }
+
+    fn get_active_audio_process_ids(&self) -> HashSet<u32> {
+        get_active_audio_process_ids()
+    }
+
+    fn apply_throttle(
+        &self,
+        pid: u32,
+        options: &ThrottleOptions,
+        known_original_priority: Option<u32>,
+        known_original_throttling: Option<ProcessPowerThrottlingState>,
+        known_original_io_priority: Option<i32>,
+        known_original_affinity: Option<usize>,
+        was_suspended: bool,
+    ) -> ThrottleApplyResult {
+        if options.action == ThrottleAction::Ignore {
+            return ThrottleApplyResult::default();
+        }
+        if options.action == ThrottleAction::Suspend {
+            return Self::apply_suspend(
+                pid,
+                known_original_priority,
+                known_original_throttling,
+                known_original_io_priority,
+                options.known_original_memory_priority,
+                known_original_affinity,
+                options.lower_memory_priority,
+                was_suspended,
+            );
+        }
+
+        unsafe {
+            let mut access = PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION;
+            if was_suspended {
+                access |= PROCESS_SUSPEND_RESUME;
+            }
+            let handle = OpenProcess(access, 0, pid);
+            if handle.is_null() {
+                return ThrottleApplyResult::default();
+            }
+            let _guard = ScopedHandle(handle);
+
+            if was_suspended {
+                let _ = nt_resume_process(handle);
+            }
+
+            let original_priority =
+                known_original_priority.unwrap_or_else(|| GetPriorityClass(handle));
+            if original_priority == 0 {
+                return ThrottleApplyResult::default();
+            }
+
+            let original_throttling =
+                known_original_throttling.or_else(|| get_power_throttling_state(handle));
+            let original_io = known_original_io_priority.or_else(|| nt_query_io_priority(handle));
+            let original_memory_priority =
+                options.known_original_memory_priority.or_else(|| get_memory_priority(handle));
+
+            let mut original_affinity = known_original_affinity;
+            if original_affinity.is_none() {
+                let (mut proc_aff, mut sys_aff) = (0usize, 0usize);
+                if GetProcessAffinityMask(handle, &mut proc_aff, &mut sys_aff) != 0 {
+                    original_affinity = Some(proc_aff);
+                }
+            }
+
+            let target_priority = match options.action {
+                ThrottleAction::Idle => IDLE_PRIORITY_CLASS,
+                ThrottleAction::BelowNormal => BELOW_NORMAL_PRIORITY_CLASS,
+                _ => original_priority,
+            };
+
+            let priority_applied = match options.action {
+                ThrottleAction::Idle | ThrottleAction::BelowNormal => {
+                    SetPriorityClass(handle, target_priority) != 0
+                }
+                _ => {
+                    if let Some(orig) = known_original_priority.filter(|&p| p != 0) {
+                        let _ = SetPriorityClass(handle, orig);
+                    }
+                    true
+                }
+            };
+
+            let eco_state = ProcessPowerThrottlingState {
+                version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+                state_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            };
+            let eco_applied = set_power_throttling_state(handle, &eco_state);
+
+            let mut io_lowered = false;
+            if options.lower_io_priority {
+                io_lowered = nt_set_io_priority(handle, IO_PRIORITY_VERY_LOW);
+            } else if let Some(orig_io) = original_io {
+                let _ = nt_set_io_priority(handle, orig_io);
+            }
+
+            let mut memory_priority_lowered = false;
+            if options.lower_memory_priority {
+                memory_priority_lowered = set_memory_priority(handle, MEMORY_PRIORITY_VERY_LOW);
+            } else if let Some(orig_mem) = original_memory_priority {
+                let _ = set_memory_priority(handle, orig_mem);
+            }
+
+            let mut affinity_restricted = false;
+            if let Some(mask) = options.restrict_affinity_mask.filter(|&m| m != 0) {
+                let (mut _proc_aff, mut sys_aff) = (0usize, 0usize);
+                if GetProcessAffinityMask(handle, &mut _proc_aff, &mut sys_aff) != 0 {
+                    let effective = mask & sys_aff;
+                    if effective != 0 {
+                        affinity_restricted = SetProcessAffinityMask(handle, effective) != 0;
+                    }
+                }
+            } else if let Some(orig_aff) = original_affinity.filter(|&m| m != 0) {
+                let _ = SetProcessAffinityMask(handle, orig_aff);
+            }
+
+            if !priority_applied && !eco_applied {
+                return ThrottleApplyResult::default();
+            }
+
+            let mut effective_priority = GetPriorityClass(handle);
+            if effective_priority == 0 {
+                effective_priority = target_priority;
+            }
+
+            ThrottleApplyResult {
+                success: true,
+                original_priority_class: original_priority,
+                applied_priority_class: effective_priority,
+                original_power_throttling: original_throttling,
+                original_io_priority: original_io,
+                original_memory_priority,
+                original_affinity_mask: original_affinity,
+                eco_qos_enabled: eco_applied,
+                io_priority_lowered: io_lowered,
+                memory_priority_lowered,
+                affinity_restricted,
+                is_suspended: false,
+            }
+        }
+    }
+
+    fn apply_game_boost(
+        &self,
+        pid: u32,
+        boost_priority: bool,
+        affinity_mask: Option<usize>,
+    ) -> BoostApplyResult {
+        if !boost_priority && affinity_mask.is_none_or(|m| m == 0) {
+            return BoostApplyResult::default();
+        }
+
+        unsafe {
+            let handle = OpenProcess(
+                PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            );
+            if handle.is_null() {
+                return BoostApplyResult::default();
+            }
+            let _guard = ScopedHandle(handle);
+
+            let original_priority = GetPriorityClass(handle);
+            if original_priority == 0 {
+                return BoostApplyResult::default();
+            }
+
+            let original_throttling = get_power_throttling_state(handle);
+            let mut prio_ok = false;
+            if boost_priority {
+                let boosted_priority = if matches!(
+                    original_priority,
+                    NORMAL_PRIORITY_CLASS | BELOW_NORMAL_PRIORITY_CLASS | IDLE_PRIORITY_CLASS
+                ) {
+                    SetPriorityClass(handle, ABOVE_NORMAL_PRIORITY_CLASS) != 0
+                } else {
+                    true
+                };
+
+                let high_qos = ProcessPowerThrottlingState {
+                    version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                    control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+                    state_mask: 0,
+                };
+                let high_qos_applied = set_power_throttling_state(handle, &high_qos);
+                prio_ok = boosted_priority || high_qos_applied;
+            }
+
+            let mut original_affinity_mask = None;
+            let mut affinity_pinned = false;
+            if let Some(mask) = affinity_mask.filter(|&m| m != 0) {
+                let (mut proc_aff, mut sys_aff) = (0usize, 0usize);
+                if GetProcessAffinityMask(handle, &mut proc_aff, &mut sys_aff) != 0 {
+                    original_affinity_mask = Some(proc_aff);
+                    let effective = mask & sys_aff;
+                    if effective != 0 {
+                        affinity_pinned = SetProcessAffinityMask(handle, effective) != 0;
+                    }
+                }
+            }
+
+            BoostApplyResult {
+                success: prio_ok || affinity_pinned,
+                original_priority_class: original_priority,
+                original_power_throttling: original_throttling,
+                original_affinity_mask,
+                affinity_pinned,
+            }
+        }
+    }
+
+    fn trim_working_set(&self, pid: u32) -> f64 {
+        unsafe {
+            let handle = OpenProcess(
+                PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            );
+            if handle.is_null() {
+                return 0.0;
+            }
+            let _guard = ScopedHandle(handle);
+
+            let before_mb = Self::query_working_set_mb(handle);
+            if K32EmptyWorkingSet(handle) == 0 {
+                return 0.0;
+            }
+            let after_mb = Self::query_working_set_mb(handle);
+            let freed = before_mb - after_mb;
+            if freed > 0.0 {
+                (freed * 10.0).round() / 10.0
+            } else {
+                0.0
+            }
+        }
+    }
+
+    fn kill_process(&self, pid: u32, expected_start_time_utc: Option<DateTime<Utc>>) -> bool {
+        unsafe {
+            let handle = OpenProcess(
+                PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            );
+            if handle.is_null() {
+                return false;
+            }
+            let _guard = ScopedHandle(handle);
+
+            if let Some(expected) = expected_start_time_utc {
+                let (mut creation, mut exit, mut kernel, mut user) = (
+                    std::mem::zeroed(),
+                    std::mem::zeroed(),
+                    std::mem::zeroed(),
+                    std::mem::zeroed(),
+                );
+                if GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) != 0 {
+                    if let Some(actual) = filetime_to_utc(creation) {
+                        if (actual - expected).num_milliseconds().abs() > 2000 {
+                            return false;
+                        }
+                    }
+                }
+            }
+
+            TerminateProcess(handle, 1) != 0
+        }
+    }
+
+    fn restore_process(&self, request: &RestoreProcessRequest) -> bool {
+        unsafe {
+            let mut access = PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION;
+            if request.was_suspended {
+                access |= PROCESS_SUSPEND_RESUME;
+            }
+            let handle = OpenProcess(access, 0, request.pid);
+            if handle.is_null() {
+                return false;
+            }
+            let _guard = ScopedHandle(handle);
+
+            if let Some(expected) = request.expected_start_time_utc {
+                let (mut creation, mut exit, mut kernel, mut user) = (
+                    std::mem::zeroed(),
+                    std::mem::zeroed(),
+                    std::mem::zeroed(),
+                    std::mem::zeroed(),
+                );
+                if GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) != 0 {
+                    if let Some(actual) = filetime_to_utc(creation) {
+                        if (actual - expected).num_milliseconds().abs() > 2000 {
+                            return false;
+                        }
+                    }
+                }
+            }
+
+            let resumed = if request.was_suspended {
+                nt_resume_process(handle) == 0
+            } else {
+                true
+            };
+
+            let restored_prio = request.original_priority_class == 0
+                || SetPriorityClass(handle, request.original_priority_class) != 0;
+
+            let mut restore_throttling = request.original_power_throttling.unwrap_or_default();
+            restore_throttling.version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+            let restored_eco = set_power_throttling_state(handle, &restore_throttling);
+
+            if let Some(orig_io) = request.original_io_priority {
+                let _ = nt_set_io_priority(handle, orig_io);
+            }
+
+            if let Some(orig_mem) = request.original_memory_priority {
+                let _ = set_memory_priority(handle, orig_mem);
+            }
+
+            if let Some(orig_aff) = request.original_affinity_mask.filter(|&m| m != 0) {
+                let _ = SetProcessAffinityMask(handle, orig_aff);
+            }
+
+            resumed || restored_prio || restored_eco
+        }
+    }
+}

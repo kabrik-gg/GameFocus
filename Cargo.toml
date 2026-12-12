@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/gamefocus-core",
+    "crates/gamefocus-app",
+]
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true
+codegen-units = 1

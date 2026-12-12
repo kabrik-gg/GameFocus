@@ -1,0 +1,184 @@
+use std::collections::HashSet;
+use std::ffi::c_void;
+
+use windows_sys::core::GUID;
+use windows_sys::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+use windows_sys::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+};
+
+const CLSID_MM_DEVICE_ENUMERATOR: GUID = GUID {
+    data1: 0xBCDE0395,
+    data2: 0xE52F,
+    data3: 0x467C,
+    data4: [0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E],
+};
+
+const IID_IMM_DEVICE_ENUMERATOR: GUID = GUID {
+    data1: 0xA95664D2,
+    data2: 0x9614,
+    data3: 0x4F35,
+    data4: [0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6],
+};
+
+const IID_IAUDIO_SESSION_MANAGER2: GUID = GUID {
+    data1: 0x77AA99A0,
+    data2: 0x1BD6,
+    data3: 0x484F,
+    data4: [0x8B, 0xC7, 0x2C, 0x65, 0x4C, 0x9A, 0x9B, 0x6F],
+};
+
+const IID_IAUDIO_SESSION_CONTROL2: GUID = GUID {
+    data1: 0xBFB7FF88,
+    data2: 0x7239,
+    data3: 0x4FC9,
+    data4: [0x8F, 0xA2, 0x07, 0xC9, 0x50, 0xBE, 0x9C, 0x6D],
+};
+
+const E_RENDER: i32 = 0;
+const E_MULTIMEDIA: i32 = 1;
+const AUDIO_SESSION_STATE_ACTIVE: i32 = 1;
+
+#[repr(C)]
+struct ComObject {
+    vtable: *const *const c_void,
+}
+
+unsafe fn release(obj: *mut c_void) {
+    if obj.is_null() {
+        return;
+    }
+    let vtbl = (*(obj as *const ComObject)).vtable;
+    let rel: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*vtbl.add(2));
+    let _ = rel(obj);
+}
+
+unsafe fn query_interface(obj: *mut c_void, iid: &GUID) -> *mut c_void {
+    if obj.is_null() {
+        return std::ptr::null_mut();
+    }
+    let vtbl = (*(obj as *const ComObject)).vtable;
+    let qi: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32 =
+        std::mem::transmute(*vtbl.add(0));
+    let mut out: *mut c_void = std::ptr::null_mut();
+    if qi(obj, iid as *const GUID, &mut out) == 0 {
+        out
+    } else {
+        std::ptr::null_mut()
+    }
+}
+
+pub fn get_active_audio_process_ids() -> HashSet<u32> {
+    let mut pids = HashSet::new();
+
+    unsafe {
+        let hr_init = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+        let should_uninit = hr_init == S_OK || hr_init == S_FALSE;
+        if !should_uninit && hr_init != RPC_E_CHANGED_MODE {
+            return pids;
+        }
+
+        let mut enumerator: *mut c_void = std::ptr::null_mut();
+        let hr = CoCreateInstance(
+            &CLSID_MM_DEVICE_ENUMERATOR,
+            std::ptr::null_mut(),
+            CLSCTX_ALL,
+            &IID_IMM_DEVICE_ENUMERATOR,
+            &mut enumerator,
+        );
+        if hr != 0 || enumerator.is_null() {
+            if should_uninit {
+                CoUninitialize();
+            }
+            return pids;
+        }
+
+        // IMMDeviceEnumerator::GetDefaultAudioEndpoint is vtable index 4
+        let mut device: *mut c_void = std::ptr::null_mut();
+        let get_default: unsafe extern "system" fn(*mut c_void, i32, i32, *mut *mut c_void) -> i32 =
+            std::mem::transmute(*(*((enumerator) as *const ComObject)).vtable.add(4));
+        if get_default(enumerator, E_RENDER, E_MULTIMEDIA, &mut device) == 0 && !device.is_null() {
+            // IMMDevice::Activate is vtable index 3
+            let mut manager: *mut c_void = std::ptr::null_mut();
+            let activate: unsafe extern "system" fn(
+                *mut c_void,
+                *const GUID,
+                u32,
+                *mut c_void,
+                *mut *mut c_void,
+            ) -> i32 = std::mem::transmute(*(*((device) as *const ComObject)).vtable.add(3));
+            if activate(
+                device,
+                &IID_IAUDIO_SESSION_MANAGER2,
+                CLSCTX_ALL,
+                std::ptr::null_mut(),
+                &mut manager,
+            ) == 0
+                && !manager.is_null()
+            {
+                // IAudioSessionManager2::GetSessionEnumerator is vtable index 5
+                let mut session_enum: *mut c_void = std::ptr::null_mut();
+                let get_enum: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+                    std::mem::transmute(*(*((manager) as *const ComObject)).vtable.add(5));
+                if get_enum(manager, &mut session_enum) == 0 && !session_enum.is_null() {
+                    // IAudioSessionEnumerator: GetCount = 3, GetSession = 4
+                    let get_count: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 =
+                        std::mem::transmute(*(*((session_enum) as *const ComObject)).vtable.add(3));
+                    let get_session: unsafe extern "system" fn(
+                        *mut c_void,
+                        i32,
+                        *mut *mut c_void,
+                    ) -> i32 =
+                        std::mem::transmute(*(*((session_enum) as *const ComObject)).vtable.add(4));
+
+                    let mut count: i32 = 0;
+                    if get_count(session_enum, &mut count) == 0 && count > 0 {
+                        for i in 0..count {
+                            let mut ctrl: *mut c_void = std::ptr::null_mut();
+                            if get_session(session_enum, i, &mut ctrl) == 0 && !ctrl.is_null() {
+                                // IAudioSessionControl::GetState is vtable index 3
+                                let mut state: i32 = 0;
+                                let get_state: unsafe extern "system" fn(
+                                    *mut c_void,
+                                    *mut i32,
+                                ) -> i32 = std::mem::transmute(
+                                    *(*((ctrl) as *const ComObject)).vtable.add(3),
+                                );
+                                if get_state(ctrl, &mut state) == 0
+                                    && state == AUDIO_SESSION_STATE_ACTIVE
+                                {
+                                    let ctrl2 = query_interface(ctrl, &IID_IAUDIO_SESSION_CONTROL2);
+                                    if !ctrl2.is_null() {
+                                        // IAudioSessionControl2::GetProcessId is vtable index 14
+                                        let get_pid: unsafe extern "system" fn(
+                                            *mut c_void,
+                                            *mut u32,
+                                        ) -> i32 = std::mem::transmute(
+                                            *(*((ctrl2) as *const ComObject)).vtable.add(14),
+                                        );
+                                        let mut pid: u32 = 0;
+                                        if get_pid(ctrl2, &mut pid) == 0 && pid > 4 {
+                                            pids.insert(pid);
+                                        }
+                                        release(ctrl2);
+                                    }
+                                }
+                                release(ctrl);
+                            }
+                        }
+                    }
+                    release(session_enum);
+                }
+                release(manager);
+            }
+            release(device);
+        }
+        release(enumerator);
+
+        if should_uninit {
+            CoUninitialize();
+        }
+    }
+
+    pids
+}

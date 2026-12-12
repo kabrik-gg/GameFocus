@@ -1,0 +1,2215 @@
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use chrono::{DateTime, Local, Utc};
+
+use crate::models::{
+    ActiveGameInfo, ActivityLogEntry, AppConfig, AppRule, BackgroundOffenderRecord,
+    BackgroundProcessInfo, GameEntry, GameProfileMode, GameSessionRecord, GameSource,
+    MonitorSnapshot, SuggestedGameInfo, ThrottleAction, ThrottledProcessInfo,
+};
+use crate::native::win32::ProcessPowerThrottlingState;
+use crate::services::cpu_topology::{parse_affinity_mask, CpuTopologyInfo};
+use crate::services::defender::DefenderControlService;
+use crate::services::discord_games::DiscordGameDatabase;
+use crate::services::dnd::DoNotDisturbService;
+use crate::services::gpu_preference::GpuPreferenceService;
+use crate::services::network_qos::NetworkQoSService;
+use crate::services::power_plan::PowerPlanService;
+use crate::services::power_status::PowerStatusService;
+use crate::services::process_controller::{
+    ProcessController, RestoreProcessRequest, RunningProcessSnapshot, ThrottleOptions,
+};
+use crate::services::protected::ProtectedProcesses;
+use crate::services::recovery::{
+    ActiveRecoveryState, ModifiedProcessRecoveryRecord, RecoveryStateService,
+};
+use crate::services::rules::RulesEngine;
+use crate::services::session_stats::SessionStatsService;
+use crate::services::standby_memory::StandbyMemoryService;
+use crate::services::timer_resolution::TimerResolutionService;
+use crate::services::torrent::TorrentControlService;
+use crate::services::windows_services::WindowsServicesControlService;
+
+#[derive(Debug, Clone)]
+struct TrackedThrottleState {
+    pid: u32,
+    process_name: String,
+    executable_path: Option<String>,
+    start_time_utc: Option<DateTime<Utc>>,
+    original_priority_class: u32,
+    original_power_throttling: Option<ProcessPowerThrottlingState>,
+    original_io_priority: Option<i32>,
+    original_memory_priority: Option<u32>,
+    original_affinity_mask: Option<usize>,
+    applied_priority_class: u32,
+    applied_action: ThrottleAction,
+    eco_qos_enabled: bool,
+    io_priority_lowered: bool,
+    memory_priority_lowered: bool,
+    affinity_restricted: bool,
+    is_suspended: bool,
+    is_pro_balance: bool,
+    reason_tag: String,
+    cpu_percent: f64,
+    working_set_mb: f64,
+    last_trim_utc: Option<DateTime<Utc>>,
+    low_cpu_since_utc: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone)]
+struct BoostedGameState {
+    pid: u32,
+    start_time_utc: Option<DateTime<Utc>>,
+    original_priority_class: u32,
+    original_power_throttling: Option<ProcessPowerThrottlingState>,
+    original_affinity_mask: Option<usize>,
+    applied_priority_boost: bool,
+    applied_affinity_mask: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+struct CpuSample {
+    cpu_total_ms: f64,
+    timestamp_utc: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveSessionAccumulator {
+    game_id: String,
+    game_name: String,
+    started_at_utc: DateTime<Utc>,
+    peak_throttled_count: i32,
+    total_trimmed_mb: f64,
+    cpu_sum: f64,
+    cpu_sample_ticks: i32,
+    standby_purge_count: i32,
+    offenders_by_name: HashMap<String, BackgroundOffenderRecord>,
+}
+
+#[derive(Default)]
+pub struct MonitorCallbacks {
+    pub on_snapshot: Option<Box<dyn Fn(MonitorSnapshot) + Send + Sync>>,
+    pub on_notification: Option<Box<dyn Fn(String, String) + Send + Sync>>,
+    pub on_session_completed: Option<Box<dyn Fn() + Send + Sync>>,
+}
+
+pub struct MonitorDependencies {
+    pub power_plan_service: Option<PowerPlanService>,
+    pub dnd_service: Option<DoNotDisturbService>,
+    pub recovery_state_service: Option<RecoveryStateService>,
+    pub cpu_topology: CpuTopologyInfo,
+    pub session_stats_service: Option<SessionStatsService>,
+    pub gpu_preference_service: Option<GpuPreferenceService>,
+    pub timer_resolution_service: Option<TimerResolutionService>,
+    pub power_status_service: Option<PowerStatusService>,
+    pub torrent_control_service: Option<TorrentControlService>,
+    pub windows_services_control: Option<WindowsServicesControlService>,
+    pub defender_control: Option<DefenderControlService>,
+    pub standby_memory_service: Option<StandbyMemoryService>,
+    pub network_qos_service: Option<NetworkQoSService>,
+    pub discord_database: Option<Arc<DiscordGameDatabase>>,
+}
+
+impl Default for MonitorDependencies {
+    fn default() -> Self {
+        Self {
+            power_plan_service: None,
+            dnd_service: None,
+            recovery_state_service: None,
+            cpu_topology: CpuTopologyInfo::default(),
+            session_stats_service: None,
+            gpu_preference_service: None,
+            timer_resolution_service: None,
+            power_status_service: None,
+            torrent_control_service: None,
+            windows_services_control: None,
+            defender_control: None,
+            standby_memory_service: None,
+            network_qos_service: None,
+            discord_database: None,
+        }
+    }
+}
+
+struct SharedState {
+    config: AppConfig,
+    discovered_games: Vec<GameEntry>,
+    discord_database: Arc<DiscordGameDatabase>,
+    force_game_mode: bool,
+    temporary_pause_until_utc: Option<DateTime<Utc>>,
+    known_start_times_by_pid: HashMap<u32, Option<DateTime<Utc>>>,
+    logs: Vec<ActivityLogEntry>,
+}
+
+struct EngineState {
+    throttled_by_pid: HashMap<u32, TrackedThrottleState>,
+    boosted_games_by_pid: HashMap<u32, BoostedGameState>,
+    session_exempt_pids: HashSet<u32>,
+    cpu_samples_by_pid: HashMap<u32, CpuSample>,
+    high_cpu_since_utc_by_pid: HashMap<u32, DateTime<Utc>>,
+    notified_suggested_names: HashSet<String>,
+    was_game_mode_active: bool,
+    grace_deadline_utc: Option<DateTime<Utc>>,
+    original_power_plan_guid: Option<String>,
+    original_toast_enabled: Option<u32>,
+    stopped_update_services: Vec<String>,
+    defender_disabled_by_us: bool,
+    last_standby_purge_utc: Option<DateTime<Utc>>,
+    fullscreen_candidate_name: Option<String>,
+    fullscreen_candidate_since_utc: Option<DateTime<Utc>>,
+    active_session: Option<ActiveSessionAccumulator>,
+    deps: MonitorDependencies,
+}
+
+pub struct GameMonitorService {
+    process_controller: Arc<dyn ProcessController>,
+    utc_now: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
+    shared: Mutex<SharedState>,
+    engine: Mutex<EngineState>,
+    callbacks: Mutex<MonitorCallbacks>,
+    stop_flag: AtomicBool,
+    wake_signal: (Mutex<bool>, Condvar),
+    worker_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl GameMonitorService {
+    pub fn new(
+        process_controller: Arc<dyn ProcessController>,
+        initial_config: AppConfig,
+        discovered_games: Vec<GameEntry>,
+        utc_now: Option<Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>>,
+        mut deps: MonitorDependencies,
+    ) -> Arc<Self> {
+        let now_fn: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync> =
+            utc_now.unwrap_or_else(|| Arc::new(Utc::now));
+        let discord_db = deps
+            .discord_database
+            .take()
+            .unwrap_or_else(|| Arc::new(DiscordGameDatabase::empty()));
+
+        Arc::new(Self {
+            process_controller,
+            utc_now: now_fn,
+            shared: Mutex::new(SharedState {
+                config: initial_config,
+                discovered_games,
+                discord_database: discord_db,
+                force_game_mode: false,
+                temporary_pause_until_utc: None,
+                known_start_times_by_pid: HashMap::new(),
+                logs: Vec::new(),
+            }),
+            engine: Mutex::new(EngineState {
+                throttled_by_pid: HashMap::new(),
+                boosted_games_by_pid: HashMap::new(),
+                session_exempt_pids: HashSet::new(),
+                cpu_samples_by_pid: HashMap::new(),
+                high_cpu_since_utc_by_pid: HashMap::new(),
+                notified_suggested_names: HashSet::new(),
+                was_game_mode_active: false,
+                grace_deadline_utc: None,
+                original_power_plan_guid: None,
+                original_toast_enabled: None,
+                stopped_update_services: Vec::new(),
+                defender_disabled_by_us: false,
+                last_standby_purge_utc: None,
+                fullscreen_candidate_name: None,
+                fullscreen_candidate_since_utc: None,
+                active_session: None,
+                deps,
+            }),
+            callbacks: Mutex::new(MonitorCallbacks::default()),
+            stop_flag: AtomicBool::new(false),
+            wake_signal: (Mutex::new(false), Condvar::new()),
+            worker_thread: Mutex::new(None),
+        })
+    }
+
+    pub fn set_callbacks(&self, callbacks: MonitorCallbacks) {
+        if let Ok(mut guard) = self.callbacks.lock() {
+            *guard = callbacks;
+        }
+    }
+
+    pub fn start(self: &Arc<Self>) {
+        let mut guard = self.worker_thread.lock().unwrap();
+        if guard.is_some() {
+            return;
+        }
+        self.stop_flag.store(false, Ordering::SeqCst);
+        let svc = Arc::clone(self);
+        let handle = thread::spawn(move || svc.run_loop());
+        *guard = Some(handle);
+    }
+
+    pub fn stop(&self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        self.notify_wake();
+        let handle = self.worker_thread.lock().unwrap().take();
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+    }
+
+    fn notify_wake(&self) {
+        let (lock, cv) = &self.wake_signal;
+        if let Ok(mut ready) = lock.lock() {
+            *ready = true;
+            cv.notify_all();
+        }
+    }
+
+    fn run_loop(&self) {
+        let _ = self.run_single_tick();
+        while !self.stop_flag.load(Ordering::SeqCst) {
+            let interval_ms = {
+                let s = self.shared.lock().unwrap();
+                s.config.poll_interval_ms.clamp(500, 30000) as u64
+            };
+
+            let (lock, cv) = &self.wake_signal;
+            if let Ok(mut ready) = lock.lock() {
+                if !*ready {
+                    let (guard, _) = cv
+                        .wait_timeout(ready, Duration::from_millis(interval_ms))
+                        .unwrap();
+                    ready = guard;
+                }
+                *ready = false;
+            }
+
+            if self.stop_flag.load(Ordering::SeqCst) {
+                break;
+            }
+            let _ = self.run_single_tick();
+        }
+    }
+
+    pub fn trigger_immediate_tick_async(self: &Arc<Self>) {
+        self.notify_wake();
+    }
+
+    pub fn update_config(&self, new_config: AppConfig) {
+        let mut s = self.shared.lock().unwrap();
+        s.config = new_config;
+    }
+
+    pub fn update_discovered_games(&self, discovered_games: Vec<GameEntry>) {
+        let mut s = self.shared.lock().unwrap();
+        s.discovered_games = discovered_games;
+    }
+
+    pub fn update_discord_database(&self, db: Arc<DiscordGameDatabase>) {
+        let mut s = self.shared.lock().unwrap();
+        s.discord_database = db;
+    }
+
+    pub fn exempt_pid_for_session(&self, pid: u32) {
+        let mut eng = self.engine.lock().unwrap();
+        eng.session_exempt_pids.insert(pid);
+        if let Some(state) = eng.throttled_by_pid.remove(&pid) {
+            self.restore_tracked_process(&state);
+            self.log_external_message(&format!(
+                "Ограничение снято до конца сессии: {}.exe (PID {})",
+                state.process_name, pid
+            ));
+        }
+    }
+
+    pub fn set_force_game_mode(&self, enabled: bool) {
+        let mut s = self.shared.lock().unwrap();
+        if s.force_game_mode == enabled {
+            return;
+        }
+        s.force_game_mode = enabled;
+        if enabled {
+            s.config.monitoring_enabled = true;
+            s.temporary_pause_until_utc = None;
+        }
+        Self::push_log(
+            &mut s.logs,
+            if enabled {
+                "Включён принудительный игровой режим"
+            } else {
+                "Принудительный игровой режим выключен"
+            },
+        );
+    }
+
+    pub fn is_force_game_mode(&self) -> bool {
+        self.shared.lock().unwrap().force_game_mode
+    }
+
+    pub fn is_monitoring_enabled(&self) -> bool {
+        self.shared.lock().unwrap().config.monitoring_enabled
+    }
+
+    pub fn set_monitoring_enabled(&self, enabled: bool) {
+        let mut s = self.shared.lock().unwrap();
+        if s.config.monitoring_enabled == enabled {
+            return;
+        }
+        s.config.monitoring_enabled = enabled;
+        if !enabled {
+            s.temporary_pause_until_utc = None;
+        }
+        Self::push_log(
+            &mut s.logs,
+            if enabled {
+                "Мониторинг возобновлён"
+            } else {
+                "Мониторинг поставлен на паузу"
+            },
+        );
+    }
+
+    pub fn pause_temporarily(&self, duration_secs: i64) {
+        let mut s = self.shared.lock().unwrap();
+        s.temporary_pause_until_utc =
+            Some((self.utc_now)() + chrono::Duration::seconds(duration_secs));
+        let mins = ((duration_secs as f64) / 60.0).ceil().max(1.0) as i64;
+        Self::push_log(&mut s.logs, &format!("Ограничения сняты на {} мин", mins));
+    }
+
+    pub fn cancel_temporary_pause(&self) {
+        let mut s = self.shared.lock().unwrap();
+        if s.temporary_pause_until_utc.is_none() {
+            return;
+        }
+        s.temporary_pause_until_utc = None;
+        Self::push_log(&mut s.logs, "Временная пауза ограничений отменена");
+    }
+
+    pub fn is_temporarily_paused(&self) -> bool {
+        self.shared
+            .lock()
+            .unwrap()
+            .temporary_pause_until_utc
+            .is_some()
+    }
+
+    pub fn log_external_message(&self, message: &str) {
+        let mut s = self.shared.lock().unwrap();
+        Self::push_log(&mut s.logs, message);
+    }
+
+    pub fn kill_game_process(&self, pid: u32) -> bool {
+        let expected_start = {
+            let s = self.shared.lock().unwrap();
+            s.known_start_times_by_pid.get(&pid).copied().flatten()
+        };
+        let killed = self.process_controller.kill_process(pid, expected_start);
+        self.log_external_message(&if killed {
+            format!("Завершён процесс игры (PID {})", pid)
+        } else {
+            format!("Не удалось завершить процесс игры (PID {})", pid)
+        });
+        killed
+    }
+
+    pub fn restore_all(&self) {
+        let cfg = self.shared.lock().unwrap().config.clone();
+        let mut eng = self.engine.lock().unwrap();
+        self.restore_all_internal(
+            &mut eng,
+            Some("Восстановление всех процессов при выходе"),
+            false,
+            &cfg,
+        );
+    }
+
+    pub fn run_single_tick(&self) -> MonitorSnapshot {
+        let mut eng = self.engine.lock().unwrap();
+        let now = (self.utc_now)();
+
+        let (config_snapshot, all_games, discord_db, force_mode, temp_pause_until) = {
+            let mut s = self.shared.lock().unwrap();
+            if let Some(until) = s.temporary_pause_until_utc {
+                if now >= until {
+                    s.temporary_pause_until_utc = None;
+                    Self::push_log(&mut s.logs, "Временная пауза завершена — мониторинг возобновлён");
+                }
+            }
+            let mut combined = s.discovered_games.clone();
+            combined.extend(s.config.manual_games.clone());
+            (
+                s.config.clone(),
+                combined,
+                Arc::clone(&s.discord_database),
+                s.force_game_mode,
+                s.temporary_pause_until_utc,
+            )
+        };
+
+        let mem_load = self.process_controller.get_system_memory_load_percent();
+        let avail_mem_mb = self.process_controller.get_available_physical_memory_mb();
+        let is_on_battery = eng
+            .deps
+            .power_status_service
+            .as_ref()
+            .is_some_and(|ps| ps.is_on_battery());
+
+        let temp_pause_remaining = temp_pause_until.map(|until| {
+            let rem_ms = (until - now).num_milliseconds();
+            ((rem_ms as f64) / 1000.0).ceil().max(1.0) as i32
+        });
+
+        if !config_snapshot.monitoring_enabled || temp_pause_until.is_some() {
+            let needs_restore = !eng.throttled_by_pid.is_empty()
+                || !eng.boosted_games_by_pid.is_empty()
+                || eng.was_game_mode_active
+                || eng.original_power_plan_guid.is_some()
+                || eng.original_toast_enabled.is_some()
+                || !eng.stopped_update_services.is_empty()
+                || eng.defender_disabled_by_us
+                || eng
+                    .deps
+                    .timer_resolution_service
+                    .as_ref()
+                    .is_some_and(|t| t.is_active())
+                || eng
+                    .deps
+                    .network_qos_service
+                    .as_ref()
+                    .is_some_and(|n| n.has_active_policies())
+                || eng
+                    .deps
+                    .torrent_control_service
+                    .as_ref()
+                    .is_some_and(|t| t.is_controlled());
+
+            if needs_restore {
+                let msg = if temp_pause_until.is_some() {
+                    "Временная пауза — процессы восстановлены"
+                } else {
+                    "Мониторинг на паузе — процессы восстановлены"
+                };
+                self.restore_all_internal(&mut eng, Some(msg), false, &config_snapshot);
+            }
+
+            eng.grace_deadline_utc = None;
+            eng.was_game_mode_active = false;
+            eng.high_cpu_since_utc_by_pid.clear();
+
+            let snap = self.build_snapshot(
+                &eng,
+                &config_snapshot,
+                force_mode,
+                Vec::new(),
+                Vec::new(),
+                &[],
+                &HashMap::new(),
+                mem_load,
+                avail_mem_mb,
+                is_on_battery,
+                GameProfileMode::Default,
+                None,
+                temp_pause_remaining,
+                None,
+            );
+            drop(eng);
+            self.emit_snapshot(&snap);
+            return snap;
+        }
+
+        let running_processes = self.process_controller.get_session_processes();
+        let running_by_pid: HashMap<u32, &RunningProcessSnapshot> =
+            running_processes.iter().map(|p| (p.pid, p)).collect();
+        let cpu_percent_by_pid = self.update_cpu_samples(&mut eng, &running_processes, now);
+
+        {
+            let mut s = self.shared.lock().unwrap();
+            s.known_start_times_by_pid.clear();
+            for p in &running_processes {
+                s.known_start_times_by_pid.insert(p.pid, p.start_time_utc);
+            }
+        }
+
+        eng.throttled_by_pid
+            .retain(|pid, _| running_by_pid.contains_key(pid));
+        eng.boosted_games_by_pid
+            .retain(|pid, _| running_by_pid.contains_key(pid));
+
+        let (mut active_games, hidden_games) =
+            Self::detect_games(&running_processes, &all_games, &discord_db, &config_snapshot);
+
+        if active_games.is_empty() && config_snapshot.auto_activate_on_d3d_fullscreen {
+            if let Some(fg) = self.process_controller.get_foreground_window_info() {
+                if fg.is_d3d_fullscreen && fg.pid != self.process_controller.current_process_id()
+                {
+                    if RulesEngine::is_eligible_fullscreen_game_candidate(
+                        Some(&fg.process_name),
+                        fg.executable_path.as_deref(),
+                    ) {
+                        let norm = AppRule::normalize_process_name(Some(&fg.process_name));
+                        let game_id = format!("d3d:{}", norm);
+                        let dismissed = config_snapshot
+                            .dismissed_suggested_games
+                            .iter()
+                            .any(|d| d.eq_ignore_ascii_case(&norm));
+                        let disabled = config_snapshot
+                            .disabled_discovered_game_ids
+                            .iter()
+                            .any(|d| d.eq_ignore_ascii_case(&game_id));
+                        if !norm.is_empty() && !dismissed && !disabled {
+                            let display_name = fg
+                                .executable_path
+                                .as_deref()
+                                .and_then(|p| Path::new(p).file_stem())
+                                .and_then(|s| s.to_str())
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| norm.clone());
+                            let working_set_mb = running_by_pid
+                                .get(&fg.pid)
+                                .map(|p| p.working_set_mb)
+                                .unwrap_or(0.0);
+                            let profile = config_snapshot
+                                .game_profiles
+                                .iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case(&game_id))
+                                .map(|(_, &v)| v)
+                                .unwrap_or(GameProfileMode::Default);
+                            active_games.push(ActiveGameInfo {
+                                game_id,
+                                name: display_name,
+                                source: GameSource::Direct3D,
+                                pid: fg.pid,
+                                process_name: norm,
+                                executable_path: fg.executable_path,
+                                has_visible_window: true,
+                                working_set_mb,
+                                profile,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let any_game_running = !active_games.is_empty() || force_mode;
+        let active_profile =
+            Self::resolve_effective_profile(&active_games, is_on_battery, &config_snapshot);
+        let mut countdown_seconds: Option<i32> = None;
+        let mut should_throttle = false;
+
+        if any_game_running {
+            eng.grace_deadline_utc = None;
+            should_throttle = true;
+
+            if !eng.was_game_mode_active {
+                self.on_enter_game_mode(
+                    &mut eng,
+                    &config_snapshot,
+                    &active_games,
+                    active_profile,
+                    is_on_battery,
+                    now,
+                );
+            }
+        } else if eng.was_game_mode_active {
+            if config_snapshot.restore_delay_seconds <= 0 {
+                self.restore_all_internal(
+                    &mut eng,
+                    Some("Игра закрыта — фон восстановлен"),
+                    config_snapshot.show_notifications,
+                    &config_snapshot,
+                );
+            } else {
+                let deadline = *eng.grace_deadline_utc.get_or_insert_with(|| {
+                    now + chrono::Duration::seconds(config_snapshot.restore_delay_seconds as i64)
+                });
+                let remaining_secs = (deadline - now).num_milliseconds() as f64 / 1000.0;
+                if remaining_secs > 0.0 {
+                    should_throttle = true;
+                    countdown_seconds = Some(remaining_secs.ceil().max(1.0) as i32);
+                } else {
+                    self.restore_all_internal(
+                        &mut eng,
+                        Some("Игра закрыта — приоритет фоновых процессов восстановлен"),
+                        config_snapshot.show_notifications,
+                        &config_snapshot,
+                    );
+                    eng.grace_deadline_utc = None;
+                }
+            }
+        }
+
+        let mut suggested_game: Option<SuggestedGameInfo> = None;
+        if should_throttle {
+            eng.high_cpu_since_utc_by_pid.clear();
+            eng.fullscreen_candidate_name = None;
+            eng.fullscreen_candidate_since_utc = None;
+
+            self.apply_game_boosts(
+                &mut eng,
+                &active_games,
+                &running_by_pid,
+                &config_snapshot,
+                active_profile,
+                is_on_battery,
+            );
+            self.apply_game_gpu_preferences(&eng, &active_games, &config_snapshot);
+            self.apply_game_mode_throttling(
+                &mut eng,
+                &running_processes,
+                &cpu_percent_by_pid,
+                &active_games,
+                &all_games,
+                &config_snapshot,
+                active_profile,
+                mem_load,
+                now,
+            );
+            self.apply_standby_purge_if_needed(&mut eng, &config_snapshot, avail_mem_mb, now);
+            self.apply_network_qos_if_needed(&mut eng, &active_games, &config_snapshot);
+            self.update_active_session_metrics(
+                &mut eng,
+                &running_processes,
+                &cpu_percent_by_pid,
+                &active_games,
+            );
+        } else {
+            self.restore_all_boosted_games(&mut eng);
+            if config_snapshot.pro_balance_enabled {
+                self.apply_pro_balance_tick(
+                    &mut eng,
+                    &running_processes,
+                    &running_by_pid,
+                    &cpu_percent_by_pid,
+                    &config_snapshot,
+                    now,
+                );
+            } else if !eng.throttled_by_pid.is_empty() {
+                self.restore_all_internal(
+                    &mut eng,
+                    Some("ProBalance выключен — процессы восстановлены"),
+                    false,
+                    &config_snapshot,
+                );
+            }
+
+            suggested_game = self.detect_suggested_fullscreen_game(
+                &mut eng,
+                &config_snapshot,
+                &all_games,
+                now,
+            );
+        }
+
+        self.persist_recovery_state(&eng);
+        eng.was_game_mode_active = should_throttle;
+
+        let snap = self.build_snapshot(
+            &eng,
+            &config_snapshot,
+            force_mode,
+            active_games,
+            hidden_games,
+            &running_processes,
+            &cpu_percent_by_pid,
+            mem_load,
+            avail_mem_mb,
+            is_on_battery,
+            active_profile,
+            countdown_seconds,
+            None,
+            suggested_game,
+        );
+        drop(eng);
+        self.emit_snapshot(&snap);
+        snap
+    }
+
+    fn on_enter_game_mode(
+        &self,
+        eng: &mut EngineState,
+        config: &AppConfig,
+        active_games: &[ActiveGameInfo],
+        active_profile: GameProfileMode,
+        is_on_battery: bool,
+        now: DateTime<Utc>,
+    ) {
+        let primary_game = active_games.first();
+        let mut distinct_names = Vec::new();
+        for g in active_games {
+            if !distinct_names.contains(&g.name) {
+                distinct_names.push(g.name.clone());
+            }
+        }
+        let game_names = if distinct_names.is_empty() {
+            "Принудительный режим".to_string()
+        } else {
+            distinct_names.join(", ")
+        };
+
+        self.log_external_message(&format!("Активирован игровой режим: {}", game_names));
+
+        eng.active_session = Some(ActiveSessionAccumulator {
+            game_id: primary_game
+                .map(|g| g.game_id.clone())
+                .unwrap_or_else(|| "manual:forced".to_string()),
+            game_name: game_names.clone(),
+            started_at_utc: now,
+            peak_throttled_count: 0,
+            total_trimmed_mb: 0.0,
+            cpu_sum: 0.0,
+            cpu_sample_ticks: 0,
+            standby_purge_count: 0,
+            offenders_by_name: HashMap::new(),
+        });
+
+        let allow_heavy_power = !(is_on_battery && config.use_relaxed_profile_on_battery)
+            && active_profile != GameProfileMode::Relaxed;
+
+        if config.switch_power_plan_in_game && allow_heavy_power {
+            if let (Some(ref pps), Some(target_guid)) = (
+                &eng.deps.power_plan_service,
+                config.game_power_plan_guid.as_deref(),
+            ) {
+                if !target_guid.trim().is_empty() {
+                    if let Some(current) = pps.get_active_plan() {
+                        if !current.eq_ignore_ascii_case(target_guid)
+                            && pps.set_active_plan(target_guid)
+                        {
+                            eng.original_power_plan_guid = Some(current);
+                            self.log_external_message("Схема питания переключена на игровой режим");
+                        }
+                    }
+                }
+            }
+        }
+
+        if config.high_timer_resolution_in_game && allow_heavy_power {
+            if let Some(ref mut trs) = eng.deps.timer_resolution_service {
+                if trs.enable_high_resolution() {
+                    self.log_external_message("Таймер системы переведён в режим 0,5 мс");
+                }
+            }
+        }
+
+        if config.enable_do_not_disturb_in_game {
+            if let Some(ref dnd) = eng.deps.dnd_service {
+                if eng.original_toast_enabled.is_none() {
+                    eng.original_toast_enabled = dnd.enable_do_not_disturb();
+                    if eng.original_toast_enabled.is_some() {
+                        self.log_external_message("Включён режим «Не беспокоить» для уведомлений");
+                    }
+                }
+            }
+        }
+
+        if config.pause_windows_update_in_game {
+            if let Some(ref wsc) = eng.deps.windows_services_control {
+                let stopped = wsc.pause_update_services();
+                if !stopped.is_empty() {
+                    let joined = stopped.join(", ");
+                    for s in stopped {
+                        if !eng
+                            .stopped_update_services
+                            .iter()
+                            .any(|x| x.eq_ignore_ascii_case(&s))
+                        {
+                            eng.stopped_update_services.push(s);
+                        }
+                    }
+                    self.log_external_message(&format!(
+                        "Приостановлены службы обновлений: {}",
+                        joined
+                    ));
+                }
+            }
+        }
+
+        if config.pause_windows_search_in_game {
+            if let Some(ref wsc) = eng.deps.windows_services_control {
+                let stopped = wsc.pause_search_indexer();
+                if !stopped.is_empty() {
+                    for s in stopped {
+                        if !eng
+                            .stopped_update_services
+                            .iter()
+                            .any(|x| x.eq_ignore_ascii_case(&s))
+                        {
+                            eng.stopped_update_services.push(s);
+                        }
+                    }
+                    self.log_external_message("Индексация Windows Search приостановлена");
+                }
+            }
+        }
+
+        if config.defer_defender_scan_in_game {
+            if let Some(ref dc) = eng.deps.defender_control {
+                if dc.defer_scheduled_scan() {
+                    eng.defender_disabled_by_us = true;
+                    self.log_external_message("Плановая проверка Защитника Windows отложена");
+                }
+            }
+        }
+
+        if config.torrent_control_enabled {
+            if let Some(ref mut tc) = eng.deps.torrent_control_service {
+                if tc.engage(config) {
+                    self.log_external_message("Торрент-клиент переведён в игровой режим");
+                }
+            }
+        }
+
+        if config.show_notifications {
+            self.emit_notification(
+                "GameFocus: игровой режим",
+                &format!("Активно: {}", game_names),
+            );
+        }
+    }
+
+    fn apply_game_boosts(
+        &self,
+        eng: &mut EngineState,
+        active_games: &[ActiveGameInfo],
+        running_by_pid: &HashMap<u32, &RunningProcessSnapshot>,
+        config: &AppConfig,
+        active_profile: GameProfileMode,
+        is_on_battery: bool,
+    ) {
+        let relaxed_mode = active_profile == GameProfileMode::Relaxed
+            || (is_on_battery && config.use_relaxed_profile_on_battery);
+        let want_priority = config.boost_active_game_priority && !relaxed_mode;
+        let desired_affinity = if relaxed_mode {
+            None
+        } else {
+            parse_affinity_mask(
+                &config.custom_game_affinity_mask,
+                eng.deps.cpu_topology.logical_processor_count,
+            )
+            .or_else(|| {
+                if config.pin_game_to_performance_cores
+                    && eng.deps.cpu_topology.game_affinity_mask != 0
+                {
+                    Some(eng.deps.cpu_topology.game_affinity_mask)
+                } else {
+                    None
+                }
+            })
+        };
+
+        if !want_priority && desired_affinity.is_none() {
+            self.restore_all_boosted_games(eng);
+            return;
+        }
+
+        let active_pids: HashSet<u32> = active_games.iter().map(|g| g.pid).collect();
+        let to_restore: Vec<u32> = eng
+            .boosted_games_by_pid
+            .keys()
+            .copied()
+            .filter(|pid| !active_pids.contains(pid))
+            .collect();
+        for pid in to_restore {
+            self.restore_single_boosted_game(eng, pid);
+        }
+
+        for game in active_games {
+            if ProtectedProcesses::is_hard_protected(&game.process_name) {
+                continue;
+            }
+            if let Some(existing) = eng.boosted_games_by_pid.get(&game.pid) {
+                if existing.applied_priority_boost == want_priority
+                    && existing.applied_affinity_mask == desired_affinity
+                {
+                    continue;
+                }
+                self.restore_single_boosted_game(eng, game.pid);
+            }
+
+            let boost =
+                self.process_controller
+                    .apply_game_boost(game.pid, want_priority, desired_affinity);
+            if !boost.success {
+                continue;
+            }
+            let start_time = running_by_pid
+                .get(&game.pid)
+                .and_then(|s| s.start_time_utc);
+            eng.boosted_games_by_pid.insert(
+                game.pid,
+                BoostedGameState {
+                    pid: game.pid,
+                    start_time_utc: start_time,
+                    original_priority_class: boost.original_priority_class,
+                    original_power_throttling: boost.original_power_throttling,
+                    original_affinity_mask: boost.original_affinity_mask,
+                    applied_priority_boost: want_priority,
+                    applied_affinity_mask: if boost.affinity_pinned {
+                        desired_affinity
+                    } else {
+                        None
+                    },
+                },
+            );
+        }
+    }
+
+    fn apply_game_gpu_preferences(
+        &self,
+        eng: &EngineState,
+        active_games: &[ActiveGameInfo],
+        config: &AppConfig,
+    ) {
+        if !config.prefer_high_perf_gpu_for_games {
+            return;
+        }
+        let Some(ref gpu) = eng.deps.gpu_preference_service else {
+            return;
+        };
+        for game in active_games {
+            if let Some(exe) = game.executable_path.as_deref().filter(|s| !s.trim().is_empty()) {
+                if !gpu.is_high_performance_enabled(Some(exe))
+                    && gpu.set_high_performance(Some(exe), true)
+                {
+                    self.log_external_message(&format!(
+                        "Назначен высокопроизводительный GPU для {}",
+                        game.name
+                    ));
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_game_mode_throttling(
+        &self,
+        eng: &mut EngineState,
+        running_processes: &[RunningProcessSnapshot],
+        cpu_percent_by_pid: &HashMap<u32, f64>,
+        active_games: &[ActiveGameInfo],
+        all_games: &[GameEntry],
+        config: &AppConfig,
+        active_profile: GameProfileMode,
+        system_mem_load: i32,
+        now: DateTime<Utc>,
+    ) {
+        let active_game_pids: HashSet<u32> = active_games.iter().map(|g| g.pid).collect();
+        let mut active_game_dirs = Vec::new();
+        let mut seen_dirs = HashSet::new();
+
+        for ag in active_games {
+            if let Some(game) = all_games
+                .iter()
+                .find(|g| g.id.eq_ignore_ascii_case(&ag.game_id))
+            {
+                if let Some(ref dir) = game.install_directory {
+                    if !dir.trim().is_empty() && seen_dirs.insert(dir.to_lowercase()) {
+                        active_game_dirs.push(dir.clone());
+                    }
+                }
+            }
+        }
+
+        let mut per_game_rules: Vec<AppRule> = Vec::new();
+        for ag in active_games {
+            for (k, rules) in &config.per_game_rules {
+                if k.eq_ignore_ascii_case(&ag.game_id) {
+                    per_game_rules.extend(rules.clone());
+                }
+            }
+        }
+
+        let foreground_pid = if config.unthrottle_foreground_app {
+            self.process_controller.get_foreground_process_id()
+        } else {
+            None
+        };
+
+        let lower_io =
+            config.lower_background_io_priority && active_profile != GameProfileMode::Relaxed;
+        let lower_mem =
+            config.lower_background_memory_priority && active_profile != GameProfileMode::Relaxed;
+        let affinity_mask = if config.restrict_background_cpu_affinity
+            && active_profile != GameProfileMode::Relaxed
+            && eng.deps.cpu_topology.background_affinity_mask != 0
+        {
+            Some(eng.deps.cpu_topology.background_affinity_mask)
+        } else {
+            None
+        };
+
+        let should_periodic_trim =
+            config.smart_trim_enabled && system_mem_load >= config.smart_trim_memory_threshold_percent;
+        let should_initial_trim = config.smart_trim_enabled
+            && (config.smart_trim_on_game_start
+                || system_mem_load >= config.smart_trim_memory_threshold_percent);
+
+        let alive_pids: HashSet<u32> = running_processes.iter().map(|p| p.pid).collect();
+        eng.session_exempt_pids.retain(|pid| alive_pids.contains(pid));
+
+        let mut newly_throttled = 0usize;
+
+        for proc_snap in running_processes {
+            let cpu_pct = cpu_percent_by_pid.get(&proc_snap.pid).copied().unwrap_or(0.0);
+
+            if eng.session_exempt_pids.contains(&proc_snap.pid) {
+                if let Some(ex_state) = eng.throttled_by_pid.remove(&proc_snap.pid) {
+                    self.restore_tracked_process(&ex_state);
+                }
+                continue;
+            }
+
+            if foreground_pid == Some(proc_snap.pid) && !active_game_pids.contains(&proc_snap.pid)
+            {
+                if let Some(fg_state) = eng.throttled_by_pid.remove(&proc_snap.pid) {
+                    self.restore_tracked_process(&fg_state);
+                }
+                continue;
+            }
+
+            let target_action = RulesEngine::resolve_action(
+                proc_snap,
+                config,
+                &active_game_pids,
+                &active_game_dirs,
+                self.process_controller.current_process_id(),
+                active_profile,
+                Some(&per_game_rules),
+            );
+
+            if target_action == ThrottleAction::Ignore {
+                if let Some(existing) = eng.throttled_by_pid.remove(&proc_snap.pid) {
+                    self.restore_tracked_process(&existing);
+                }
+                continue;
+            }
+
+            if let Some(tracked) = eng.throttled_by_pid.get_mut(&proc_snap.pid) {
+                tracked.working_set_mb = proc_snap.working_set_mb;
+                tracked.executable_path = proc_snap.executable_path.clone();
+                tracked.cpu_percent = cpu_pct;
+
+                let options_changed = tracked.applied_action != target_action
+                    || tracked.is_pro_balance
+                    || tracked.memory_priority_lowered != lower_mem
+                    || (target_action != ThrottleAction::Suspend
+                        && (tracked.io_priority_lowered != lower_io
+                            || tracked.affinity_restricted != affinity_mask.is_some()));
+
+                if options_changed {
+                    let reapplied = self.process_controller.apply_throttle(
+                        proc_snap.pid,
+                        &ThrottleOptions {
+                            action: target_action,
+                            lower_io_priority: lower_io,
+                            lower_memory_priority: lower_mem,
+                            restrict_affinity_mask: affinity_mask,
+                            known_original_memory_priority: tracked.original_memory_priority,
+                        },
+                        Some(tracked.original_priority_class),
+                        tracked.original_power_throttling,
+                        tracked.original_io_priority,
+                        tracked.original_affinity_mask,
+                        tracked.is_suspended,
+                    );
+
+                    if reapplied.success {
+                        tracked.applied_action = target_action;
+                        tracked.applied_priority_class = reapplied.applied_priority_class;
+                        if tracked.original_memory_priority.is_none() {
+                            tracked.original_memory_priority = reapplied.original_memory_priority;
+                        }
+                        tracked.eco_qos_enabled = reapplied.eco_qos_enabled;
+                        tracked.io_priority_lowered = reapplied.io_priority_lowered;
+                        tracked.memory_priority_lowered = reapplied.memory_priority_lowered;
+                        tracked.affinity_restricted = reapplied.affinity_restricted;
+                        tracked.is_suspended = reapplied.is_suspended;
+                        tracked.is_pro_balance = false;
+                        tracked.reason_tag = if proc_snap.session_id == 0 {
+                            "Session 0".to_string()
+                        } else if target_action == ThrottleAction::Suspend {
+                            "Заморожен".to_string()
+                        } else {
+                            String::new()
+                        };
+                    }
+                }
+
+                let should_trim_now = if tracked.is_suspended {
+                    should_initial_trim && tracked.last_trim_utc.is_none()
+                } else if tracked.last_trim_utc.is_none() {
+                    should_initial_trim
+                } else {
+                    should_periodic_trim
+                        && tracked
+                            .last_trim_utc
+                            .is_some_and(|t| (now - t).num_seconds() >= 60)
+                };
+
+                if should_trim_now {
+                    tracked.last_trim_utc = Some(now);
+                    let freed = self.process_controller.trim_working_set(proc_snap.pid);
+                    if freed > 0.0 {
+                        if let Some(ref mut sess) = eng.active_session {
+                            sess.total_trimmed_mb += freed;
+                        }
+                    }
+                }
+
+                continue;
+            }
+
+            let applied = self.process_controller.apply_throttle(
+                proc_snap.pid,
+                &ThrottleOptions {
+                    action: target_action,
+                    lower_io_priority: lower_io,
+                    lower_memory_priority: lower_mem,
+                    restrict_affinity_mask: affinity_mask,
+                    known_original_memory_priority: None,
+                },
+                None,
+                None,
+                None,
+                None,
+                false,
+            );
+
+            if !applied.success {
+                continue;
+            }
+
+            let mut state = TrackedThrottleState {
+                pid: proc_snap.pid,
+                process_name: proc_snap.process_name.clone(),
+                executable_path: proc_snap.executable_path.clone(),
+                start_time_utc: proc_snap.start_time_utc,
+                original_priority_class: applied.original_priority_class,
+                original_power_throttling: applied.original_power_throttling,
+                original_io_priority: applied.original_io_priority,
+                original_memory_priority: applied.original_memory_priority,
+                original_affinity_mask: applied.original_affinity_mask,
+                applied_priority_class: applied.applied_priority_class,
+                applied_action: target_action,
+                eco_qos_enabled: applied.eco_qos_enabled,
+                io_priority_lowered: applied.io_priority_lowered,
+                memory_priority_lowered: applied.memory_priority_lowered,
+                affinity_restricted: applied.affinity_restricted,
+                is_suspended: applied.is_suspended,
+                is_pro_balance: false,
+                reason_tag: if proc_snap.session_id == 0 {
+                    "Session 0".to_string()
+                } else if target_action == ThrottleAction::Suspend {
+                    "Заморожен".to_string()
+                } else {
+                    String::new()
+                },
+                cpu_percent: cpu_pct,
+                working_set_mb: proc_snap.working_set_mb,
+                last_trim_utc: None,
+                low_cpu_since_utc: None,
+            };
+
+            if should_initial_trim {
+                state.last_trim_utc = Some(now);
+                let freed = self.process_controller.trim_working_set(proc_snap.pid);
+                if freed > 0.0 {
+                    if let Some(ref mut sess) = eng.active_session {
+                        sess.total_trimmed_mb += freed;
+                    }
+                }
+            }
+
+            eng.throttled_by_pid.insert(proc_snap.pid, state);
+            newly_throttled += 1;
+        }
+
+        if newly_throttled > 0 {
+            self.log_external_message(&format!(
+                "Ограничено процессов: +{} (всего в фоне: {})",
+                newly_throttled,
+                eng.throttled_by_pid.len()
+            ));
+        }
+    }
+
+    fn apply_standby_purge_if_needed(
+        &self,
+        eng: &mut EngineState,
+        config: &AppConfig,
+        avail_mem_mb: u64,
+        now: DateTime<Utc>,
+    ) {
+        if !config.purge_standby_memory_enabled || avail_mem_mb == 0 {
+            return;
+        }
+        if avail_mem_mb >= config.standby_purge_threshold_mb.max(0) as u64 {
+            return;
+        }
+        if eng
+            .last_standby_purge_utc
+            .is_some_and(|t| (now - t).num_seconds() < 120)
+        {
+            return;
+        }
+        let Some(ref sms) = eng.deps.standby_memory_service else {
+            return;
+        };
+        eng.last_standby_purge_utc = Some(now);
+        if sms.purge_standby_list() {
+            if let Some(ref mut sess) = eng.active_session {
+                sess.standby_purge_count += 1;
+            }
+            self.log_external_message(&format!(
+                "Standby RAM очищена (доступно было {} МБ)",
+                avail_mem_mb
+            ));
+        }
+    }
+
+    fn apply_network_qos_if_needed(
+        &self,
+        eng: &mut EngineState,
+        active_games: &[ActiveGameInfo],
+        config: &AppConfig,
+    ) {
+        let targets: Vec<String> = eng
+            .throttled_by_pid
+            .values()
+            .filter(|t| !t.is_suspended && !t.is_pro_balance)
+            .map(|t| t.process_name.clone())
+            .collect();
+        let game_exes: Vec<String> = active_games
+            .iter()
+            .map(|g| g.process_name.clone())
+            .collect();
+
+        let Some(ref mut qos) = eng.deps.network_qos_service else {
+            return;
+        };
+
+        if !config.throttle_background_network_in_game {
+            qos.clear_background_policies();
+        } else if !targets.is_empty() {
+            let _ = qos.apply_policies(&targets, config.network_throttle_limit_kbps);
+        }
+
+        if !config.prioritize_game_network_dscp {
+            qos.clear_game_dscp_policies();
+        } else if !game_exes.is_empty() {
+            let _ = qos.apply_game_dscp_policies(&game_exes, 46);
+        }
+    }
+
+    fn update_active_session_metrics(
+        &self,
+        eng: &mut EngineState,
+        running_processes: &[RunningProcessSnapshot],
+        cpu_percent_by_pid: &HashMap<u32, f64>,
+        active_games: &[ActiveGameInfo],
+    ) {
+        let throttled_count = eng.throttled_by_pid.len() as i32;
+        let Some(ref mut sess) = eng.active_session else {
+            return;
+        };
+        if throttled_count > sess.peak_throttled_count {
+            sess.peak_throttled_count = throttled_count;
+        }
+
+        let game_pids: HashSet<u32> = active_games.iter().map(|g| g.pid).collect();
+        let current_pid = self.process_controller.current_process_id();
+        let bg_cpu: f64 = cpu_percent_by_pid
+            .iter()
+            .filter(|(&pid, _)| !game_pids.contains(&pid) && pid != current_pid)
+            .map(|(_, &pct)| pct)
+            .sum();
+
+        sess.cpu_sum += bg_cpu.min(100.0);
+        sess.cpu_sample_ticks += 1;
+
+        let mut tick_by_name: HashMap<String, (f64, f64)> = HashMap::new();
+        for p in running_processes {
+            if p.pid <= 4
+                || p.pid == current_pid
+                || game_pids.contains(&p.pid)
+                || ProtectedProcesses::is_hard_protected(&p.process_name)
+            {
+                continue;
+            }
+            let norm = AppRule::normalize_process_name(Some(&p.process_name));
+            if norm.is_empty() {
+                continue;
+            }
+            let cpu = cpu_percent_by_pid.get(&p.pid).copied().unwrap_or(0.0);
+            let entry = tick_by_name.entry(norm).or_insert((0.0, 0.0));
+            entry.0 += cpu;
+            entry.1 += p.working_set_mb;
+        }
+
+        for (name, (tick_cpu, tick_ram)) in tick_by_name {
+            let rec = sess
+                .offenders_by_name
+                .entry(name.clone())
+                .or_insert_with(|| BackgroundOffenderRecord {
+                    process_name: name,
+                    peak_cpu_percent: 0.0,
+                    peak_ram_mb: 0.0,
+                });
+            if tick_cpu > rec.peak_cpu_percent {
+                rec.peak_cpu_percent = tick_cpu;
+            }
+            if tick_ram > rec.peak_ram_mb {
+                rec.peak_ram_mb = tick_ram;
+            }
+        }
+    }
+
+    fn detect_suggested_fullscreen_game(
+        &self,
+        eng: &mut EngineState,
+        config: &AppConfig,
+        all_games: &[GameEntry],
+        now: DateTime<Utc>,
+    ) -> Option<SuggestedGameInfo> {
+        if !config.suggest_fullscreen_games {
+            eng.fullscreen_candidate_name = None;
+            eng.fullscreen_candidate_since_utc = None;
+            return None;
+        }
+
+        let fg = self.process_controller.get_foreground_window_info();
+        let Some(fg) = fg.filter(|f| {
+            f.is_fullscreen && f.pid != self.process_controller.current_process_id()
+        }) else {
+            eng.fullscreen_candidate_name = None;
+            eng.fullscreen_candidate_since_utc = None;
+            return None;
+        };
+
+        if !RulesEngine::is_eligible_fullscreen_game_candidate(
+            Some(&fg.process_name),
+            fg.executable_path.as_deref(),
+        ) {
+            eng.fullscreen_candidate_name = None;
+            eng.fullscreen_candidate_since_utc = None;
+            return None;
+        }
+
+        let norm = AppRule::normalize_process_name(Some(&fg.process_name));
+        if config
+            .dismissed_suggested_games
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(&norm))
+        {
+            return None;
+        }
+
+        let already_known = all_games.iter().any(|g| {
+            let exe_match = g
+                .executable_path
+                .as_deref()
+                .zip(fg.executable_path.as_deref())
+                .is_some_and(|(a, b)| !a.trim().is_empty() && a.eq_ignore_ascii_case(b));
+            let dir_match = g
+                .install_directory
+                .as_deref()
+                .zip(fg.executable_path.as_deref())
+                .is_some_and(|(dir, exe)| RulesEngine::is_path_inside_directory(exe, dir));
+            let name_match = g
+                .executable_names
+                .iter()
+                .any(|e| e.eq_ignore_ascii_case(&norm));
+            exe_match || dir_match || name_match
+        });
+
+        if already_known {
+            eng.fullscreen_candidate_name = None;
+            eng.fullscreen_candidate_since_utc = None;
+            return None;
+        }
+
+        if eng
+            .fullscreen_candidate_name
+            .as_deref()
+            .is_none_or(|c| !c.eq_ignore_ascii_case(&norm))
+        {
+            eng.fullscreen_candidate_name = Some(norm);
+            eng.fullscreen_candidate_since_utc = Some(now);
+            return None;
+        }
+
+        if eng
+            .fullscreen_candidate_since_utc
+            .is_some_and(|since| (now - since).num_seconds() >= 5)
+        {
+            let exe_path = fg.executable_path.clone().unwrap_or_default();
+            let display_name = Path::new(&exe_path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&norm)
+                .to_string();
+
+            if eng.notified_suggested_names.insert(norm.clone()) && config.show_notifications {
+                self.emit_notification(
+                    "GameFocus: похоже на игру",
+                    &format!(
+                        "Полноэкранное приложение «{}» — откройте окно, чтобы добавить в игры",
+                        display_name
+                    ),
+                );
+            }
+
+            return Some(SuggestedGameInfo {
+                pid: fg.pid,
+                process_name: norm,
+                executable_path: exe_path,
+                display_name,
+            });
+        }
+
+        None
+    }
+
+    fn apply_pro_balance_tick(
+        &self,
+        eng: &mut EngineState,
+        running_processes: &[RunningProcessSnapshot],
+        running_by_pid: &HashMap<u32, &RunningProcessSnapshot>,
+        cpu_percent_by_pid: &HashMap<u32, f64>,
+        config: &AppConfig,
+        now: DateTime<Utc>,
+    ) {
+        let foreground_pid = self.process_controller.get_foreground_process_id();
+        let empty_pids = HashSet::new();
+        let empty_dirs = Vec::new();
+        let current_pid = self.process_controller.current_process_id();
+
+        eng.high_cpu_since_utc_by_pid
+            .retain(|pid, _| running_by_pid.contains_key(pid));
+
+        for proc_snap in running_processes {
+            let cpu_pct = cpu_percent_by_pid.get(&proc_snap.pid).copied().unwrap_or(0.0);
+
+            if proc_snap.session_id == 0
+                || proc_snap.pid == current_pid
+                || foreground_pid == Some(proc_snap.pid)
+                || ProtectedProcesses::is_hard_protected(&proc_snap.process_name)
+                || (config.skip_audio_playing_processes && proc_snap.is_playing_audio)
+            {
+                eng.high_cpu_since_utc_by_pid.remove(&proc_snap.pid);
+                if eng
+                    .throttled_by_pid
+                    .get(&proc_snap.pid)
+                    .is_some_and(|t| t.is_pro_balance)
+                {
+                    if let Some(state) = eng.throttled_by_pid.remove(&proc_snap.pid) {
+                        self.restore_tracked_process(&state);
+                    }
+                }
+                continue;
+            }
+
+            let rule_action = RulesEngine::resolve_action(
+                proc_snap,
+                config,
+                &empty_pids,
+                &empty_dirs,
+                current_pid,
+                GameProfileMode::Default,
+                None,
+            );
+            let explicitly_whitelisted = rule_action == ThrottleAction::Ignore
+                && config.rules.iter().any(|r| {
+                    AppRule::normalize_process_name(Some(&r.process_name)) == proc_snap.process_name
+                        && r.action == ThrottleAction::Ignore
+                });
+            if explicitly_whitelisted {
+                eng.high_cpu_since_utc_by_pid.remove(&proc_snap.pid);
+                continue;
+            }
+
+            if let Some(tracked) = eng.throttled_by_pid.get_mut(&proc_snap.pid) {
+                if tracked.is_pro_balance {
+                    tracked.cpu_percent = cpu_pct;
+                    tracked.working_set_mb = proc_snap.working_set_mb;
+
+                    if cpu_pct < (config.pro_balance_cpu_threshold_percent as f64) * 0.5 {
+                        let low_since = *tracked.low_cpu_since_utc.get_or_insert(now);
+                        if (now - low_since).num_seconds() >= 5 {
+                            if let Some(removed) = eng.throttled_by_pid.remove(&proc_snap.pid) {
+                                self.restore_tracked_process(&removed);
+                                self.log_external_message(&format!(
+                                    "ProBalance: {}.exe восстановлен",
+                                    proc_snap.process_name
+                                ));
+                            }
+                        }
+                    } else {
+                        tracked.low_cpu_since_utc = None;
+                    }
+                    continue;
+                }
+            }
+
+            if cpu_pct >= config.pro_balance_cpu_threshold_percent as f64 {
+                let since = *eng
+                    .high_cpu_since_utc_by_pid
+                    .entry(proc_snap.pid)
+                    .or_insert(now);
+                if (now - since).num_seconds() >= config.pro_balance_trigger_seconds as i64 {
+                    let applied = self.process_controller.apply_throttle(
+                        proc_snap.pid,
+                        &ThrottleOptions {
+                            action: ThrottleAction::BelowNormal,
+                            lower_io_priority: false,
+                            lower_memory_priority: false,
+                            restrict_affinity_mask: None,
+                            known_original_memory_priority: None,
+                        },
+                        None,
+                        None,
+                        None,
+                        None,
+                        false,
+                    );
+                    if applied.success {
+                        eng.throttled_by_pid.insert(
+                            proc_snap.pid,
+                            TrackedThrottleState {
+                                pid: proc_snap.pid,
+                                process_name: proc_snap.process_name.clone(),
+                                executable_path: proc_snap.executable_path.clone(),
+                                start_time_utc: proc_snap.start_time_utc,
+                                original_priority_class: applied.original_priority_class,
+                                original_power_throttling: applied.original_power_throttling,
+                                original_io_priority: applied.original_io_priority,
+                                original_memory_priority: applied.original_memory_priority,
+                                original_affinity_mask: applied.original_affinity_mask,
+                                applied_priority_class: applied.applied_priority_class,
+                                applied_action: ThrottleAction::BelowNormal,
+                                eco_qos_enabled: applied.eco_qos_enabled,
+                                io_priority_lowered: false,
+                                memory_priority_lowered: false,
+                                affinity_restricted: false,
+                                is_suspended: false,
+                                is_pro_balance: true,
+                                reason_tag: "ProBalance".to_string(),
+                                cpu_percent: cpu_pct,
+                                working_set_mb: proc_snap.working_set_mb,
+                                last_trim_utc: None,
+                                low_cpu_since_utc: None,
+                            },
+                        );
+                        eng.high_cpu_since_utc_by_pid.remove(&proc_snap.pid);
+                        self.log_external_message(&format!(
+                            "ProBalance: {}.exe ({:.1}% CPU) ограничен",
+                            proc_snap.process_name, cpu_pct
+                        ));
+                    }
+                }
+            } else {
+                eng.high_cpu_since_utc_by_pid.remove(&proc_snap.pid);
+            }
+        }
+    }
+
+    fn restore_all_internal(
+        &self,
+        eng: &mut EngineState,
+        reason_log: Option<&str>,
+        emit_notification: bool,
+        config: &AppConfig,
+    ) {
+        let mut restored_count = 0usize;
+        let drained: Vec<TrackedThrottleState> = eng.throttled_by_pid.drain().map(|(_, v)| v).collect();
+        for state in drained {
+            if self.restore_tracked_process(&state) {
+                restored_count += 1;
+            }
+        }
+        eng.session_exempt_pids.clear();
+
+        self.restore_all_boosted_games(eng);
+
+        if let Some(ref mut trs) = eng.deps.timer_resolution_service {
+            if trs.is_active() {
+                trs.restore();
+            }
+        }
+
+        if let Some(orig_guid) = eng.original_power_plan_guid.take() {
+            if let Some(ref pps) = eng.deps.power_plan_service {
+                pps.set_active_plan(&orig_guid);
+                self.log_external_message("Схема питания восстановлена");
+            }
+        }
+
+        if let Some(orig_toast) = eng.original_toast_enabled.take() {
+            if let Some(ref dnd) = eng.deps.dnd_service {
+                dnd.restore(Some(orig_toast));
+                self.log_external_message("Режим «Не беспокоить» отключён");
+            }
+        }
+
+        if !eng.stopped_update_services.is_empty() {
+            let to_start = std::mem::take(&mut eng.stopped_update_services);
+            if let Some(ref wsc) = eng.deps.windows_services_control {
+                wsc.restore_services(&to_start);
+                self.log_external_message("Службы обновлений Windows запущены обратно");
+            }
+        }
+
+        if eng.defender_disabled_by_us {
+            eng.defender_disabled_by_us = false;
+            if let Some(ref dc) = eng.deps.defender_control {
+                dc.restore_scheduled_scan(true);
+                self.log_external_message("Плановая проверка Защитника Windows снова включена");
+            }
+        }
+
+        if let Some(ref mut qos) = eng.deps.network_qos_service {
+            if qos.has_active_policies() {
+                qos.clear_policies();
+                self.log_external_message("Сетевые ограничения (QoS) сняты");
+            }
+        }
+
+        if let Some(ref mut tc) = eng.deps.torrent_control_service {
+            if tc.is_controlled() {
+                tc.restore(config);
+                self.log_external_message("Состояние торрент-клиента восстановлено");
+            }
+        }
+
+        self.finalize_active_session(eng);
+
+        if let Some(ref rs) = eng.deps.recovery_state_service {
+            rs.clear_state();
+        }
+
+        if let Some(reason) = reason_log.filter(|s| !s.trim().is_empty()) {
+            if restored_count > 0 {
+                self.log_external_message(&format!("{} ({})", reason, restored_count));
+            }
+        }
+
+        if emit_notification {
+            self.emit_notification("GameFocus", "Игровой режим завершён, процессы восстановлены");
+        }
+    }
+
+    fn finalize_active_session(&self, eng: &mut EngineState) {
+        let Some(sess) = eng.active_session.take() else {
+            return;
+        };
+        let Some(ref stats) = eng.deps.session_stats_service else {
+            return;
+        };
+
+        let ended = (self.utc_now)();
+        let duration_secs = ((ended - sess.started_at_utc).num_milliseconds() as f64 / 1000.0)
+            .round()
+            .max(0.0) as i32;
+        if duration_secs < 1 {
+            return;
+        }
+
+        let avg_cpu = if sess.cpu_sample_ticks > 0 {
+            ((sess.cpu_sum / sess.cpu_sample_ticks as f64) * 10.0).round() / 10.0
+        } else {
+            0.0
+        };
+
+        let mut offenders: Vec<BackgroundOffenderRecord> = sess
+            .offenders_by_name
+            .into_values()
+            .filter(|o| o.peak_cpu_percent >= 1.0 || o.peak_ram_mb >= 100.0)
+            .map(|mut o| {
+                o.peak_cpu_percent = (o.peak_cpu_percent * 10.0).round() / 10.0;
+                o.peak_ram_mb = (o.peak_ram_mb * 10.0).round() / 10.0;
+                o
+            })
+            .collect();
+        offenders.sort_by(|a, b| {
+            let sa = a.peak_cpu_percent * 10.0 + a.peak_ram_mb / 100.0;
+            let sb = b.peak_cpu_percent * 10.0 + b.peak_ram_mb / 100.0;
+            sb.partial_cmp(&sa)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.process_name.cmp(&b.process_name))
+        });
+        offenders.truncate(3);
+
+        stats.record_session(GameSessionRecord {
+            game_id: sess.game_id,
+            game_name: sess.game_name,
+            started_at_utc: sess.started_at_utc,
+            ended_at_utc: ended,
+            duration_seconds: duration_secs,
+            peak_throttled_count: sess.peak_throttled_count,
+            total_trimmed_mb: (sess.total_trimmed_mb * 10.0).round() / 10.0,
+            avg_background_cpu_percent: avg_cpu,
+            standby_purge_count: sess.standby_purge_count,
+            top_background_offenders: offenders,
+            ..Default::default()
+        });
+
+        self.emit_session_completed();
+    }
+
+    fn restore_tracked_process(&self, state: &TrackedThrottleState) -> bool {
+        self.process_controller
+            .restore_process(&RestoreProcessRequest {
+                pid: state.pid,
+                expected_start_time_utc: state.start_time_utc,
+                original_priority_class: state.original_priority_class,
+                original_power_throttling: state.original_power_throttling,
+                original_io_priority: state.original_io_priority,
+                original_memory_priority: state.original_memory_priority,
+                original_affinity_mask: state.original_affinity_mask,
+                was_suspended: state.is_suspended,
+            })
+    }
+
+    fn restore_all_boosted_games(&self, eng: &mut EngineState) {
+        let pids: Vec<u32> = eng.boosted_games_by_pid.keys().copied().collect();
+        for pid in pids {
+            self.restore_single_boosted_game(eng, pid);
+        }
+    }
+
+    fn restore_single_boosted_game(&self, eng: &mut EngineState, pid: u32) {
+        let Some(state) = eng.boosted_games_by_pid.remove(&pid) else {
+            return;
+        };
+        let _ = self
+            .process_controller
+            .restore_process(&RestoreProcessRequest {
+                pid: state.pid,
+                expected_start_time_utc: state.start_time_utc,
+                original_priority_class: state.original_priority_class,
+                original_power_throttling: state.original_power_throttling,
+                original_io_priority: None,
+                original_memory_priority: None,
+                original_affinity_mask: state.original_affinity_mask,
+                was_suspended: false,
+            });
+    }
+
+    fn persist_recovery_state(&self, eng: &EngineState) {
+        let Some(ref rs) = eng.deps.recovery_state_service else {
+            return;
+        };
+        let has_net_qos = eng
+            .deps
+            .network_qos_service
+            .as_ref()
+            .is_some_and(|n| n.has_active_policies());
+
+        if eng.throttled_by_pid.is_empty()
+            && eng.boosted_games_by_pid.is_empty()
+            && eng.original_power_plan_guid.is_none()
+            && eng.original_toast_enabled.is_none()
+            && eng.stopped_update_services.is_empty()
+            && !eng.defender_disabled_by_us
+            && !has_net_qos
+        {
+            rs.clear_state();
+            return;
+        }
+
+        let mut processes = Vec::new();
+        for t in eng.throttled_by_pid.values() {
+            processes.push(ModifiedProcessRecoveryRecord {
+                pid: t.pid,
+                process_name: t.process_name.clone(),
+                start_time_utc: t.start_time_utc,
+                original_priority_class: t.original_priority_class,
+                original_io_priority: t.original_io_priority,
+                original_memory_priority: t.original_memory_priority,
+                original_affinity_mask: t.original_affinity_mask.map(|m| m as u64),
+                was_suspended: t.is_suspended,
+            });
+        }
+        for b in eng.boosted_games_by_pid.values() {
+            processes.push(ModifiedProcessRecoveryRecord {
+                pid: b.pid,
+                process_name: "game".to_string(),
+                start_time_utc: b.start_time_utc,
+                original_priority_class: b.original_priority_class,
+                original_io_priority: None,
+                original_memory_priority: None,
+                original_affinity_mask: b.original_affinity_mask.map(|m| m as u64),
+                was_suspended: false,
+            });
+        }
+
+        rs.save_state(&ActiveRecoveryState {
+            original_power_plan_guid: eng.original_power_plan_guid.clone(),
+            original_toast_enabled: eng.original_toast_enabled,
+            stopped_services: eng.stopped_update_services.clone(),
+            defender_scan_disabled: eng.defender_disabled_by_us,
+            network_qos_applied: has_net_qos,
+            processes,
+        });
+    }
+
+    fn update_cpu_samples(
+        &self,
+        eng: &mut EngineState,
+        running_processes: &[RunningProcessSnapshot],
+        now: DateTime<Utc>,
+    ) -> HashMap<u32, f64> {
+        let mut result = HashMap::with_capacity(running_processes.len());
+        let cores = eng.deps.cpu_topology.logical_processor_count.max(1) as f64;
+        let mut alive = HashSet::with_capacity(running_processes.len());
+
+        for proc_snap in running_processes {
+            alive.insert(proc_snap.pid);
+            if let Some(prev) = eng.cpu_samples_by_pid.get(&proc_snap.pid) {
+                let elapsed_ms = (now - prev.timestamp_utc).num_milliseconds() as f64;
+                if elapsed_ms > 50.0 {
+                    let delta = (proc_snap.cpu_total_time_ms - prev.cpu_total_ms).max(0.0);
+                    let pct = ((delta / (elapsed_ms * cores)) * 100.0).clamp(0.0, 100.0);
+                    result.insert(proc_snap.pid, (pct * 10.0).round() / 10.0);
+                }
+            }
+            eng.cpu_samples_by_pid.insert(
+                proc_snap.pid,
+                CpuSample {
+                    cpu_total_ms: proc_snap.cpu_total_time_ms,
+                    timestamp_utc: now,
+                },
+            );
+        }
+
+        eng.cpu_samples_by_pid.retain(|pid, _| alive.contains(pid));
+        result
+    }
+
+    fn detect_games(
+        running_processes: &[RunningProcessSnapshot],
+        games: &[GameEntry],
+        discord_db: &DiscordGameDatabase,
+        config: &AppConfig,
+    ) -> (Vec<ActiveGameInfo>, Vec<ActiveGameInfo>) {
+        let enabled_games: Vec<&GameEntry> = games.iter().filter(|g| g.is_enabled).collect();
+        let mut active = Vec::new();
+        let mut hidden = Vec::new();
+
+        for proc_snap in running_processes {
+            if proc_snap.session_id == 0
+                || ProtectedProcesses::is_hard_protected(&proc_snap.process_name)
+                || ProtectedProcesses::is_utility_executable(&proc_snap.process_name)
+            {
+                continue;
+            }
+
+            let mut matched: Option<&GameEntry> = None;
+            for game in &enabled_games {
+                if let (Some(g_exe), Some(p_exe)) = (
+                    game.executable_path.as_deref(),
+                    proc_snap.executable_path.as_deref(),
+                ) {
+                    if !g_exe.trim().is_empty() && g_exe.eq_ignore_ascii_case(p_exe) {
+                        matched = Some(game);
+                        break;
+                    }
+                }
+
+                if let (Some(g_dir), Some(p_exe)) = (
+                    game.install_directory.as_deref(),
+                    proc_snap.executable_path.as_deref(),
+                ) {
+                    if !g_dir.trim().is_empty()
+                        && RulesEngine::is_path_inside_directory(p_exe, g_dir)
+                    {
+                        matched = Some(game);
+                        break;
+                    }
+                }
+
+                if game
+                    .executable_names
+                    .iter()
+                    .any(|e| e.eq_ignore_ascii_case(&proc_snap.process_name))
+                {
+                    matched = Some(game);
+                    break;
+                }
+            }
+
+            let (game_id, game_name, game_source) = if let Some(matched_game) = matched {
+                (
+                    matched_game.id.clone(),
+                    matched_game.name.clone(),
+                    matched_game.source,
+                )
+            } else if config.use_discord_game_database {
+                let Some(dm) = discord_db.match_process(
+                    &proc_snap.process_name,
+                    proc_snap.executable_path.as_deref(),
+                ) else {
+                    continue;
+                };
+                let did = format!("discord:{}", dm.id);
+                if config
+                    .disabled_discovered_game_ids
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(&did))
+                {
+                    continue;
+                }
+                (did, dm.name, GameSource::DiscordDb)
+            } else {
+                continue;
+            };
+
+            let profile = config
+                .game_profiles
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(&game_id))
+                .map(|(_, &v)| v)
+                .unwrap_or(GameProfileMode::Default);
+
+            let info = ActiveGameInfo {
+                game_id,
+                name: game_name,
+                source: game_source,
+                pid: proc_snap.pid,
+                process_name: proc_snap.process_name.clone(),
+                executable_path: proc_snap.executable_path.clone(),
+                has_visible_window: proc_snap.has_visible_window,
+                working_set_mb: proc_snap.working_set_mb,
+                profile,
+            };
+
+            if config.require_visible_game_window && !proc_snap.has_visible_window {
+                hidden.push(info);
+            } else {
+                active.push(info);
+            }
+        }
+
+        (active, hidden)
+    }
+
+    fn resolve_effective_profile(
+        active_games: &[ActiveGameInfo],
+        is_on_battery: bool,
+        config: &AppConfig,
+    ) -> GameProfileMode {
+        if is_on_battery && config.use_relaxed_profile_on_battery {
+            return GameProfileMode::Relaxed;
+        }
+        if active_games
+            .iter()
+            .any(|g| g.profile == GameProfileMode::Competitive)
+        {
+            return GameProfileMode::Competitive;
+        }
+        if !active_games.is_empty()
+            && active_games
+                .iter()
+                .all(|g| g.profile == GameProfileMode::Relaxed)
+        {
+            return GameProfileMode::Relaxed;
+        }
+        GameProfileMode::Default
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_snapshot(
+        &self,
+        eng: &EngineState,
+        config: &AppConfig,
+        force_mode: bool,
+        active_games: Vec<ActiveGameInfo>,
+        hidden_games: Vec<ActiveGameInfo>,
+        running_processes: &[RunningProcessSnapshot],
+        cpu_percent_by_pid: &HashMap<u32, f64>,
+        system_mem_load: i32,
+        avail_mem_mb: u64,
+        is_on_battery: bool,
+        active_profile: GameProfileMode,
+        countdown_seconds: Option<i32>,
+        temp_pause_remaining: Option<i32>,
+        suggested_game: Option<SuggestedGameInfo>,
+    ) -> MonitorSnapshot {
+        let logs_copy = self.shared.lock().unwrap().logs.clone();
+
+        let mut throttled_list: Vec<ThrottledProcessInfo> = eng
+            .throttled_by_pid
+            .values()
+            .map(|t| ThrottledProcessInfo {
+                pid: t.pid,
+                process_name: t.process_name.clone(),
+                executable_path: t.executable_path.clone(),
+                original_priority_class: t.original_priority_class,
+                applied_priority_class: t.applied_priority_class,
+                applied_action: t.applied_action,
+                eco_qos_enabled: t.eco_qos_enabled,
+                is_suspended: t.is_suspended,
+                io_priority_lowered: t.io_priority_lowered,
+                memory_priority_lowered: t.memory_priority_lowered,
+                affinity_restricted: t.affinity_restricted,
+                is_pro_balance: t.is_pro_balance,
+                reason_tag: t.reason_tag.clone(),
+                cpu_percent: t.cpu_percent,
+                working_set_mb: t.working_set_mb,
+            })
+            .collect();
+        throttled_list.sort_by(|a, b| {
+            b.working_set_mb
+                .partial_cmp(&a.working_set_mb)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        let active_game_pids: HashSet<u32> = active_games.iter().map(|g| g.pid).collect();
+        let whitelist_set: HashSet<String> = config
+            .rules
+            .iter()
+            .filter(|r| r.action == ThrottleAction::Ignore)
+            .map(|r| AppRule::normalize_process_name(Some(&r.process_name)))
+            .collect();
+        let current_pid = self.process_controller.current_process_id();
+
+        let mut background_list: Vec<BackgroundProcessInfo> = running_processes
+            .iter()
+            .filter(|p| {
+                p.pid > 4
+                    && p.pid != current_pid
+                    && !active_game_pids.contains(&p.pid)
+                    && !ProtectedProcesses::is_hard_protected(&p.process_name)
+            })
+            .map(|p| {
+                let t_opt = eng.throttled_by_pid.get(&p.pid);
+                let is_throttled = t_opt.is_some();
+                let is_whitelisted =
+                    whitelist_set.contains(&AppRule::normalize_process_name(Some(&p.process_name)));
+                let status_text = if let Some(t) = t_opt {
+                    if t.is_suspended {
+                        "Заморожен".to_string()
+                    } else if t.is_pro_balance {
+                        "ProBalance".to_string()
+                    } else {
+                        "Ограничен".to_string()
+                    }
+                } else if is_whitelisted {
+                    "Белый список".to_string()
+                } else if p.is_playing_audio {
+                    "Звук".to_string()
+                } else {
+                    "Фон".to_string()
+                };
+
+                BackgroundProcessInfo {
+                    pid: p.pid,
+                    process_name: p.process_name.clone(),
+                    cpu_percent: cpu_percent_by_pid.get(&p.pid).copied().unwrap_or(0.0),
+                    working_set_mb: p.working_set_mb,
+                    status_text,
+                    is_throttled,
+                    is_whitelisted,
+                }
+            })
+            .collect();
+
+        background_list.sort_by(|a, b| {
+            b.is_throttled
+                .cmp(&a.is_throttled)
+                .then_with(|| {
+                    b.cpu_percent
+                        .partial_cmp(&a.cpu_percent)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| {
+                    b.working_set_mb
+                        .partial_cmp(&a.working_set_mb)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        });
+        background_list.truncate(200);
+
+        MonitorSnapshot {
+            is_game_mode_active: eng.was_game_mode_active,
+            is_forced_game_mode: force_mode,
+            is_monitoring_enabled: config.monitoring_enabled,
+            restore_countdown_seconds: countdown_seconds,
+            temporary_pause_remaining_seconds: temp_pause_remaining,
+            system_memory_load_percent: system_mem_load,
+            available_physical_memory_mb: avail_mem_mb,
+            active_profile,
+            boosted_games_count: eng.boosted_games_by_pid.len(),
+            is_power_plan_switched: eng.original_power_plan_guid.is_some(),
+            is_do_not_disturb_active: eng.original_toast_enabled.is_some(),
+            is_on_battery,
+            is_high_timer_active: eng
+                .deps
+                .timer_resolution_service
+                .as_ref()
+                .is_some_and(|t| t.is_active()),
+            is_windows_update_paused: !eng.stopped_update_services.is_empty(),
+            is_defender_deferred: eng.defender_disabled_by_us,
+            is_network_throttled: eng
+                .deps
+                .network_qos_service
+                .as_ref()
+                .is_some_and(|n| n.has_active_policies()),
+            is_game_dscp_active: eng
+                .deps
+                .network_qos_service
+                .as_ref()
+                .is_some_and(|n| n.has_active_game_dscp()),
+            is_torrent_controlled: eng
+                .deps
+                .torrent_control_service
+                .as_ref()
+                .is_some_and(|t| t.is_controlled()),
+            suggested_game,
+            active_games,
+            hidden_game_processes: hidden_games,
+            throttled_processes: throttled_list,
+            background_processes: background_list,
+            recent_logs: logs_copy,
+        }
+    }
+
+    fn push_log(logs: &mut Vec<ActivityLogEntry>, message: &str) {
+        logs.insert(
+            0,
+            ActivityLogEntry {
+                timestamp: Local::now(),
+                message: message.to_string(),
+            },
+        );
+        if logs.len() > 120 {
+            logs.truncate(120);
+        }
+    }
+
+    fn emit_snapshot(&self, snap: &MonitorSnapshot) {
+        if let Ok(cb) = self.callbacks.lock() {
+            if let Some(ref f) = cb.on_snapshot {
+                f(snap.clone());
+            }
+        }
+    }
+
+    fn emit_notification(&self, title: &str, msg: &str) {
+        if let Ok(cb) = self.callbacks.lock() {
+            if let Some(ref f) = cb.on_notification {
+                f(title.to_string(), msg.to_string());
+            }
+        }
+    }
+
+    fn emit_session_completed(&self) {
+        if let Ok(cb) = self.callbacks.lock() {
+            if let Some(ref f) = cb.on_session_completed {
+                f();
+            }
+        }
+    }
+}
