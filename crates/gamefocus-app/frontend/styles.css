@@ -465,6 +465,46 @@ button, input, select {
 .input-full { width: 100%; height: 32px; }
 .select-box { background: var(--bg-control); cursor: pointer; }
 
+.search-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.search-wrap .input-sm {
+  width: 225px;
+  padding-right: 24px;
+}
+
+.search-clear {
+  position: absolute;
+  right: 5px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 16px;
+  height: 16px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+}
+
+.search-clear:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.search-clear.hidden {
+  display: none;
+}
+
 .input-sm:focus, .input-full:focus, .select-box:focus {
   border-color: var(--accent);
 }

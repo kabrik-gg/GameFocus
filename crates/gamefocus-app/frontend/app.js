@@ -68,6 +68,7 @@
     gameSearch: "",
     rulesScopeGameId: "",
     rulesFilter: "all", // all | whitelist | custom
+    rulesSearch: "",
     logsOpen: false,
     logSearch: "",
     pickerTarget: null, // "game" | "rule"
@@ -455,21 +456,51 @@
     `;
   }
 
+  function matchesSearchTokens(fields, query) {
+    const tokens = String(query || "")
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean);
+    if (!tokens.length) return true;
+    const haystack = fields.filter(Boolean).join(" ").toLowerCase();
+    return tokens.every((tok) => haystack.includes(tok));
+  }
+
+  function matchesOverviewQuery(p, query, isThrottledMode) {
+    if (!String(query || "").trim()) return true;
+    const fields = [p.process_name, `${p.process_name || ""}.exe`, String(p.pid || "")];
+    if (isThrottledMode) {
+      fields.push(
+        p.executable_path,
+        p.applied_action,
+        ACTION_LABELS[p.applied_action],
+        p.reason_tag,
+        p.eco_qos_enabled ? "ecoqos" : "",
+        p.io_priority_lowered ? "i/o io" : "",
+        p.memory_priority_lowered ? "ram" : "",
+        p.cpu_sets_restricted ? "cpu sets" : "",
+        p.is_pro_balance ? "probalance" : "",
+        p.is_suspended ? "заморожен suspend" : ""
+      );
+    } else {
+      fields.push(p.status_text);
+    }
+    return matchesSearchTokens(fields, query);
+  }
+
   function buildOverviewRowsHtml() {
     const snap = state.bootstrap.snapshot;
-    const q = state.overviewSearch.trim().toLowerCase();
+    const q = state.overviewSearch.trim();
 
     if (state.overviewMode === "throttled") {
       const list = sortItems(
-        (snap.throttled_processes || []).filter(
-          (p) =>
-            !q ||
-            (p.process_name || "").toLowerCase().includes(q) ||
-            String(p.pid).includes(q)
-        )
+        (snap.throttled_processes || []).filter((p) => matchesOverviewQuery(p, q, true))
       );
       if (!list.length) {
-        return `<div class="empty-state">Сейчас нет ограниченных фоновых процессов. Запустите игру или нажмите «Вкл. вручную».</div>`;
+        return q
+          ? `<div class="empty-state">По запросу «${esc(q)}» среди ограниченных процессов ничего не найдено</div>`
+          : `<div class="empty-state">Сейчас нет ограниченных фоновых процессов. Запустите игру или нажмите «Вкл. вручную».</div>`;
       }
       return list
         .map((p) => {
@@ -518,15 +549,12 @@
     }
 
     const list = sortItems(
-      (snap.background_processes || []).filter(
-        (p) =>
-          !q ||
-          (p.process_name || "").toLowerCase().includes(q) ||
-          String(p.pid).includes(q)
-      )
+      (snap.background_processes || []).filter((p) => matchesOverviewQuery(p, q, false))
     );
     if (!list.length) {
-      return `<div class="empty-state">Фоновые процессы не найдены</div>`;
+      return q
+        ? `<div class="empty-state">По запросу «${esc(q)}» фоновые процессы не найдены</div>`
+        : `<div class="empty-state">Фоновые процессы не найдены</div>`;
     }
     return list
       .map((p) => {
@@ -612,27 +640,49 @@
     });
   }
 
+  function syncOverviewCounts() {
+    const snap = state.bootstrap?.snapshot || {};
+    const tList = snap.throttled_processes || [];
+    const aList = snap.background_processes || [];
+    const q = state.overviewSearch.trim();
+    const tCount = document.getElementById("ov-count-throttled");
+    const aCount = document.getElementById("ov-count-all");
+    const clearBtn = document.getElementById("ov-search-clear");
+    if (clearBtn) clearBtn.classList.toggle("hidden", !q);
+    if (tCount) {
+      if (q && state.overviewMode === "throttled") {
+        const matched = tList.filter((p) => matchesOverviewQuery(p, q, true)).length;
+        tCount.textContent = `Ограниченные (${matched}/${tList.length})`;
+      } else {
+        tCount.textContent = `Ограниченные (${tList.length})`;
+      }
+    }
+    if (aCount) {
+      if (q && state.overviewMode === "all") {
+        const matched = aList.filter((p) => matchesOverviewQuery(p, q, false)).length;
+        aCount.textContent = `Все (${matched}/${aList.length})`;
+      } else {
+        aCount.textContent = `Все (${aList.length})`;
+      }
+    }
+  }
+
   function patchOverviewDynamic() {
     if (state.tab !== "overview") return;
-    const snap = state.bootstrap?.snapshot || {};
     const hero = document.getElementById("ov-hero");
     const suggest = document.getElementById("ov-suggest");
     const stutter = document.getElementById("ov-stutter-banner");
-    const tCount = document.getElementById("ov-count-throttled");
-    const aCount = document.getElementById("ov-count-all");
     const body = document.getElementById("ov-table-body");
     if (!hero || !body) return;
     hero.innerHTML = buildOverviewHeroHtml();
     suggest.innerHTML = buildOverviewSuggestHtml();
     if (stutter) stutter.innerHTML = buildOverviewStutterBannerHtml();
-    if (tCount) tCount.textContent = `Ограниченные (${(snap.throttled_processes || []).length})`;
-    if (aCount) aCount.textContent = `Все (${(snap.background_processes || []).length})`;
+    syncOverviewCounts();
     body.innerHTML = buildOverviewRowsHtml();
     wireOverviewDynamicHandlers();
   }
 
   function renderOverview(ws) {
-    const snap = state.bootstrap.snapshot;
     ws.innerHTML = `
       <section class="hero-banner" id="ov-hero">${buildOverviewHeroHtml()}</section>
       <div id="ov-suggest">${buildOverviewSuggestHtml()}</div>
@@ -641,9 +691,12 @@
         <div class="list-head">
           <div class="section-title">Фоновые процессы во время игры</div>
           <div class="list-controls">
-            <input type="text" class="input-sm" id="ov-search" placeholder="Поиск процесса..." value="${esc(state.overviewSearch)}" />
-            <button class="pill-switch ${state.overviewMode === "throttled" ? "active" : ""}" id="ov-count-throttled">Ограниченные (${(snap.throttled_processes || []).length})</button>
-            <button class="pill-switch ${state.overviewMode === "all" ? "active" : ""}" id="ov-count-all">Все (${(snap.background_processes || []).length})</button>
+            <div class="search-wrap">
+              <input type="text" class="input-sm" id="ov-search" placeholder="Поиск по имени, .exe, PID, тегу..." value="${esc(state.overviewSearch)}" />
+              <button type="button" class="search-clear ${state.overviewSearch.trim() ? "" : "hidden"}" id="ov-search-clear" title="Очистить поиск">×</button>
+            </div>
+            <button class="pill-switch ${state.overviewMode === "throttled" ? "active" : ""}" id="ov-count-throttled">Ограниченные (0)</button>
+            <button class="pill-switch ${state.overviewMode === "all" ? "active" : ""}" id="ov-count-all">Все (0)</button>
             <select class="select-box" id="ov-sort" style="height:26px; font-size:12px;">
               <option value="ram_desc" ${state.overviewSort === "ram_desc" ? "selected" : ""}>RAM ↓</option>
               <option value="ram_asc" ${state.overviewSort === "ram_asc" ? "selected" : ""}>RAM ↑</option>
@@ -664,11 +717,32 @@
         </div>
       </section>
     `;
+    syncOverviewCounts();
 
-    document.getElementById("ov-search").addEventListener("input", (e) => {
-      state.overviewSearch = e.target.value;
+    const applyOvSearch = () => {
+      syncOverviewCounts();
       document.getElementById("ov-table-body").innerHTML = buildOverviewRowsHtml();
       wireOverviewDynamicHandlers();
+    };
+
+    const ovSearchEl = document.getElementById("ov-search");
+    ovSearchEl.addEventListener("input", (e) => {
+      state.overviewSearch = e.target.value;
+      applyOvSearch();
+    });
+    ovSearchEl.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && state.overviewSearch) {
+        e.preventDefault();
+        state.overviewSearch = "";
+        ovSearchEl.value = "";
+        applyOvSearch();
+      }
+    });
+    document.getElementById("ov-search-clear").addEventListener("click", () => {
+      state.overviewSearch = "";
+      ovSearchEl.value = "";
+      ovSearchEl.focus();
+      applyOvSearch();
     });
     document.getElementById("ov-count-throttled").addEventListener("click", () => {
       state.overviewMode = "throttled";
@@ -680,8 +754,7 @@
     });
     document.getElementById("ov-sort").addEventListener("change", (e) => {
       state.overviewSort = e.target.value;
-      document.getElementById("ov-table-body").innerHTML = buildOverviewRowsHtml();
-      wireOverviewDynamicHandlers();
+      applyOvSearch();
     });
     wireOverviewDynamicHandlers();
   }
@@ -847,6 +920,78 @@
     });
   }
 
+  function filterRulesForView(scopeRules) {
+    const q = state.rulesSearch.trim();
+    return scopeRules
+      .filter((r) => {
+        if (state.rulesFilter === "whitelist") return r.Action === "Ignore";
+        if (state.rulesFilter === "custom") return r.Action !== "Ignore";
+        return true;
+      })
+      .filter((r) =>
+        matchesSearchTokens(
+          [r.ProcessName, `${r.ProcessName || ""}.exe`, r.Action, ACTION_LABELS[r.Action], r.Note],
+          q
+        )
+      )
+      .slice()
+      .sort((a, b2) => (a.ProcessName || "").localeCompare(b2.ProcessName || ""));
+  }
+
+  function buildRulesRowsHtml(scopeRules) {
+    const filtered = filterRulesForView(scopeRules);
+    const q = state.rulesSearch.trim();
+    if (!filtered.length) {
+      return q
+        ? `<div class="empty-state">По запросу «${esc(q)}» правила не найдены</div>`
+        : `<div class="empty-state">Список правил в этой категории пуст</div>`;
+    }
+    return filtered
+      .map(
+        (r) => `
+          <div class="grid-row cols-rules">
+            <div class="mono" style="color:var(--text-primary);">${esc(r.ProcessName)}.exe</div>
+            <div>
+              <select class="select-box" style="width:100%; height:28px;" data-rule-action="${esc(r.ProcessName)}">
+                ${Object.entries(ACTION_LABELS)
+                  .map(
+                    ([k, lbl]) =>
+                      `<option value="${k}" ${r.Action === k ? "selected" : ""}>${esc(lbl)}</option>`
+                  )
+                  .join("")}
+              </select>
+            </div>
+            <div style="font-size:12px; color:var(--text-secondary);">${esc(r.Note || "—")}</div>
+            <div style="text-align:right;"><button class="btn-danger" data-rule-del="${esc(r.ProcessName)}">Удалить</button></div>
+          </div>
+        `
+      )
+      .join("");
+  }
+
+  function wireRulesRowHandlers(scopeId) {
+    const b = state.bootstrap;
+    document.querySelectorAll("#rules-list-body [data-rule-action]").forEach((sel) => {
+      sel.addEventListener("change", async () => {
+        b.config = await invokeCmd("add_or_update_rule", {
+          scopeGameId: scopeId || null,
+          processName: sel.getAttribute("data-rule-action"),
+          action: sel.value,
+          note: "",
+        });
+      });
+    });
+    document.querySelectorAll("#rules-list-body [data-rule-del]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        b.config = await invokeCmd("remove_rule", {
+          scopeGameId: scopeId || null,
+          processName: btn.getAttribute("data-rule-del"),
+        });
+        renderCurrentTab();
+      });
+    });
+  }
+
   function renderRules(ws) {
     const b = state.bootstrap;
     const cfg = b.config;
@@ -862,15 +1007,7 @@
     const totalCount = scopeRules.length;
     const wlCount = scopeRules.filter((r) => r.Action === "Ignore").length;
     const customCount = totalCount - wlCount;
-
-    const filtered = scopeRules
-      .filter((r) => {
-        if (state.rulesFilter === "whitelist") return r.Action === "Ignore";
-        if (state.rulesFilter === "custom") return r.Action !== "Ignore";
-        return true;
-      })
-      .slice()
-      .sort((a, b2) => (a.ProcessName || "").localeCompare(b2.ProcessName || ""));
+    const matchedCount = filterRulesForView(scopeRules).length;
 
     ws.innerHTML = `
       <div class="card">
@@ -933,6 +1070,16 @@
       </div>
 
       <section class="list-card">
+        <div class="list-head">
+          <div style="display:flex; align-items:center; gap:8px;">
+            <span class="section-title">Правила процессов</span>
+            <span style="font-size:12px; color:var(--text-muted);" id="rules-match-count">(${matchedCount})</span>
+          </div>
+          <div class="search-wrap">
+            <input type="text" class="input-sm" id="rules-search" placeholder="Поиск по процессу, .exe, действию, заметке..." value="${esc(state.rulesSearch)}" />
+            <button type="button" class="search-clear ${state.rulesSearch.trim() ? "" : "hidden"}" id="rules-search-clear" title="Очистить поиск">×</button>
+          </div>
+        </div>
         <div class="scroll-body">
           <div class="grid-row header cols-rules">
             <div>Процесс</div>
@@ -940,31 +1087,7 @@
             <div>Заметка</div>
             <div style="text-align:right;">Удаление</div>
           </div>
-          ${
-            filtered.length
-              ? filtered
-                  .map(
-                    (r) => `
-                <div class="grid-row cols-rules">
-                  <div class="mono" style="color:var(--text-primary);">${esc(r.ProcessName)}.exe</div>
-                  <div>
-                    <select class="select-box" style="width:100%; height:28px;" data-rule-action="${esc(r.ProcessName)}">
-                      ${Object.entries(ACTION_LABELS)
-                        .map(
-                          ([k, lbl]) =>
-                            `<option value="${k}" ${r.Action === k ? "selected" : ""}>${esc(lbl)}</option>`
-                        )
-                        .join("")}
-                    </select>
-                  </div>
-                  <div style="font-size:12px; color:var(--text-secondary);">${esc(r.Note || "—")}</div>
-                  <div style="text-align:right;"><button class="btn-danger" data-rule-del="${esc(r.ProcessName)}">Удалить</button></div>
-                </div>
-              `
-                  )
-                  .join("")
-              : `<div class="empty-state">Список правил в этой категории пуст</div>`
-          }
+          <div id="rules-list-body">${buildRulesRowsHtml(scopeRules)}</div>
         </div>
       </section>
 
@@ -973,6 +1096,35 @@
         <span>Для Session 0 заморозка отключена</span>
       </div>
     `;
+
+    const applyRulesSearch = () => {
+      const clearBtn = document.getElementById("rules-search-clear");
+      if (clearBtn) clearBtn.classList.toggle("hidden", !state.rulesSearch.trim());
+      const countEl = document.getElementById("rules-match-count");
+      if (countEl) countEl.textContent = `(${filterRulesForView(scopeRules).length})`;
+      document.getElementById("rules-list-body").innerHTML = buildRulesRowsHtml(scopeRules);
+      wireRulesRowHandlers(scopeId);
+    };
+
+    const rulesSearchEl = document.getElementById("rules-search");
+    rulesSearchEl.addEventListener("input", (e) => {
+      state.rulesSearch = e.target.value;
+      applyRulesSearch();
+    });
+    rulesSearchEl.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && state.rulesSearch) {
+        e.preventDefault();
+        state.rulesSearch = "";
+        rulesSearchEl.value = "";
+        applyRulesSearch();
+      }
+    });
+    document.getElementById("rules-search-clear").addEventListener("click", () => {
+      state.rulesSearch = "";
+      rulesSearchEl.value = "";
+      rulesSearchEl.focus();
+      applyRulesSearch();
+    });
 
     document.getElementById("rules-scope").addEventListener("change", (e) => {
       state.rulesScopeGameId = e.target.value;
@@ -1018,25 +1170,7 @@
       showToast(`Правило сохранено: ${proc}`);
       renderCurrentTab();
     });
-    ws.querySelectorAll("[data-rule-action]").forEach((sel) => {
-      sel.addEventListener("change", async () => {
-        b.config = await invokeCmd("add_or_update_rule", {
-          scopeGameId: scopeId || null,
-          processName: sel.getAttribute("data-rule-action"),
-          action: sel.value,
-          note: "",
-        });
-      });
-    });
-    ws.querySelectorAll("[data-rule-del]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        b.config = await invokeCmd("remove_rule", {
-          scopeGameId: scopeId || null,
-          processName: btn.getAttribute("data-rule-del"),
-        });
-        renderCurrentTab();
-      });
-    });
+    wireRulesRowHandlers(scopeId);
   }
 
   function renderStats(ws) {
@@ -2108,7 +2242,10 @@
     await listenEvt("config-updated", (cfg) => {
       if (!state.bootstrap) return;
       state.bootstrap.config = cfg;
-      if (state.tab !== "settings") {
+      if (state.tab === "overview") {
+        patchOverviewDynamic();
+        renderChrome();
+      } else if (state.tab !== "settings") {
         renderCurrentTab();
       } else {
         renderChrome();
