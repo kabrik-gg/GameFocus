@@ -39,8 +39,8 @@ use tauri::Manager;
 use crate::commands::GamesSyncPayload;
 use crate::single_instance::SingleInstanceGuard;
 use crate::state::{
-    emit_if_window_open, open_or_focus_main_window, shutdown_application_cleanly, AppState,
-    MutableAppState, ALLOW_CLOSE_EXIT,
+    emit_if_window_open, open_or_focus_main_window, shutdown_application_cleanly,
+    unload_main_window_to_tray, AppState, MutableAppState, ALLOW_CLOSE_EXIT,
 };
 use crate::tray_hotkey::{TrayEvent, TrayHotkeyManager};
 
@@ -200,6 +200,7 @@ fn main() {
             discord_stats: initial_discord_db_stats,
             hotkey_ok: initial_hotkey_ok,
             startup_synced,
+            unfocused_in_game_since: None,
         }),
         config_service,
         startup_service,
@@ -255,6 +256,7 @@ fn main() {
             commands::reset_defaults,
             commands::open_config_folder,
             commands::request_window_close,
+            commands::request_window_minimize,
             commands::request_app_exit,
         ])
         .setup(move |app| {
@@ -344,11 +346,49 @@ fn main() {
             monitor.set_callbacks(MonitorCallbacks {
                 on_snapshot: Some(Box::new(move |snap| {
                     tray_for_snap.update_snapshot(&snap);
+                    let mut should_auto_unload = false;
                     {
                         let st = h_snap.state::<AppState>();
-                        st.inner.lock().unwrap().latest_snapshot = snap.clone();
+                        let (auto_unload_enabled, minimize_to_tray) = {
+                            let mut inner = st.inner.lock().unwrap();
+                            inner.latest_snapshot = snap.clone();
+                            (
+                                inner.config.auto_unload_ui_in_game,
+                                inner.config.minimize_to_tray_on_close,
+                            )
+                        };
+                        if snap.is_game_mode_active && auto_unload_enabled && minimize_to_tray {
+                            if let Some(win) = h_snap.get_webview_window("main") {
+                                let is_focused = win.is_focused().unwrap_or(false);
+                                let is_minimized = win.is_minimized().unwrap_or(false);
+                                if !is_focused || is_minimized {
+                                    let mut inner = st.inner.lock().unwrap();
+                                    let since = inner
+                                        .unfocused_in_game_since
+                                        .get_or_insert_with(std::time::Instant::now);
+                                    if since.elapsed() >= std::time::Duration::from_secs(20) {
+                                        inner.unfocused_in_game_since = None;
+                                        should_auto_unload = true;
+                                    }
+                                } else {
+                                    st.inner.lock().unwrap().unfocused_in_game_since = None;
+                                }
+                            } else {
+                                st.inner.lock().unwrap().unfocused_in_game_since = None;
+                            }
+                        } else {
+                            st.inner.lock().unwrap().unfocused_in_game_since = None;
+                        }
                     }
-                    emit_if_window_open(&h_snap, "monitor-snapshot", &snap);
+                    if should_auto_unload {
+                        let st = h_snap.state::<AppState>();
+                        st.monitor.log_external_message(
+                            "Окно WebView2 выгружено в трей для экономии ОЗУ во время игры",
+                        );
+                        unload_main_window_to_tray(&h_snap);
+                    } else {
+                        emit_if_window_open(&h_snap, "monitor-snapshot", &snap);
+                    }
                 })),
                 on_notification: Some(Box::new(move |title, message| {
                     tray_for_notif.show_notification(&title, &message);

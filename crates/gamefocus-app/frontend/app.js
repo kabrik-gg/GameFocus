@@ -1484,7 +1484,10 @@
           </div>
           ${chk("StartWithWindows", "Запускать вместе с Windows (Планировщик)")}
           ${chk("StartMinimizedToTray", "Запускать свёрнутым в трей")}
-          ${chk("MinimizeToTrayOnClose", "При закрытии сворачивать в трей и выгружать WebView")}
+          ${chk("MinimizeToTrayOnClose", "При закрытии сворачивать в трей и выгружать WebView2")}
+          ${chk("MinimizeToTrayOnMinimize", "При сворачивании (_) выгружать WebView2 в трей (−200 МБ ОЗУ)")}
+          ${chk("AutoUnloadUiInGame", "Автовыгрузка окна в трей через 20 с в игре (если не в фокусе)")}
+          ${chk("LowRamWebviewMode", "Облегчённый WebView2 (без GPU-процесса, действует при новом открытии окна)")}
           ${chk("ShowNotifications", "Показывать уведомления о смене режима")}
           ${chk("EnableDoNotDisturbInGame", "Включать «Не беспокоить» во время игры")}
           <div style="font-size:11.5px; color:var(--text-muted);">
@@ -1562,9 +1565,9 @@
             </select>
           </div>
           ${chk("SmartTrimOnGameStart", "Очищать RAM сразу при входе в игру (вкл. замороженные)")}
-          ${chk("WorkToGameFreezeEnabled", "Work-to-Game Freeze: замораживать браузеры, IDE и Electron со сбросом RAM (Alt+Tab < 50 мс)")}
+          ${chk("WorkToGameFreezeEnabled", "Work-to-Game Freeze: замораживать дерево процессов (браузеры, IDE, дочерние воркеры) + SmartTrim (Alt+Tab < 50 мс)")}
           <div class="setting-row">
-            <label class="check-label"><input type="checkbox" data-cfg-bool="PurgeStandbyMemoryEnabled" ${cfg.PurgeStandbyMemoryEnabled ? "checked" : ""} /><span>Очистка Standby ниже</span></label>
+            <label class="check-label"><input type="checkbox" data-cfg-bool="PurgeStandbyMemoryEnabled" ${cfg.PurgeStandbyMemoryEnabled ? "checked" : ""} /><span>Standby RAM (Low-Priority + объединение) ниже</span></label>
             <div style="display:flex; gap:6px; align-items:center;">
               <select class="select-box" data-cfg-num="StandbyPurgeThresholdMb">
                 ${[1024, 1536, 2048, 3072, 4096]
@@ -2091,7 +2094,7 @@
 
     // Window controls
     document.getElementById("btn-win-min").addEventListener("click", () => {
-      tauri?.window?.getCurrentWindow()?.minimize();
+      invokeCmd("request_window_minimize");
     });
     document.getElementById("btn-win-max").addEventListener("click", () => {
       tauri?.window?.getCurrentWindow()?.toggleMaximize();

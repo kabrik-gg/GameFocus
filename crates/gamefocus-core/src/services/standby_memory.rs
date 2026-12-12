@@ -5,7 +5,10 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-use crate::native::win32::{nt_purge_standby_list, to_wide_null, ScopedHandle};
+use crate::native::win32::{
+    nt_combine_physical_memory, nt_purge_low_priority_standby_list, nt_purge_standby_list,
+    to_wide_null, ScopedHandle,
+};
 use crate::services::startup::StartupService;
 
 const SE_PROFILE_SINGLE_PROCESS_NAME: &str = "SeProfileSingleProcessPrivilege";
@@ -22,6 +25,26 @@ impl StandbyMemoryService {
             return false;
         }
         unsafe { nt_purge_standby_list() }
+    }
+
+    pub fn purge_low_priority_standby_list(&self) -> bool {
+        if !StartupService::is_current_process_elevated() {
+            return false;
+        }
+        if !Self::enable_privilege(SE_PROFILE_SINGLE_PROCESS_NAME) {
+            return false;
+        }
+        unsafe { nt_purge_low_priority_standby_list() }
+    }
+
+    pub fn combine_physical_memory(&self) -> Option<usize> {
+        if !StartupService::is_current_process_elevated() {
+            return None;
+        }
+        if !Self::enable_privilege(SE_PROFILE_SINGLE_PROCESS_NAME) {
+            return None;
+        }
+        unsafe { nt_combine_physical_memory() }
     }
 
     fn enable_privilege(name: &str) -> bool {

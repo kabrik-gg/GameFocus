@@ -15,7 +15,7 @@ use gamefocus_core::services::protected::ProtectedProcesses;
 use gamefocus_core::services::rules::{RulePresetKind, RulesEngine};
 use gamefocus_core::services::torrent::TorrentControlService;
 use serde::Serialize;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
 use crate::hotkeys::try_parse_hotkey;
 use crate::state::{
@@ -600,9 +600,23 @@ pub fn clear_statistics(state: State<'_, AppState>) -> Vec<GameSessionRecord> {
 
 #[tauri::command]
 pub fn purge_standby_now(state: State<'_, AppState>) -> ActionFeedback {
-    let ok = state.standby_memory_service.purge_standby_list();
+    let combined_pages = state
+        .standby_memory_service
+        .combine_physical_memory()
+        .unwrap_or(0);
+    let low_ok = state.standby_memory_service.purge_low_priority_standby_list();
+    let full_ok = state.standby_memory_service.purge_standby_list();
+    let ok = low_ok || full_ok || combined_pages > 0;
+    let combined_mb = (combined_pages as f64) * 4096.0 / (1024.0 * 1024.0);
     let msg = if ok {
-        "Standby-память успешно очищена".to_string()
+        if combined_mb >= 1.0 {
+            format!(
+                "Standby-память очищена (объединено {:.1} МБ страниц)",
+                combined_mb
+            )
+        } else {
+            "Standby-память успешно очищена".to_string()
+        }
     } else {
         "Не удалось очистить Standby-память (нужны права администратора)".to_string()
     };
@@ -738,6 +752,27 @@ pub fn open_config_folder(state: State<'_, AppState>) {
 #[tauri::command]
 pub fn request_window_close(app: AppHandle) {
     close_or_unload_main_window(&app);
+}
+
+#[tauri::command]
+pub fn request_window_minimize(app: AppHandle, state: State<'_, AppState>) {
+    let (unload_on_min, unload_on_close) = {
+        let g = state.inner.lock().unwrap();
+        (
+            g.config.minimize_to_tray_on_minimize,
+            g.config.minimize_to_tray_on_close,
+        )
+    };
+    if unload_on_min && unload_on_close {
+        crate::state::unload_main_window_to_tray(&app);
+    } else {
+        let app_clone = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(win) = app_clone.get_webview_window("main") {
+                let _ = win.minimize();
+            }
+        });
+    }
 }
 
 #[tauri::command]

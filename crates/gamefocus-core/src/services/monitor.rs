@@ -426,17 +426,18 @@ impl GameMonitorService {
             return 0;
         }
 
-        let fg_name = initial_name
-            .or_else(|| self.process_controller.query_process_name_by_pid(fg_pid));
         let now = (self.utc_now)();
-
-        let to_resume: Vec<u32> = {
+        let (to_resume, label_for_log): (Vec<u32>, Option<String>) = {
             let mut guard = self.frozen_fast_index.lock().unwrap();
+            let direct_group = guard.pid_to_name.get(&fg_pid).cloned();
+            let resolved_group = direct_group
+                .or(initial_name)
+                .or_else(|| self.process_controller.query_process_name_by_pid(fg_pid));
             let mut pids = HashSet::new();
             if guard.pid_to_name.contains_key(&fg_pid) {
                 pids.insert(fg_pid);
             }
-            if let Some(ref name) = fg_name {
+            if let Some(ref name) = resolved_group {
                 if let Some(group) = guard.pids_by_name.get(name) {
                     pids.extend(group.iter().copied());
                 }
@@ -448,7 +449,7 @@ impl GameMonitorService {
                 guard.remove_pid(pid);
                 guard.fast_resumed_pids.insert(pid);
             }
-            pids.into_iter().collect()
+            (pids.into_iter().collect(), resolved_group)
         };
 
         if to_resume.is_empty() {
@@ -463,7 +464,7 @@ impl GameMonitorService {
         }
 
         if resumed_count > 0 {
-            let label = fg_name.unwrap_or_else(|| format!("PID {}", fg_pid));
+            let label = label_for_log.unwrap_or_else(|| format!("PID {}", fg_pid));
             self.log_external_message(&format!(
                 "Work Freeze: {}.exe разморожен по Alt+Tab ({} проц.)",
                 label, resumed_count
@@ -1065,6 +1066,20 @@ impl GameMonitorService {
             }
         }
 
+        if config.purge_standby_memory_enabled || effective.smart_trim_enabled {
+            if let Some(ref sms) = eng.deps.standby_memory_service {
+                if let Some(pages) = sms.combine_physical_memory() {
+                    if pages >= 256 {
+                        let mb = (pages as f64) * 4096.0 / (1024.0 * 1024.0);
+                        self.log_external_message(&format!(
+                            "ОЗУ: объединено {:.1} МБ дублирующихся страниц",
+                            mb
+                        ));
+                    }
+                }
+            }
+        }
+
         if config.show_notifications {
             self.emit_notification(
                 "GameFocus: игровой режим",
@@ -1321,6 +1336,22 @@ impl GameMonitorService {
         let should_initial_trim = effective.smart_trim_enabled
             && (config.smart_trim_on_game_start
                 || system_mem_load >= config.smart_trim_memory_threshold_percent);
+        let work_freeze_tree = if effective.work_to_game_freeze {
+            RulesEngine::compute_work_freeze_tree_groups(
+                running_processes,
+                &active_game_pids,
+                &active_game_dirs,
+                self.process_controller.current_process_id(),
+                config,
+                Some(&per_game_rules),
+                &active_audio_names,
+                &recently_unfrozen_names,
+                foreground_pid,
+                foreground_name.as_deref(),
+            )
+        } else {
+            HashMap::new()
+        };
 
         let mut newly_throttled = 0usize;
 
@@ -1363,6 +1394,27 @@ impl GameMonitorService {
             );
             let mut target_action = decision.action;
             let mut reason_tag = decision.reason_tag.clone();
+
+            if let Some(group_root) = work_freeze_tree.get(&proc_snap.pid) {
+                let explicit_whitelist = per_game_rules
+                    .iter()
+                    .chain(config.rules.iter())
+                    .any(|r| {
+                        r.action == ThrottleAction::Ignore
+                            && AppRule::normalize_process_name(Some(&r.process_name))
+                                == proc_snap.process_name
+                    });
+                if !explicit_whitelist && !recently_unfrozen_names.contains(group_root) {
+                    target_action = ThrottleAction::Suspend;
+                    if reason_tag != "Апдейтер" {
+                        reason_tag = "Work Freeze".to_string();
+                    }
+                }
+            }
+            let freeze_group_key = work_freeze_tree
+                .get(&proc_snap.pid)
+                .map(String::as_str)
+                .unwrap_or(&proc_snap.process_name);
 
             if eng.ping_guard_clamped_pids.contains(&proc_snap.pid) {
                 let hard_protected = active_game_pids.contains(&proc_snap.pid)
@@ -1454,7 +1506,7 @@ impl GameMonitorService {
 
                         let mut idx = self.frozen_fast_index.lock().unwrap();
                         if reapplied.is_suspended {
-                            idx.insert_suspended(proc_snap.pid, &proc_snap.process_name);
+                            idx.insert_suspended(proc_snap.pid, freeze_group_key);
                         } else {
                             idx.remove_pid(proc_snap.pid);
                         }
@@ -1521,7 +1573,7 @@ impl GameMonitorService {
                 self.frozen_fast_index
                     .lock()
                     .unwrap()
-                    .insert_suspended(proc_snap.pid, &proc_snap.process_name);
+                    .insert_suspended(proc_snap.pid, freeze_group_key);
             }
 
             let mut state = TrackedThrottleState {
@@ -1605,13 +1657,28 @@ impl GameMonitorService {
             return;
         };
         eng.last_standby_purge_utc = Some(now);
-        if sms.purge_standby_list() {
+        let low_ok = sms.purge_low_priority_standby_list();
+        let after_low = self.process_controller.get_available_physical_memory_mb();
+        let emergency_mb = (config.standby_purge_threshold_mb.max(0) as u64 / 2).max(1024);
+
+        if !low_ok || (after_low > 0 && after_low < emergency_mb) {
+            if sms.purge_standby_list() {
+                let after_full = self.process_controller.get_available_physical_memory_mb();
+                if let Some(ref mut sess) = eng.active_session {
+                    sess.standby_purge_count += 1;
+                }
+                self.log_external_message(&format!(
+                    "Standby RAM очищена (полная, доступно {} → {} МБ)",
+                    avail_mem_mb, after_full
+                ));
+            }
+        } else {
             if let Some(ref mut sess) = eng.active_session {
                 sess.standby_purge_count += 1;
             }
             self.log_external_message(&format!(
-                "Standby RAM очищена (доступно было {} МБ)",
-                avail_mem_mb
+                "Low-Priority Standby RAM очищена (доступно {} → {} МБ)",
+                avail_mem_mb, after_low
             ));
         }
     }

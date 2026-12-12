@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use gamefocus_core::models::{
     AppConfig, GameEntry, GameSessionRecord, MonitorSnapshot,
@@ -14,7 +15,7 @@ use gamefocus_core::services::foreground_hook::ForegroundHookService;
 use gamefocus_core::services::gpu_preference::GpuPreferenceService;
 use gamefocus_core::services::monitor::GameMonitorService;
 use gamefocus_core::services::power_plan::PowerPlanInfo;
-use gamefocus_core::services::process_controller::ProcessController;
+use gamefocus_core::services::process_controller::{ProcessController, Win32ProcessController};
 use gamefocus_core::services::session_stats::SessionStatsService;
 use gamefocus_core::services::standby_memory::StandbyMemoryService;
 use gamefocus_core::services::startup::StartupService;
@@ -27,6 +28,8 @@ use crate::tray_hotkey::{TrayEvent, TrayHotkeyManager};
 
 pub static ALLOW_CLOSE_EXIT: AtomicBool = AtomicBool::new(false);
 
+const LOW_RAM_WEBVIEW_ARGS: &str = "--disable-gpu --renderer-process-limit=1 --disable-background-networking --disable-component-update --disable-extensions --disable-sync --disable-gpu-shader-disk-cache --js-flags=--max-old-space-size=64";
+
 pub struct MutableAppState {
     pub config: AppConfig,
     pub discovered_games: Vec<GameEntry>,
@@ -35,6 +38,7 @@ pub struct MutableAppState {
     pub discord_stats: DiscordDatabaseStats,
     pub hotkey_ok: bool,
     pub startup_synced: bool,
+    pub unfocused_in_game_since: Option<Instant>,
 }
 
 pub struct AppState {
@@ -161,19 +165,39 @@ pub fn open_or_focus_main_window(app: &AppHandle) {
             return;
         }
 
-        let builder = WebviewWindowBuilder::new(
-            &app_clone,
-            "main",
-            WebviewUrl::App("index.html".into()),
-        )
-        .title("GameFocus")
-        .inner_size(1080.0, 720.0)
-        .min_inner_size(920.0, 600.0)
-        .decorations(false)
-        .resizable(true)
-        .center();
+        let low_ram_webview = app_clone
+            .state::<AppState>()
+            .inner
+            .lock()
+            .unwrap()
+            .config
+            .low_ram_webview_mode;
 
-        if let Ok(win) = builder.build() {
+        let build_with_args = |use_low_ram: bool| {
+            let mut b = WebviewWindowBuilder::new(
+                &app_clone,
+                "main",
+                WebviewUrl::App("index.html".into()),
+            )
+            .title("GameFocus")
+            .inner_size(1080.0, 720.0)
+            .min_inner_size(920.0, 600.0)
+            .decorations(false)
+            .resizable(true)
+            .center();
+            if use_low_ram {
+                b = b.additional_browser_args(LOW_RAM_WEBVIEW_ARGS);
+            }
+            b.build()
+        };
+
+        let win_res = match build_with_args(low_ram_webview) {
+            Ok(w) => Ok(w),
+            Err(_) if low_ram_webview => build_with_args(false),
+            Err(e) => Err(e),
+        };
+
+        if let Ok(win) = win_res {
             let app_for_ev = app_clone.clone();
             win.on_window_event(move |event| {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -188,15 +212,30 @@ pub fn open_or_focus_main_window(app: &AppHandle) {
     });
 }
 
+pub fn unload_main_window_to_tray(app: &AppHandle) {
+    let app_clone = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        {
+            let state = app_clone.state::<AppState>();
+            state.inner.lock().unwrap().unfocused_in_game_since = None;
+        }
+        if let Some(win) = app_clone.get_webview_window("main") {
+            let _ = win.destroy();
+        }
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(300));
+            let _ = Win32ProcessController::trim_current_process_working_set();
+        });
+    });
+}
+
 pub fn close_or_unload_main_window(app: &AppHandle) {
     let app_clone = app.clone();
     let _ = app.run_on_main_thread(move || {
         let state = app_clone.state::<AppState>();
         let minimize_to_tray = state.inner.lock().unwrap().config.minimize_to_tray_on_close;
         if minimize_to_tray {
-            if let Some(win) = app_clone.get_webview_window("main") {
-                let _ = win.destroy();
-            }
+            unload_main_window_to_tray(&app_clone);
         } else {
             let _ = state.tray_tx.send(TrayEvent::ExitRequested);
         }

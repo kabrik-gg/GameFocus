@@ -12,8 +12,9 @@ use windows_sys::Win32::System::ProcessStatus::{
 };
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessId, GetPriorityClass, GetProcessIoCounters, GetProcessTimes, OpenProcess,
-    QueryFullProcessImageNameW, SetPriorityClass, TerminateProcess, IO_COUNTERS,
+    GetCurrentProcess, GetCurrentProcessId, GetPriorityClass, GetProcessIoCounters,
+    GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, SetPriorityClass, TerminateProcess,
+    IO_COUNTERS,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
@@ -38,6 +39,7 @@ use crate::native::win32::{
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct RunningProcessSnapshot {
     pub pid: u32,
+    pub parent_pid: u32,
     pub process_name: String,
     pub executable_path: Option<String>,
     pub session_id: u32,
@@ -146,6 +148,23 @@ impl Default for Win32ProcessController {
 }
 
 impl Win32ProcessController {
+    pub fn trim_current_process_working_set() -> f64 {
+        unsafe {
+            let handle = GetCurrentProcess();
+            let before_mb = Self::query_memory_stats(handle).0;
+            if K32EmptyWorkingSet(handle) == 0 {
+                return 0.0;
+            }
+            let after_mb = Self::query_memory_stats(handle).0;
+            let freed = before_mb - after_mb;
+            if freed > 0.0 {
+                (freed * 10.0).round() / 10.0
+            } else {
+                0.0
+            }
+        }
+    }
+
     pub fn new() -> Self {
         let current_pid = unsafe { GetCurrentProcessId() };
         let current_session_id = process_id_to_session_id(current_pid).unwrap_or(0);
@@ -359,6 +378,7 @@ impl ProcessController for Win32ProcessController {
 
                             results.push(RunningProcessSnapshot {
                                 pid,
+                                parent_pid: entry.th32ParentProcessID,
                                 process_name: norm,
                                 executable_path: exe_path,
                                 session_id,

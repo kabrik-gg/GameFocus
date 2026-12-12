@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use crate::models::{AppConfig, AppRule, GameProfileMode, ThrottleAction};
@@ -146,6 +146,157 @@ impl RulesEngine {
             .collect()
         })
     }
+
+    pub fn tree_excluded_child_processes() -> &'static HashSet<&'static str> {
+        static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+        SET.get_or_init(|| {
+            [
+                "explorer",
+                "svchost",
+                "services",
+                "wininit",
+                "winlogon",
+                "csrss",
+                "smss",
+                "lsass",
+                "system",
+                "dwm",
+                "sihost",
+                "runtimebroker",
+                "conhost",
+                "cmd",
+                "powershell",
+                "pwsh",
+                "windowsterminal",
+                "wt",
+                "gamefocus",
+            ]
+            .into_iter()
+            .collect()
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_work_freeze_tree_groups(
+        processes: &[RunningProcessSnapshot],
+        active_game_pids: &HashSet<u32>,
+        active_game_dirs: &[String],
+        current_pid: u32,
+        config: &AppConfig,
+        game_specific_rules: Option<&[AppRule]>,
+        active_audio_names: &HashSet<String>,
+        recently_unfrozen_names: &HashSet<String>,
+        foreground_pid: Option<u32>,
+        foreground_name: Option<&str>,
+    ) -> HashMap<u32, String> {
+        let by_pid: HashMap<u32, &RunningProcessSnapshot> =
+            processes.iter().map(|p| (p.pid, p)).collect();
+        let excluded_children = Self::tree_excluded_child_processes();
+        let work_roots = Self::work_freeze_processes();
+        let audio_comm = Self::protected_audio_comm_apps();
+
+        let is_explicitly_whitelisted = |norm: &str| -> bool {
+            if let Some(rules) = game_specific_rules {
+                for r in rules {
+                    if AppRule::normalize_process_name(Some(&r.process_name)) == norm {
+                        return r.action == ThrottleAction::Ignore;
+                    }
+                }
+            }
+            for r in &config.rules {
+                if AppRule::normalize_process_name(Some(&r.process_name)) == norm {
+                    return r.action == ThrottleAction::Ignore;
+                }
+            }
+            false
+        };
+
+        let is_eligible_node = |p: &RunningProcessSnapshot| -> Option<String> {
+            if p.pid <= 4 || p.pid == current_pid || p.session_id == 0 {
+                return None;
+            }
+            if active_game_pids.contains(&p.pid) || foreground_pid == Some(p.pid) {
+                return None;
+            }
+            if ProtectedProcesses::is_hard_protected(&p.process_name) {
+                return None;
+            }
+            if let Some(exe_path) = p.executable_path.as_deref() {
+                if !exe_path.trim().is_empty() && !active_game_dirs.is_empty() {
+                    if active_game_dirs
+                        .iter()
+                        .any(|dir| Self::is_path_inside_directory(exe_path, dir))
+                    {
+                        return None;
+                    }
+                }
+            }
+            let norm = AppRule::normalize_process_name(Some(&p.process_name));
+            if norm.is_empty()
+                || excluded_children.contains(norm.as_str())
+                || audio_comm.contains(norm.as_str())
+            {
+                return None;
+            }
+            if config.skip_audio_playing_processes
+                && (p.is_playing_audio || active_audio_names.contains(&norm))
+            {
+                return None;
+            }
+            if is_explicitly_whitelisted(&norm) {
+                return None;
+            }
+            Some(norm)
+        };
+
+        let mut valid_root_pids: HashMap<u32, String> = HashMap::new();
+        for p in processes {
+            if let Some(norm) = is_eligible_node(p) {
+                if work_roots.contains(norm.as_str())
+                    && !recently_unfrozen_names.contains(&norm)
+                    && foreground_name != Some(norm.as_str())
+                {
+                    valid_root_pids.insert(p.pid, norm);
+                }
+            }
+        }
+
+        let mut groups = HashMap::new();
+        for p in processes {
+            if is_eligible_node(p).is_none() {
+                continue;
+            }
+            let mut matched_root: Option<String> = None;
+            let mut cursor_pid = p.pid;
+            for _ in 0..8 {
+                if let Some(root_name) = valid_root_pids.get(&cursor_pid) {
+                    matched_root = Some(root_name.clone());
+                }
+                let Some(cur) = by_pid.get(&cursor_pid) else {
+                    break;
+                };
+                let ppid = cur.parent_pid;
+                if ppid <= 4 || ppid == cursor_pid {
+                    break;
+                }
+                if let Some(parent_snap) = by_pid.get(&ppid) {
+                    let p_norm = AppRule::normalize_process_name(Some(&parent_snap.process_name));
+                    if excluded_children.contains(p_norm.as_str()) {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+                cursor_pid = ppid;
+            }
+            if let Some(root_name) = matched_root {
+                groups.insert(p.pid, root_name);
+            }
+        }
+
+        groups
+    }
+
     pub fn common_browsers() -> &'static HashSet<&'static str> {
         static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
         SET.get_or_init(|| {

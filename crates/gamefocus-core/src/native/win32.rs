@@ -54,6 +54,16 @@ pub struct MemoryPriorityInformation {
 
 pub const SYSTEM_MEMORY_LIST_INFORMATION: i32 = 80;
 pub const MEMORY_PURGE_STANDBY_LIST: i32 = 4;
+pub const MEMORY_PURGE_LOW_PRIORITY_STANDBY_LIST: i32 = 5;
+pub const SYSTEM_COMBINE_PHYSICAL_MEMORY_INFORMATION: i32 = 130;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MemoryCombineInformationEx {
+    pub handle: HANDLE,
+    pub pages_combined: usize,
+    pub flags: u32,
+}
 
 pub const MONITOR_DEFAULTTONEAREST: u32 = 0x0000_0002;
 
@@ -495,6 +505,33 @@ pub unsafe fn nt_purge_standby_list() -> bool {
         &cmd as *const i32 as *const c_void,
         std::mem::size_of::<i32>() as u32,
     ) == 0
+}
+
+pub unsafe fn nt_purge_low_priority_standby_list() -> bool {
+    let Some(f) = ntdll().nt_set_system_information else {
+        return false;
+    };
+    let cmd = MEMORY_PURGE_LOW_PRIORITY_STANDBY_LIST;
+    f(
+        SYSTEM_MEMORY_LIST_INFORMATION,
+        &cmd as *const i32 as *const c_void,
+        std::mem::size_of::<i32>() as u32,
+    ) == 0
+}
+
+pub unsafe fn nt_combine_physical_memory() -> Option<usize> {
+    let f = ntdll().nt_set_system_information?;
+    let mut info = MemoryCombineInformationEx::default();
+    let status = f(
+        SYSTEM_COMBINE_PHYSICAL_MEMORY_INFORMATION,
+        &mut info as *mut MemoryCombineInformationEx as *const c_void,
+        std::mem::size_of::<MemoryCombineInformationEx>() as u32,
+    );
+    if status == 0 {
+        Some(info.pages_combined)
+    } else {
+        None
+    }
 }
 
 pub unsafe fn get_power_throttling_state(handle: HANDLE) -> Option<ProcessPowerThrottlingState> {

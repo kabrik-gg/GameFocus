@@ -276,6 +276,7 @@ fn test_rules_engine_protection_audio_per_game_profiles() {
         working_set_mb: 50.0,
         has_visible_window: false,
         disk_io_bytes: 0,
+        parent_pid: 0,
         page_fault_count: 0,
         is_playing_audio: false,
     };
@@ -302,6 +303,7 @@ fn test_rules_engine_protection_audio_per_game_profiles() {
         working_set_mb: 100.0,
         has_visible_window: false,
         disk_io_bytes: 0,
+        parent_pid: 0,
         page_fault_count: 0,
         is_playing_audio: true,
     };
@@ -328,6 +330,7 @@ fn test_rules_engine_protection_audio_per_game_profiles() {
         working_set_mb: 300.0,
         has_visible_window: true,
         disk_io_bytes: 0,
+        parent_pid: 0,
         page_fault_count: 0,
         is_playing_audio: false,
     };
@@ -427,6 +430,7 @@ fn test_monitor_lifecycle_boost_suspend_trim_probalance_pause_battery_suggestion
             working_set_mb: 1200.0,
             has_visible_window: true,
             disk_io_bytes: 0,
+            parent_pid: 0,
             page_fault_count: 0,
             is_playing_audio: true,
         },
@@ -440,6 +444,7 @@ fn test_monitor_lifecycle_boost_suspend_trim_probalance_pause_battery_suggestion
             working_set_mb: 500.0,
             has_visible_window: false,
             disk_io_bytes: 0,
+            parent_pid: 0,
             page_fault_count: 0,
             is_playing_audio: false,
         },
@@ -453,6 +458,7 @@ fn test_monitor_lifecycle_boost_suspend_trim_probalance_pause_battery_suggestion
             working_set_mb: 30.0,
             has_visible_window: false,
             disk_io_bytes: 0,
+            parent_pid: 0,
             page_fault_count: 0,
             is_playing_audio: false,
         },
@@ -488,6 +494,7 @@ fn test_monitor_lifecycle_boost_suspend_trim_probalance_pause_battery_suggestion
         working_set_mb: 200.0,
         has_visible_window: false,
         disk_io_bytes: 0,
+        parent_pid: 0,
         page_fault_count: 0,
         is_playing_audio: false,
     }];
@@ -936,6 +943,7 @@ fn test_discord_database_parse_cache_and_match() {
         working_set_mb: 1500.0,
         has_visible_window: true,
         disk_io_bytes: 0,
+        parent_pid: 0,
         page_fault_count: 0,
         is_playing_audio: true,
     }];
@@ -989,6 +997,7 @@ fn test_d3d_fullscreen_auto_activation() {
         working_set_mb: 900.0,
         has_visible_window: true,
         disk_io_bytes: 0,
+        parent_pid: 0,
         page_fault_count: 0,
         is_playing_audio: true,
     }];
@@ -1155,6 +1164,7 @@ fn test_background_cpu_sets_applied_and_game_and_anticheats_untouched() {
             working_set_mb: 2500.0,
             has_visible_window: true,
             disk_io_bytes: 0,
+            parent_pid: 0,
             page_fault_count: 0,
             is_playing_audio: true,
         },
@@ -1168,6 +1178,7 @@ fn test_background_cpu_sets_applied_and_game_and_anticheats_untouched() {
             working_set_mb: 600.0,
             has_visible_window: false,
             disk_io_bytes: 0,
+            parent_pid: 0,
             page_fault_count: 0,
             is_playing_audio: false,
         },
@@ -1181,6 +1192,7 @@ fn test_background_cpu_sets_applied_and_game_and_anticheats_untouched() {
             working_set_mb: 40.0,
             has_visible_window: false,
             disk_io_bytes: 0,
+            parent_pid: 0,
             page_fault_count: 0,
             is_playing_audio: false,
         },
@@ -1194,6 +1206,7 @@ fn test_background_cpu_sets_applied_and_game_and_anticheats_untouched() {
             working_set_mb: 20.0,
             has_visible_window: false,
             disk_io_bytes: 0,
+            parent_pid: 0,
             page_fault_count: 0,
             is_playing_audio: false,
         },
@@ -1207,6 +1220,7 @@ fn test_background_cpu_sets_applied_and_game_and_anticheats_untouched() {
             working_set_mb: 35.0,
             has_visible_window: false,
             disk_io_bytes: 0,
+            parent_pid: 0,
             page_fault_count: 0,
             is_playing_audio: false,
         },
@@ -1220,6 +1234,7 @@ fn test_background_cpu_sets_applied_and_game_and_anticheats_untouched() {
             working_set_mb: 30.0,
             has_visible_window: false,
             disk_io_bytes: 0,
+            parent_pid: 0,
             page_fault_count: 0,
             is_playing_audio: false,
         },
@@ -1233,6 +1248,7 @@ fn test_background_cpu_sets_applied_and_game_and_anticheats_untouched() {
             working_set_mb: 45.0,
             has_visible_window: false,
             disk_io_bytes: 0,
+            parent_pid: 0,
             page_fault_count: 0,
             is_playing_audio: false,
         },
@@ -1296,6 +1312,7 @@ fn test_rule_presets_and_session_exemption() {
             working_set_mb: 700.0,
             has_visible_window: true,
             disk_io_bytes: 0,
+            parent_pid: 0,
             page_fault_count: 0,
             is_playing_audio: true,
         },
@@ -1309,6 +1326,7 @@ fn test_rule_presets_and_session_exemption() {
             working_set_mb: 250.0,
             has_visible_window: false,
             disk_io_bytes: 0,
+            parent_pid: 0,
             page_fault_count: 0,
             is_playing_audio: false,
         },
@@ -1335,6 +1353,7 @@ fn test_rule_presets_and_session_exemption() {
         working_set_mb: 700.0,
         has_visible_window: true,
         disk_io_bytes: 0,
+        parent_pid: 0,
         page_fault_count: 0,
         is_playing_audio: true,
     });
@@ -1388,6 +1407,7 @@ fn test_session_offenders_recorded_in_stats() {
             working_set_mb: 1000.0,
             has_visible_window: true,
             disk_io_bytes: 0,
+            parent_pid: 0,
             page_fault_count: 0,
             is_playing_audio: true,
         },
@@ -1401,6 +1421,7 @@ fn test_session_offenders_recorded_in_stats() {
             working_set_mb: 450.0,
             has_visible_window: false,
             disk_io_bytes: 0,
+            parent_pid: 0,
             page_fault_count: 0,
             is_playing_audio: false,
         },
@@ -1539,6 +1560,7 @@ fn test_force_mode_overrides_paused_monitoring() {
         working_set_mb: 200.0,
         has_visible_window: false,
         disk_io_bytes: 0,
+        parent_pid: 0,
         page_fault_count: 0,
         is_playing_audio: false,
     }];
@@ -1605,6 +1627,7 @@ fn test_session0_safe_throttling_and_no_suspend() {
         working_set_mb: 120.0,
         has_visible_window: false,
         disk_io_bytes: 0,
+        parent_pid: 0,
         page_fault_count: 0,
         is_playing_audio: false,
     };
@@ -1618,6 +1641,7 @@ fn test_session0_safe_throttling_and_no_suspend() {
         working_set_mb: 24.0,
         has_visible_window: false,
         disk_io_bytes: 0,
+        parent_pid: 0,
         page_fault_count: 0,
         is_playing_audio: false,
     };
@@ -1631,6 +1655,7 @@ fn test_session0_safe_throttling_and_no_suspend() {
         working_set_mb: 2048.0,
         has_visible_window: true,
         disk_io_bytes: 0,
+        parent_pid: 0,
         page_fault_count: 0,
         is_playing_audio: true,
     };
@@ -1734,6 +1759,7 @@ fn test_smart_trim_on_game_start_suspended_and_memory_priority() {
             working_set_mb: 2048.0,
             has_visible_window: true,
             disk_io_bytes: 0,
+            parent_pid: 0,
             page_fault_count: 0,
             is_playing_audio: true,
         },
@@ -1747,6 +1773,7 @@ fn test_smart_trim_on_game_start_suspended_and_memory_priority() {
             working_set_mb: 450.0,
             has_visible_window: false,
             disk_io_bytes: 0,
+            parent_pid: 0,
             page_fault_count: 0,
             is_playing_audio: false,
         },
@@ -1760,6 +1787,7 @@ fn test_smart_trim_on_game_start_suspended_and_memory_priority() {
             working_set_mb: 320.0,
             has_visible_window: false,
             disk_io_bytes: 0,
+            parent_pid: 0,
             page_fault_count: 0,
             is_playing_audio: false,
         },
@@ -1918,6 +1946,7 @@ fn test_per_game_profile_overrides_resolution_and_roundtrip() {
             working_set_mb: 3000.0,
             has_visible_window: true,
             disk_io_bytes: 0,
+            parent_pid: 0,
             page_fault_count: 0,
             is_playing_audio: true,
         },
@@ -1931,6 +1960,7 @@ fn test_per_game_profile_overrides_resolution_and_roundtrip() {
             working_set_mb: 250.0,
             has_visible_window: false,
             disk_io_bytes: 0,
+            parent_pid: 0,
             page_fault_count: 0,
             is_playing_audio: false,
         },
@@ -2025,6 +2055,7 @@ fn test_smart_trim_does_not_double_count_repeated_trims_per_pid() {
             working_set_mb: 1500.0,
             has_visible_window: true,
             disk_io_bytes: 0,
+            parent_pid: 0,
             page_fault_count: 0,
             is_playing_audio: true,
         },
@@ -2038,6 +2069,7 @@ fn test_smart_trim_does_not_double_count_repeated_trims_per_pid() {
             working_set_mb: 300.0,
             has_visible_window: false,
             disk_io_bytes: 0,
+            parent_pid: 0,
             page_fault_count: 0,
             is_playing_audio: false,
         },
@@ -2111,6 +2143,7 @@ fn test_wasapi_audio_group_protection_and_comm_apps() {
             working_set_mb: 1200.0,
             has_visible_window: true,
             disk_io_bytes: 0,
+            parent_pid: 0,
             page_fault_count: 0,
             is_playing_audio: true,
         },
@@ -2124,6 +2157,7 @@ fn test_wasapi_audio_group_protection_and_comm_apps() {
             working_set_mb: 90.0,
             has_visible_window: false,
             disk_io_bytes: 0,
+            parent_pid: 0,
             page_fault_count: 0,
             is_playing_audio: true,
         },
@@ -2137,6 +2171,7 @@ fn test_wasapi_audio_group_protection_and_comm_apps() {
             working_set_mb: 520.0,
             has_visible_window: true,
             disk_io_bytes: 0,
+            parent_pid: 0,
             page_fault_count: 0,
             is_playing_audio: false,
         },
@@ -2150,6 +2185,7 @@ fn test_wasapi_audio_group_protection_and_comm_apps() {
             working_set_mb: 350.0,
             has_visible_window: false,
             disk_io_bytes: 0,
+            parent_pid: 0,
             page_fault_count: 0,
             is_playing_audio: false,
         },
@@ -2163,6 +2199,7 @@ fn test_wasapi_audio_group_protection_and_comm_apps() {
             working_set_mb: 400.0,
             has_visible_window: false,
             disk_io_bytes: 0,
+            parent_pid: 0,
             page_fault_count: 0,
             is_playing_audio: false,
         },
@@ -2236,6 +2273,7 @@ fn test_work_to_game_freeze_instant_alt_tab_unfreeze_and_updater_pause() {
             working_set_mb: 2000.0,
             has_visible_window: true,
             disk_io_bytes: 0,
+            parent_pid: 0,
             page_fault_count: 0,
             is_playing_audio: true,
         },
@@ -2249,6 +2287,7 @@ fn test_work_to_game_freeze_instant_alt_tab_unfreeze_and_updater_pause() {
             working_set_mb: 400.0,
             has_visible_window: true,
             disk_io_bytes: 0,
+            parent_pid: 0,
             page_fault_count: 0,
             is_playing_audio: false,
         },
@@ -2262,6 +2301,7 @@ fn test_work_to_game_freeze_instant_alt_tab_unfreeze_and_updater_pause() {
             working_set_mb: 650.0,
             has_visible_window: false,
             disk_io_bytes: 0,
+            parent_pid: 0,
             page_fault_count: 0,
             is_playing_audio: false,
         },
@@ -2275,6 +2315,7 @@ fn test_work_to_game_freeze_instant_alt_tab_unfreeze_and_updater_pause() {
             working_set_mb: 45.0,
             has_visible_window: false,
             disk_io_bytes: 0,
+            parent_pid: 0,
             page_fault_count: 0,
             is_playing_audio: false,
         },
@@ -2288,6 +2329,7 @@ fn test_work_to_game_freeze_instant_alt_tab_unfreeze_and_updater_pause() {
             working_set_mb: 80.0,
             has_visible_window: false,
             disk_io_bytes: 0,
+            parent_pid: 0,
             page_fault_count: 0,
             is_playing_audio: false,
         },
@@ -2515,6 +2557,7 @@ fn test_live_ping_spike_guard_and_stutter_blame_and_before_after_telemetry() {
         working_set_mb: 350.0,
         has_visible_window: false,
         disk_io_bytes: 0,
+        parent_pid: 0,
         page_fault_count: 0,
         is_playing_audio: false,
     }];
@@ -2533,6 +2576,7 @@ fn test_live_ping_spike_guard_and_stutter_blame_and_before_after_telemetry() {
         working_set_mb: 350.0,
         has_visible_window: false,
         disk_io_bytes: 0,
+        parent_pid: 0,
         page_fault_count: 0,
         is_playing_audio: false,
     }];
@@ -2553,6 +2597,7 @@ fn test_live_ping_spike_guard_and_stutter_blame_and_before_after_telemetry() {
             working_set_mb: 2048.0,
             has_visible_window: true,
             disk_io_bytes: 0,
+            parent_pid: 0,
             page_fault_count: 0,
             is_playing_audio: true,
         },
@@ -2566,6 +2611,7 @@ fn test_live_ping_spike_guard_and_stutter_blame_and_before_after_telemetry() {
             working_set_mb: 350.0,
             has_visible_window: false,
             disk_io_bytes: 0,
+            parent_pid: 0,
             page_fault_count: 0,
             is_playing_audio: false,
         },
@@ -2579,6 +2625,7 @@ fn test_live_ping_spike_guard_and_stutter_blame_and_before_after_telemetry() {
             working_set_mb: 250.0,
             has_visible_window: false,
             disk_io_bytes: 100 * 1024 * 1024,
+            parent_pid: 0,
             page_fault_count: 1000,
             is_playing_audio: false,
         },
@@ -2614,6 +2661,7 @@ fn test_live_ping_spike_guard_and_stutter_blame_and_before_after_telemetry() {
             working_set_mb: 2048.0,
             has_visible_window: true,
             disk_io_bytes: 0,
+            parent_pid: 0,
             page_fault_count: 0,
             is_playing_audio: true,
         },
@@ -2627,6 +2675,7 @@ fn test_live_ping_spike_guard_and_stutter_blame_and_before_after_telemetry() {
             working_set_mb: 350.0,
             has_visible_window: false,
             disk_io_bytes: 0,
+            parent_pid: 0,
             page_fault_count: 0,
             is_playing_audio: false,
         },
@@ -2640,6 +2689,7 @@ fn test_live_ping_spike_guard_and_stutter_blame_and_before_after_telemetry() {
             working_set_mb: 250.0,
             has_visible_window: false,
             disk_io_bytes: 160 * 1024 * 1024, // +60 MB over 4s = 15 MB/s
+            parent_pid: 0,
             page_fault_count: 5000,
             is_playing_audio: false,
         },
@@ -2684,6 +2734,7 @@ fn test_live_ping_spike_guard_and_stutter_blame_and_before_after_telemetry() {
         working_set_mb: 350.0,
         has_visible_window: false,
         disk_io_bytes: 0,
+        parent_pid: 0,
         page_fault_count: 0,
         is_playing_audio: false,
     }];
@@ -2705,4 +2756,173 @@ fn test_live_ping_spike_guard_and_stutter_blame_and_before_after_telemetry() {
     assert_eq!(rec.top_stutter_culprits[0].process_name, "steamwebhelper");
 
     let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_work_to_game_freeze_process_tree_and_instant_alt_tab_unfreeze() {
+    let mock = Arc::new(MockProcessController::new());
+    let start = Utc::now();
+    let clock = Arc::new(Mutex::new(start));
+    let clock_fn = {
+        let c = Arc::clone(&clock);
+        Arc::new(move || *c.lock().unwrap())
+    };
+
+    let mut cfg = AppConfig::create_default();
+    cfg.monitoring_enabled = true;
+    cfg.restore_delay_seconds = 0;
+    cfg.work_to_game_freeze_enabled = true;
+    cfg.pause_background_updaters_in_game = false;
+    cfg.smart_trim_enabled = true;
+    cfg.smart_trim_on_game_start = false;
+    cfg.default_action = ThrottleAction::BelowNormal;
+
+    // Verify new WebView2 / RAM-saving config defaults
+    assert!(cfg.minimize_to_tray_on_minimize);
+    assert!(cfg.auto_unload_ui_in_game);
+    assert!(cfg.low_ram_webview_mode);
+
+    let games = vec![GameEntry {
+        id: "steam:treegame".into(),
+        name: "Tree Game".into(),
+        source: GameSource::Steam,
+        install_directory: Some(r"D:\Games\TreeGame".into()),
+        executable_names: vec!["treegame".into()],
+        executable_path: Some(r"D:\Games\TreeGame\treegame.exe".into()),
+        is_manual: false,
+        is_enabled: true,
+    }];
+
+    let monitor = GameMonitorService::new(
+        Arc::clone(&mock) as Arc<dyn ProcessController>,
+        cfg,
+        games,
+        Some(clock_fn),
+        MonitorDependencies::default(),
+    );
+
+    // Process tree:
+    //   code.exe (9101) -> language_server.exe (9102) -> node.exe (9103)
+    //   excluded child: powershell.exe (9104) under code.exe (must NOT freeze)
+    //   audio child: helper_audio.exe (9105) playing WASAPI sound (must NOT freeze)
+    *mock.processes.lock().unwrap() = vec![
+        RunningProcessSnapshot {
+            pid: 9000,
+            parent_pid: 0,
+            process_name: "treegame".into(),
+            executable_path: Some(r"D:\Games\TreeGame\treegame.exe".into()),
+            session_id: 1,
+            start_time_utc: None,
+            cpu_total_time_ms: 0.0,
+            working_set_mb: 1500.0,
+            has_visible_window: true,
+            disk_io_bytes: 0,
+            page_fault_count: 0,
+            is_playing_audio: true,
+        },
+        RunningProcessSnapshot {
+            pid: 9101,
+            parent_pid: 0,
+            process_name: "code".into(),
+            executable_path: Some(r"C:\Users\Test\AppData\Local\Programs\Microsoft VS Code\Code.exe".into()),
+            session_id: 1,
+            start_time_utc: None,
+            cpu_total_time_ms: 0.0,
+            working_set_mb: 420.0,
+            has_visible_window: true,
+            disk_io_bytes: 0,
+            page_fault_count: 0,
+            is_playing_audio: false,
+        },
+        RunningProcessSnapshot {
+            pid: 9102,
+            parent_pid: 9101,
+            process_name: "language_server".into(),
+            executable_path: None,
+            session_id: 1,
+            start_time_utc: None,
+            cpu_total_time_ms: 0.0,
+            working_set_mb: 310.0,
+            has_visible_window: false,
+            disk_io_bytes: 0,
+            page_fault_count: 0,
+            is_playing_audio: false,
+        },
+        RunningProcessSnapshot {
+            pid: 9103,
+            parent_pid: 9102,
+            process_name: "node".into(),
+            executable_path: None,
+            session_id: 1,
+            start_time_utc: None,
+            cpu_total_time_ms: 0.0,
+            working_set_mb: 180.0,
+            has_visible_window: false,
+            disk_io_bytes: 0,
+            page_fault_count: 0,
+            is_playing_audio: false,
+        },
+        RunningProcessSnapshot {
+            pid: 9104,
+            parent_pid: 9101,
+            process_name: "powershell".into(),
+            executable_path: None,
+            session_id: 1,
+            start_time_utc: None,
+            cpu_total_time_ms: 0.0,
+            working_set_mb: 70.0,
+            has_visible_window: false,
+            disk_io_bytes: 0,
+            page_fault_count: 0,
+            is_playing_audio: false,
+        },
+        RunningProcessSnapshot {
+            pid: 9105,
+            parent_pid: 9101,
+            process_name: "helper_audio".into(),
+            executable_path: None,
+            session_id: 1,
+            start_time_utc: None,
+            cpu_total_time_ms: 0.0,
+            working_set_mb: 40.0,
+            has_visible_window: false,
+            disk_io_bytes: 0,
+            page_fault_count: 0,
+            is_playing_audio: true,
+        },
+    ];
+
+    let snap1 = monitor.run_single_tick();
+    assert!(snap1.is_game_mode_active);
+    assert_eq!(snap1.frozen_work_apps_count, 3);
+    assert!(mock.suspended.lock().unwrap().contains(&9101));
+    assert!(mock.suspended.lock().unwrap().contains(&9102));
+    assert!(mock.suspended.lock().unwrap().contains(&9103));
+    assert!(!mock.suspended.lock().unwrap().contains(&9104));
+    assert!(!mock.suspended.lock().unwrap().contains(&9105));
+    // Child processes frozen by tree also got trimmed once
+    assert!(mock.trimmed.lock().unwrap().contains(&9102));
+    assert!(mock.trimmed.lock().unwrap().contains(&9103));
+
+    // Alt+Tab into VS Code (9101) resumes ALL 3 processes in the tree (< 50 ms)
+    let resumed = monitor.handle_foreground_change(9101);
+    assert_eq!(resumed, 3);
+    assert!(!mock.suspended.lock().unwrap().contains(&9101));
+    assert!(!mock.suspended.lock().unwrap().contains(&9102));
+    assert!(!mock.suspended.lock().unwrap().contains(&9103));
+
+    // Within 10s cooldown (+3s): tree stays unfrozen
+    *clock.lock().unwrap() += chrono::Duration::seconds(3);
+    let snap2 = monitor.run_single_tick();
+    assert_eq!(snap2.frozen_work_apps_count, 0);
+    assert!(!mock.suspended.lock().unwrap().contains(&9102));
+    assert!(!mock.suspended.lock().unwrap().contains(&9103));
+
+    // After 10s cooldown (+12s): whole tree re-freezes cleanly
+    *clock.lock().unwrap() += chrono::Duration::seconds(12);
+    let snap3 = monitor.run_single_tick();
+    assert_eq!(snap3.frozen_work_apps_count, 3);
+    assert!(mock.suspended.lock().unwrap().contains(&9101));
+    assert!(mock.suspended.lock().unwrap().contains(&9102));
+    assert!(mock.suspended.lock().unwrap().contains(&9103));
 }
