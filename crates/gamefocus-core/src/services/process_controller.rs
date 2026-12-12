@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use chrono::{DateTime, Utc};
+use serde::Serialize;
 use windows_sys::Win32::Foundation::{BOOL, FILETIME, HWND, LPARAM, RECT};
 use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -33,7 +34,7 @@ use crate::native::win32::{
     PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE,
 };
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct RunningProcessSnapshot {
     pub pid: u32,
     pub process_name: String,

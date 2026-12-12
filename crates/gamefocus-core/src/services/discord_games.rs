@@ -31,7 +31,7 @@ pub struct DiscordCachedGame {
     pub win_exes: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct DiscordDatabaseStats {
     pub game_count: usize,
     pub exe_index_count: usize,

@@ -338,7 +338,7 @@ impl AppConfig {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ActiveGameInfo {
     pub game_id: String,
     pub name: String,
@@ -351,7 +351,7 @@ pub struct ActiveGameInfo {
     pub profile: GameProfileMode,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SuggestedGameInfo {
     pub pid: u32,
     pub process_name: String,
@@ -359,7 +359,7 @@ pub struct SuggestedGameInfo {
     pub display_name: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ThrottledProcessInfo {
     pub pid: u32,
     pub process_name: String,
@@ -378,7 +378,7 @@ pub struct ThrottledProcessInfo {
     pub working_set_mb: f64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct BackgroundProcessInfo {
     pub pid: u32,
     pub process_name: String,
@@ -389,13 +389,13 @@ pub struct BackgroundProcessInfo {
     pub is_whitelisted: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ActivityLogEntry {
     pub timestamp: DateTime<chrono::Local>,
     pub message: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct MonitorSnapshot {
     pub is_game_mode_active: bool,
     pub is_forced_game_mode: bool,

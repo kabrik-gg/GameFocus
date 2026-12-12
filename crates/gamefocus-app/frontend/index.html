@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="ru" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GameFocus</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+<div class="app-shell">
+  <aside class="rail">
+    <div class="rail-top">
+      <div class="rail-logo" title="GameFocus">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+          <circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.8"/>
+          <circle cx="8" cy="8" r="2" fill="currentColor"/>
+        </svg>
+      </div>
+      <nav class="rail-nav" id="rail-nav">
+        <button class="rail-btn active" data-tab="overview" title="Обзор">
+          <svg width="17" height="17" viewBox="0 0 16 16" fill="currentColor"><path d="M2 2h5v5H2V2zm7 0h5v5H9V2zM2 9h5v5H2V9zm7 0h5v5H9V9z"/></svg>
+        </button>
+        <button class="rail-btn" data-tab="games" title="Игры">
+          <svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2" y="4" width="12" height="8" rx="3"/><path d="M5.5 6.5v3M4 8h3M10.5 7.2h.1M12 8.8h.1"/></svg>
+        </button>
+        <button class="rail-btn" data-tab="rules" title="Правила">
+          <svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M3 4h10M3 8h10M3 12h6"/></svg>
+        </button>
+        <button class="rail-btn" data-tab="stats" title="Статистика">
+          <svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M3 13V8M8 13V4M13 13V6"/></svg>
+        </button>
+        <button class="rail-btn" data-tab="settings" title="Настройки">
+          <svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="2.5"/><path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6"/></svg>
+        </button>
+      </nav>
+    </div>
+    <div class="rail-bottom">
+      <div class="state-dot" id="rail-state-dot" title="Ожидание игры"></div>
+      <div class="ver-tag">v1.0</div>
+    </div>
+  </aside>
+
+  <div class="main">
+    <header class="titlebar">
+      <div class="titlebar-drag" data-tauri-drag-region>
+        <strong class="tb-brand">GameFocus</strong>
+        <span class="tb-sep">/</span>
+        <span id="tb-tab-title">Обзор</span>
+        <span class="tb-pill" id="tb-admin-badge"></span>
+      </div>
+      <div class="win-controls">
+        <button class="win-btn" id="btn-win-min" title="Свернуть" aria-label="Свернуть">
+          <svg width="10" height="10" viewBox="0 0 10 10"><path d="M1 5h8" stroke="currentColor" stroke-width="1.2"/></svg>
+        </button>
+        <button class="win-btn" id="btn-win-max" title="Развернуть" aria-label="Развернуть">
+          <svg width="10" height="10" viewBox="0 0 10 10" fill="none"><rect x="1.5" y="1.5" width="7" height="7" stroke="currentColor" stroke-width="1.2"/></svg>
+        </button>
+        <button class="win-btn close" id="btn-win-close" title="Закрыть" aria-label="Закрыть">
+          <svg width="10" height="10" viewBox="0 0 10 10"><path d="M2 2l6 6M8 2L2 8" stroke="currentColor" stroke-width="1.2"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <main class="workspace" id="workspace"></main>
+
+    <div class="log-drawer hidden" id="log-drawer">
+      <div class="log-drawer-head">
+        <span class="section-title">Журнал событий</span>
+        <div class="log-drawer-controls">
+          <input type="text" class="input-sm" id="log-search-input" placeholder="Фильтр журнала..." />
+          <button class="btn-sm" id="btn-close-logs">Свернуть ▾</button>
+        </div>
+      </div>
+      <div class="log-drawer-body" id="log-drawer-body"></div>
+    </div>
+
+    <footer class="status-footer" id="status-footer">
+      <span id="footer-latest">Готов к работе</span>
+      <button class="footer-link" id="btn-toggle-logs">Журнал событий (0) ▴</button>
+    </footer>
+  </div>
+</div>
+
+<div class="modal-backdrop hidden" id="picker-modal">
+  <div class="modal-card">
+    <div class="modal-head">
+      <span class="section-title" id="picker-title">Выбор запущенного процесса</span>
+      <button class="btn-sm" id="btn-picker-close">Закрыть</button>
+    </div>
+    <div class="modal-search">
+      <input type="text" class="input-full" id="picker-search" placeholder="Поиск по имени процесса или пути..." />
+    </div>
+    <div class="modal-body" id="picker-list"></div>
+  </div>
+</div>
+
+<div class="toast hidden" id="toast"></div>
+
+<script src="app.js"></script>
+</body>
+</html>

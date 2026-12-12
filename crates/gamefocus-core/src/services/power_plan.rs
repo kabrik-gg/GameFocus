@@ -1,9 +1,11 @@
+use serde::Serialize;
+
 use crate::native::win32::{
     power_enumerate_scheme, power_get_active_scheme, power_read_friendly_name,
     power_set_active_scheme, GuidRaw,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PowerPlanInfo {
     pub guid_string: String,
     pub name: String,

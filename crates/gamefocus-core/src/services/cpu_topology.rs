@@ -1,10 +1,11 @@
 use std::ffi::c_void;
 
+use serde::Serialize;
 use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
 
 use crate::native::win32::get_system_cpu_set_information_raw;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct CpuTopologyInfo {
     pub logical_processor_count: usize,
     pub is_hybrid: bool,

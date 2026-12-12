@@ -1,18 +1,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod commands;
 mod hotkeys;
-mod icon_loader;
 mod single_instance;
+mod state;
 mod theme;
 mod tray_hotkey;
-mod ui;
 
 use std::sync::mpsc;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
 
 use gamefocus_core::models::{AppRule, ThrottleAction};
-
 use gamefocus_core::services::config::ConfigService;
 use gamefocus_core::services::cpu_topology::CpuTopologyService;
 use gamefocus_core::services::defender::DefenderControlService;
@@ -34,22 +32,23 @@ use gamefocus_core::services::startup::StartupService;
 use gamefocus_core::services::timer_resolution::TimerResolutionService;
 use gamefocus_core::services::torrent::TorrentControlService;
 use gamefocus_core::services::windows_services::WindowsServicesControlService;
+use tauri::Manager;
 
-use crate::icon_loader::load_window_icon;
+use crate::commands::GamesSyncPayload;
 use crate::single_instance::SingleInstanceGuard;
-use crate::tray_hotkey::{TrayEvent, TrayHotkeyManager};
-use crate::ui::app::{
-    post_close_main_window_win32, restore_main_window_win32, AppServicesInit, GameFocusApp,
-    UiBackgroundMsg, ALLOW_CLOSE_EXIT,
+use crate::state::{
+    emit_if_window_open, open_or_focus_main_window, shutdown_application_cleanly, AppState,
+    MutableAppState, ALLOW_CLOSE_EXIT,
 };
+use crate::tray_hotkey::{TrayEvent, TrayHotkeyManager};
 
-fn main() -> eframe::Result<()> {
+fn main() {
     if std::env::args()
         .skip(1)
         .any(|a| a.eq_ignore_ascii_case("--exit"))
     {
         let _ = SingleInstanceGuard::signal_exit_existing();
-        return Ok(());
+        return;
     }
 
     if std::env::args()
@@ -61,12 +60,12 @@ fn main() -> eframe::Result<()> {
         config.start_with_windows = true;
         let _ = config_service.save(&config);
         let _ = StartupService.set_enabled(true, config.start_minimized_to_tray);
-        return Ok(());
+        return;
     }
 
     let mut single_instance = match SingleInstanceGuard::acquire_or_signal_existing() {
         Some(guard) => guard,
-        None => return Ok(()),
+        None => return,
     };
 
     let config_service = ConfigService::new(None);
@@ -74,12 +73,14 @@ fn main() -> eframe::Result<()> {
     let startup_service = StartupService;
     let startup_synced =
         startup_service.ensure_synced(config.start_with_windows, config.start_minimized_to_tray);
+
     let discovery_service = GameDiscoveryService;
-    let discovered_games = discovery_service.discover_games_with_options(
+    let mut discovered_games = discovery_service.discover_games_with_options(
         Some(&config.disabled_discovered_game_ids),
         Some(&config.enabled_discovered_game_ids),
         config.discover_game_bar_games,
     );
+    AppState::sync_discovered_game_flags(&config, &mut discovered_games);
 
     let discord_games_service =
         DiscordGamesService::new(Some(config_service.config_directory.clone()));
@@ -97,6 +98,7 @@ fn main() -> eframe::Result<()> {
     let cpu_topology = CpuTopologyService.detect();
     let session_stats_service =
         SessionStatsService::new(Some(config_service.config_directory.clone()));
+    let cached_sessions = session_stats_service.load_all();
     let gpu_preference_service = GpuPreferenceService::default();
     let timer_resolution_service = TimerResolutionService::default();
     let power_status_service = PowerStatusService;
@@ -157,125 +159,21 @@ fn main() -> eframe::Result<()> {
         }
     }
 
-    let (ui_tx, ui_rx) = mpsc::channel::<UiBackgroundMsg>();
-
-    let repaint_holder: Arc<std::sync::Mutex<Option<egui::Context>>> =
-        Arc::new(std::sync::Mutex::new(None));
-    let request_repaint: Arc<dyn Fn() + Send + Sync> = {
-        let holder = Arc::clone(&repaint_holder);
-        Arc::new(move || {
-            if let Ok(g) = holder.lock() {
-                if let Some(ref ctx) = *g {
-                    ctx.request_repaint();
-                }
-            }
-        })
-    };
-
     let (raw_tray_tx, raw_tray_rx) = mpsc::channel::<TrayEvent>();
     let exit_tray_tx = raw_tray_tx.clone();
     let tray = Arc::new(TrayHotkeyManager::start(
-        raw_tray_tx,
-        Arc::clone(&request_repaint),
+        raw_tray_tx.clone(),
+        Arc::new(|| {}),
     ));
 
-    // Handle tray menu clicks & global hotkey directly in background thread so they work even while hidden in tray
-    let dispatch_monitor = Arc::clone(&monitor);
-    let dispatch_config = config_service.clone();
-    let dispatch_tray = Arc::clone(&tray);
-    let dispatch_ui_tx = ui_tx.clone();
-    let dispatch_repaint = Arc::clone(&request_repaint);
-    std::thread::spawn(move || {
-        while let Ok(ev) = raw_tray_rx.recv() {
-            match ev {
-                TrayEvent::OpenWindow => {
-                    restore_main_window_win32();
-                    let _ = dispatch_ui_tx.send(UiBackgroundMsg::ShowMainWindow);
-                    dispatch_repaint();
-                }
-                TrayEvent::ToggleForceMode | TrayEvent::HotkeyPressed => {
-                    let new_val = !dispatch_monitor.is_force_game_mode();
-                    dispatch_monitor.set_force_game_mode(new_val);
-                    if new_val {
-                        let mut cfg = dispatch_config.load();
-                        if !cfg.monitoring_enabled {
-                            cfg.monitoring_enabled = true;
-                            let _ = dispatch_config.save(&cfg);
-                            dispatch_monitor.update_config(cfg.clone());
-                            let _ = dispatch_ui_tx.send(UiBackgroundMsg::ConfigSyncedFromTray(cfg));
-                        }
-                    }
-                    dispatch_monitor.trigger_immediate_tick_async();
-                    dispatch_repaint();
-                }
-                TrayEvent::ToggleTemporaryPause => {
-                    if dispatch_monitor.is_temporarily_paused() {
-                        dispatch_monitor.cancel_temporary_pause();
-                    } else {
-                        dispatch_monitor.pause_temporarily(300);
-                    }
-                    dispatch_monitor.trigger_immediate_tick_async();
-                    dispatch_repaint();
-                }
-                TrayEvent::TogglePause => {
-                    let new_enabled = !dispatch_monitor.is_monitoring_enabled();
-                    let mut cfg = dispatch_config.load();
-                    cfg.monitoring_enabled = new_enabled;
-                    let _ = dispatch_config.save(&cfg);
-                    dispatch_monitor.set_monitoring_enabled(new_enabled);
-                    dispatch_monitor.trigger_immediate_tick_async();
-                    let _ = dispatch_ui_tx.send(UiBackgroundMsg::ConfigSyncedFromTray(cfg));
-                    dispatch_repaint();
-                }
-                TrayEvent::WhitelistProcess(name) => {
-                    let norm = AppRule::normalize_process_name(Some(&name));
-                    if !norm.is_empty() {
-                        let mut cfg = dispatch_config.load();
-                        if let Some(existing) = cfg
-                            .rules
-                            .iter_mut()
-                            .find(|r| AppRule::normalize_process_name(Some(&r.process_name)) == norm)
-                        {
-                            existing.action = ThrottleAction::Ignore;
-                        } else {
-                            cfg.rules.push(AppRule::new(
-                                &norm,
-                                ThrottleAction::Ignore,
-                                "Добавлено из трея",
-                            ));
-                        }
-                        let _ = dispatch_config.save(&cfg);
-                        dispatch_monitor.update_config(cfg.clone());
-                        dispatch_monitor
-                            .log_external_message(&format!("{}.exe добавлен в белый список", norm));
-                        dispatch_monitor.trigger_immediate_tick_async();
-                        let _ = dispatch_ui_tx.send(UiBackgroundMsg::ConfigSyncedFromTray(cfg));
-                        dispatch_repaint();
-                    }
-                }
-                TrayEvent::ExitRequested | TrayEvent::SystemEnding => {
-                    ALLOW_CLOSE_EXIT.store(true, std::sync::atomic::Ordering::SeqCst);
-                    dispatch_monitor.stop();
-                    dispatch_monitor.restore_all();
-                    dispatch_tray.shutdown_now();
-                    post_close_main_window_win32();
-                    let _ = dispatch_ui_tx.send(UiBackgroundMsg::ForceCloseWindow);
-                    dispatch_repaint();
-                    std::thread::sleep(Duration::from_millis(350));
-                    std::process::exit(0);
-                }
-            }
-        }
-    });
+    let initial_hotkey_ok =
+        tray.update_hotkey(config.global_hotkey_enabled, &config.global_hotkey_preset);
 
     single_instance.start_listeners(
         {
-            let ui_tx = ui_tx.clone();
-            let req = Arc::clone(&request_repaint);
+            let tx = raw_tray_tx.clone();
             move || {
-                restore_main_window_win32();
-                let _ = ui_tx.send(UiBackgroundMsg::ShowMainWindow);
-                req();
+                let _ = tx.send(TrayEvent::OpenWindow);
             }
         },
         move || {
@@ -283,96 +181,245 @@ fn main() -> eframe::Result<()> {
         },
     );
 
-    let initial_hotkey_ok =
-        tray.update_hotkey(config.global_hotkey_enabled, &config.global_hotkey_preset);
-
-    let tray_for_notif = Arc::clone(&tray);
-    let tray_for_snap = Arc::clone(&tray);
-    let ui_tx_snap = ui_tx.clone();
-    let ui_tx_sess = ui_tx.clone();
-    let repaint_snap = Arc::clone(&request_repaint);
-    let repaint_sess = Arc::clone(&request_repaint);
-
-    monitor.set_callbacks(MonitorCallbacks {
-        on_snapshot: Some(Box::new(move |snap| {
-            tray_for_snap.update_snapshot(&snap);
-            let _ = ui_tx_snap.send(UiBackgroundMsg::Snapshot(snap));
-            repaint_snap();
-        })),
-        on_notification: Some(Box::new(move |title, message| {
-            tray_for_notif.show_notification(&title, &message);
-        })),
-        on_session_completed: Some(Box::new(move || {
-            let _ = ui_tx_sess.send(UiBackgroundMsg::SessionCompleted);
-            repaint_sess();
-        })),
-    });
-
-    monitor.start();
-
-    let game_bar_watcher = {
-        let ui_tx = ui_tx.clone();
-        let req = Arc::clone(&request_repaint);
-        GameBarRegistryWatcher::start(move || {
-            let _ = ui_tx.send(UiBackgroundMsg::GameBarRegistryChanged);
-            req();
-        })
-    };
-
     let start_minimized = std::env::args()
         .skip(1)
         .any(|a| a.eq_ignore_ascii_case("--minimized"))
         && config.start_minimized_to_tray;
 
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title("GameFocus")
-        .with_inner_size([1080.0, 720.0])
-        .with_min_inner_size([920.0, 600.0])
-        .with_visible(!start_minimized);
+    let is_elevated = StartupService::is_current_process_elevated();
 
-    if let Some(icon) = load_window_icon() {
-        viewport = viewport.with_icon(Arc::new(icon));
-    }
-
-    let options = eframe::NativeOptions {
-        viewport,
-        centered: true,
-        ..Default::default()
-    };
-
-    let init = AppServicesInit {
+    let app_state = AppState {
+        inner: Mutex::new(MutableAppState {
+            config: config.clone(),
+            discovered_games,
+            latest_snapshot: Default::default(),
+            cached_sessions,
+            discord_stats: initial_discord_db_stats,
+            hotkey_ok: initial_hotkey_ok,
+            startup_synced,
+        }),
         config_service,
         startup_service,
         discovery_service,
-        monitor,
+        monitor: Arc::clone(&monitor),
         process_controller,
         cpu_topology,
         session_stats_service,
         gpu_preference_service,
         standby_memory_service,
         power_plan_options,
-        initial_config: config,
-        initial_discovered_games: discovered_games,
-        initial_hotkey_ok,
-        tray,
-        ui_tx,
-        ui_rx,
-        single_instance: Some(single_instance),
         discord_games_service,
-        initial_discord_db_stats,
-        discord_db_needs_auto_refresh,
-        request_repaint: Arc::clone(&request_repaint),
-        game_bar_watcher: Some(game_bar_watcher),
+        tray: Arc::clone(&tray),
+        tray_tx: raw_tray_tx,
+        is_elevated,
+        _single_instance: Mutex::new(Some(single_instance)),
+        _game_bar_watcher: Mutex::new(None),
     };
 
-    eframe::run_native(
-        "GameFocus",
-        options,
-        Box::new(move |cc| {
-            if let Ok(mut g) = repaint_holder.lock() {
-                *g = Some(cc.egui_ctx.clone());
+    let app = tauri::Builder::default()
+        .manage(app_state)
+        .invoke_handler(tauri::generate_handler![
+            commands::get_bootstrap_state,
+            commands::get_monitor_snapshot,
+            commands::update_config,
+            commands::toggle_force_mode,
+            commands::toggle_temporary_pause,
+            commands::toggle_monitoring,
+            commands::accept_suggested_game,
+            commands::dismiss_suggested_game,
+            commands::whitelist_process,
+            commands::exempt_process_for_session,
+            commands::rescan_games,
+            commands::pick_manual_game_exe,
+            commands::add_manual_game_path,
+            commands::set_game_enabled,
+            commands::set_game_profile,
+            commands::set_game_gpu_preference,
+            commands::remove_manual_game,
+            commands::apply_rule_preset,
+            commands::add_or_update_rule,
+            commands::remove_rule,
+            commands::get_running_processes,
+            commands::clear_statistics,
+            commands::purge_standby_now,
+            commands::test_torrent_connection,
+            commands::refresh_discord_db,
+            commands::validate_hotkey,
+            commands::export_config_dialog,
+            commands::import_config_dialog,
+            commands::reset_defaults,
+            commands::open_config_folder,
+            commands::request_window_close,
+            commands::request_app_exit,
+        ])
+        .setup(move |app| {
+            let handle = app.handle().clone();
+
+            // 1. Tray / hotkey background event dispatcher
+            let h_tray = handle.clone();
+            std::thread::spawn(move || {
+                while let Ok(ev) = raw_tray_rx.recv() {
+                    let state = h_tray.state::<AppState>();
+                    match ev {
+                        TrayEvent::OpenWindow => {
+                            open_or_focus_main_window(&h_tray);
+                        }
+                        TrayEvent::ToggleForceMode | TrayEvent::HotkeyPressed => {
+                            let new_val = !state.monitor.is_force_game_mode();
+                            state.monitor.set_force_game_mode(new_val);
+                            if new_val {
+                                let mut cfg = state.inner.lock().unwrap().config.clone();
+                                if !cfg.monitoring_enabled {
+                                    cfg.monitoring_enabled = true;
+                                    let _ = state.config_service.save(&cfg);
+                                    state.inner.lock().unwrap().config = cfg.clone();
+                                    state.monitor.update_config(cfg.clone());
+                                    emit_if_window_open(&h_tray, "config-updated", &cfg);
+                                }
+                            }
+                            state.monitor.trigger_immediate_tick_async();
+                        }
+                        TrayEvent::ToggleTemporaryPause => {
+                            if state.monitor.is_temporarily_paused() {
+                                state.monitor.cancel_temporary_pause();
+                            } else {
+                                state.monitor.pause_temporarily(300);
+                            }
+                            state.monitor.trigger_immediate_tick_async();
+                        }
+                        TrayEvent::TogglePause => {
+                            let new_enabled = !state.monitor.is_monitoring_enabled();
+                            let mut cfg = state.inner.lock().unwrap().config.clone();
+                            cfg.monitoring_enabled = new_enabled;
+                            let _ = state.config_service.save(&cfg);
+                            state.inner.lock().unwrap().config = cfg.clone();
+                            state.monitor.set_monitoring_enabled(new_enabled);
+                            state.monitor.trigger_immediate_tick_async();
+                            emit_if_window_open(&h_tray, "config-updated", &cfg);
+                        }
+                        TrayEvent::WhitelistProcess(name) => {
+                            let norm = AppRule::normalize_process_name(Some(&name));
+                            if !norm.is_empty() {
+                                let mut cfg = state.inner.lock().unwrap().config.clone();
+                                if let Some(existing) = cfg.rules.iter_mut().find(|r| {
+                                    AppRule::normalize_process_name(Some(&r.process_name)) == norm
+                                }) {
+                                    existing.action = ThrottleAction::Ignore;
+                                } else {
+                                    cfg.rules.push(AppRule::new(
+                                        &norm,
+                                        ThrottleAction::Ignore,
+                                        "Добавлено из трея",
+                                    ));
+                                }
+                                let _ = state.config_service.save(&cfg);
+                                state.inner.lock().unwrap().config = cfg.clone();
+                                state.monitor.update_config(cfg.clone());
+                                state.monitor.log_external_message(&format!(
+                                    "{}.exe добавлен в белый список",
+                                    norm
+                                ));
+                                state.monitor.trigger_immediate_tick_async();
+                                emit_if_window_open(&h_tray, "config-updated", &cfg);
+                            }
+                        }
+                        TrayEvent::ExitRequested | TrayEvent::SystemEnding => {
+                            shutdown_application_cleanly(&h_tray);
+                            break;
+                        }
+                    }
+                }
+            });
+
+            // 2. Wire GameMonitorService callbacks -> tray + open WebView events
+            let h_snap = handle.clone();
+            let h_sess = handle.clone();
+            let tray_for_snap = Arc::clone(&tray);
+            let tray_for_notif = Arc::clone(&tray);
+            monitor.set_callbacks(MonitorCallbacks {
+                on_snapshot: Some(Box::new(move |snap| {
+                    tray_for_snap.update_snapshot(&snap);
+                    {
+                        let st = h_snap.state::<AppState>();
+                        st.inner.lock().unwrap().latest_snapshot = snap.clone();
+                    }
+                    emit_if_window_open(&h_snap, "monitor-snapshot", &snap);
+                })),
+                on_notification: Some(Box::new(move |title, message| {
+                    tray_for_notif.show_notification(&title, &message);
+                })),
+                on_session_completed: Some(Box::new(move || {
+                    let st = h_sess.state::<AppState>();
+                    let sessions = st.session_stats_service.load_all();
+                    st.inner.lock().unwrap().cached_sessions = sessions.clone();
+                    emit_if_window_open(&h_sess, "sessions-updated", &sessions);
+                })),
+            });
+
+            monitor.start();
+
+            // 3. GameBar registry watcher -> refresh discovered games
+            let h_gb = handle.clone();
+            let watcher = GameBarRegistryWatcher::start(move || {
+                let st = h_gb.state::<AppState>();
+                let cfg = st.inner.lock().unwrap().config.clone();
+                if !cfg.discover_game_bar_games {
+                    return;
+                }
+                let mut list = st.discovery_service.discover_games_with_options(
+                    Some(&cfg.disabled_discovered_game_ids),
+                    Some(&cfg.enabled_discovered_game_ids),
+                    cfg.discover_game_bar_games,
+                );
+                AppState::sync_discovered_game_flags(&cfg, &mut list);
+                st.inner.lock().unwrap().discovered_games = list.clone();
+                st.monitor.update_discovered_games(list.clone());
+                st.monitor.trigger_immediate_tick_async();
+                let gpu_preferences = st.compute_gpu_preferences(&cfg, &list);
+                emit_if_window_open(
+                    &h_gb,
+                    "games-updated",
+                    GamesSyncPayload {
+                        config: cfg,
+                        discovered_games: list,
+                        gpu_preferences,
+                    },
+                );
+            });
+            *handle.state::<AppState>()._game_bar_watcher.lock().unwrap() = Some(watcher);
+
+            // 4. Optional auto-refresh stale Discord game DB
+            if discord_db_needs_auto_refresh {
+                let h_disc = handle.clone();
+                std::thread::spawn(move || {
+                    let st = h_disc.state::<AppState>();
+                    if let Ok(db) = st.discord_games_service.refresh_from_network() {
+                        let stats = db.stats();
+                        st.inner.lock().unwrap().discord_stats = stats.clone();
+                        st.monitor.update_discord_database(Arc::new(db));
+                        st.monitor.log_external_message(&format!(
+                            "База Discord обновлена в фоне: {} игр",
+                            stats.game_count
+                        ));
+                        emit_if_window_open(&h_disc, "discord-stats-updated", &stats);
+                    }
+                });
             }
-            Ok(Box::new(GameFocusApp::new(cc, init)))
-        }),
-    )
+
+            if !start_minimized {
+                open_or_focus_main_window(&handle);
+            }
+
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building GameFocus Tauri application");
+
+    app.run(|_app_handle, event| {
+        if let tauri::RunEvent::ExitRequested { api, .. } = event {
+            if !ALLOW_CLOSE_EXIT.load(std::sync::atomic::Ordering::SeqCst) {
+                api.prevent_exit();
+            }
+        }
+    });
 }
