@@ -19,11 +19,47 @@ jobs:
   build:
     if: github.actor == github.repository_owner
     runs-on: windows-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      ver: ${{ steps.meta.outputs.ver }}
+      prev_tag: ${{ steps.meta.outputs.prev_tag }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Compute release version
+        id: meta
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $sortedTags = @(git tag -l "v*" | Where-Object { $_ -match '^v(\d+)\.(\d+)\.(\d+)$' } | Sort-Object { [version]($_ -replace '^v', '') })
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $tag = $env:GITHUB_REF_NAME
+            $prevTag = $sortedTags | Where-Object { $_ -ne $tag } | Select-Object -Last 1
+          } else {
+            $prevTag = $sortedTags | Select-Object -Last 1
+            $cargoVer = $null
+            $cargoMatch = Select-String -Path "crates/gamefocus-app/Cargo.toml" -Pattern '^\s*version\s*=\s*"(\d+\.\d+\.\d+)"' | Select-Object -First 1
+            if ($cargoMatch) {
+              $cargoVer = $cargoMatch.Matches[0].Groups[1].Value
+            }
+            if ($cargoVer -and ($sortedTags -notcontains "v$cargoVer") -and ((-not $prevTag) -or ([version]$cargoVer -gt [version]($prevTag -replace '^v', '')))) {
+              $tag = "v$cargoVer"
+            } elseif ($prevTag -and ($prevTag -match '^v(\d+)\.(\d+)\.(\d+)$')) {
+              $maj = [int]$Matches[1]
+              $min = [int]$Matches[2]
+              $pat = [int]$Matches[3] + 1
+              $tag = "v$maj.$min.$pat"
+            } else {
+              $tag = "v1.0.0"
+            }
+          }
+          $ver = $tag -replace '^v', ''
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "ver=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "prev_tag=$prevTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -43,12 +79,50 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $ver = "${{ steps.meta.outputs.ver }}"
           New-Item -ItemType Directory -Force -Path dist, stage | Out-Null
           Copy-Item target/release/GameFocus.exe dist/GameFocus.exe
           Copy-Item target/release/WebView2Loader.dll dist/WebView2Loader.dll
           Copy-Item target/release/GameFocus.exe, target/release/WebView2Loader.dll, README.md, CHANGELOG.md stage/
           Compress-Archive -Path stage/* -DestinationPath dist/GameFocus-windows-x64.zip -Force
-          $sums = foreach ($f in @("GameFocus.exe", "WebView2Loader.dll", "GameFocus-windows-x64.zip")) {
+
+          function Find-Iscc {
+            $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+            if ($cmd) { return $cmd.Source }
+            foreach ($candidate in @(
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+              "C:\Program Files\Inno Setup 6\ISCC.exe",
+              "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+            )) {
+              if ($candidate -and (Test-Path $candidate)) { return $candidate }
+            }
+            return $null
+          }
+
+          $distDir = (Resolve-Path "dist").Path
+          $iscc = Find-Iscc
+          $compiled = $false
+          if ($iscc) {
+            & $iscc "/DMyAppVersion=$ver" "/O$distDir" "installer\GameFocus.iss"
+            if ($LASTEXITCODE -eq 0) {
+              $compiled = $true
+            }
+          }
+          if (-not $compiled) {
+            choco upgrade innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $iscc = Find-Iscc
+            if (-not $iscc) { throw "ISCC.exe not found after choco upgrade innosetup" }
+            & $iscc "/DMyAppVersion=$ver" "/O$distDir" "installer\GameFocus.iss"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          $setupName = "GameFocus_Setup_$ver.exe"
+          if (-not (Test-Path "dist/$setupName")) {
+            throw "Installer was not generated: dist/$setupName"
+          }
+
+          $sums = foreach ($f in @($setupName, "GameFocus-windows-x64.zip", "GameFocus.exe", "WebView2Loader.dll")) {
             $h = (Get-FileHash "dist/$f" -Algorithm SHA256).Hash
             "$h  $f"
           }
@@ -84,30 +158,10 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $sortedTags = @(git tag -l "v*" | Where-Object { $_ -match '^v(\d+)\.(\d+)\.(\d+)$' } | Sort-Object { [version]($_ -replace '^v', '') })
-          if ($env:GITHUB_REF -like 'refs/tags/v*') {
-            $tag = $env:GITHUB_REF_NAME
-            $prevTag = $sortedTags | Where-Object { $_ -ne $tag } | Select-Object -Last 1
-          } else {
-            $prevTag = $sortedTags | Select-Object -Last 1
-            $cargoVer = $null
-            $cargoMatch = Select-String -Path "crates/gamefocus-app/Cargo.toml" -Pattern '^\s*version\s*=\s*"(\d+\.\d+\.\d+)"' | Select-Object -First 1
-            if ($cargoMatch) {
-              $cargoVer = $cargoMatch.Matches[0].Groups[1].Value
-            }
-            if ($cargoVer -and ($sortedTags -notcontains "v$cargoVer") -and ((-not $prevTag) -or ([version]$cargoVer -gt [version]($prevTag -replace '^v', '')))) {
-              $tag = "v$cargoVer"
-            } elseif ($prevTag -and ($prevTag -match '^v(\d+)\.(\d+)\.(\d+)$')) {
-              $maj = [int]$Matches[1]
-              $min = [int]$Matches[2]
-              $pat = [int]$Matches[3] + 1
-              $tag = "v$maj.$min.$pat"
-            } else {
-              $tag = "v1.0.0"
-            }
-          }
-
-          $ver = $tag -replace '^v', ''
+          $tag = "${{ needs.build.outputs.tag }}"
+          $ver = "${{ needs.build.outputs.ver }}"
+          $prevTag = "${{ needs.build.outputs.prev_tag }}"
+          $setupAsset = "dist/GameFocus_Setup_$ver.exe"
           $notes = @()
 
           if (Test-Path CHANGELOG.md) {
@@ -152,11 +206,11 @@ jobs:
 
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag dist/GameFocus.exe dist/GameFocus-windows-x64.zip dist/SHA256SUMS.txt --clobber
+            gh release upload $tag $setupAsset dist/GameFocus.exe dist/GameFocus-windows-x64.zip dist/SHA256SUMS.txt --clobber
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             gh release edit $tag --notes-file release_notes.md
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
-            gh release create $tag dist/GameFocus.exe dist/GameFocus-windows-x64.zip dist/SHA256SUMS.txt --target $env:GITHUB_SHA --title "GameFocus $tag" --notes-file release_notes.md
+            gh release create $tag $setupAsset dist/GameFocus.exe dist/GameFocus-windows-x64.zip dist/SHA256SUMS.txt --target $env:GITHUB_SHA --title "GameFocus $tag" --notes-file release_notes.md
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

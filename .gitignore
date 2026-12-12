@@ -3,7 +3,6 @@ crates/gamefocus-app/gen/
 GameFocus.exe
 GameFocus_Setup_*.exe
 Build-Installer.ps1
-installer/
 *.log
 *.bak
 *.tmp
