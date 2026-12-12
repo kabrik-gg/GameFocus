@@ -525,6 +525,43 @@ fn test_gpu_preference_temp_registry_key() {
 
 #[test]
 fn test_torrent_control_mock_servers() {
+    fn read_http_request(s: &mut std::net::TcpStream) -> String {
+        let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+        let mut raw = Vec::with_capacity(2048);
+        let mut buf = [0u8; 1024];
+        let mut header_end: Option<usize> = None;
+        let mut content_len: usize = 0;
+
+        loop {
+            match s.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let end = pos + 4;
+                            header_end = Some(end);
+                            let headers = String::from_utf8_lossy(&raw[..pos]);
+                            for line in headers.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse::<usize>().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if raw.len() >= end + content_len {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&raw).into_owned()
+    }
+
     // Minimal HTTP mock server for qBittorrent & Transmission
     let qbit_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let qbit_port = qbit_listener.local_addr().unwrap().port();
@@ -534,9 +571,7 @@ fn test_torrent_control_mock_servers() {
     thread::spawn(move || {
         for stream in qbit_listener.incoming().take(5) {
             let Ok(mut s) = stream else { break };
-            let mut buf = [0u8; 2048];
-            let n = s.read(&mut buf).unwrap_or(0);
-            let req = String::from_utf8_lossy(&buf[..n]);
+            let req = read_http_request(&mut s);
             let (code, body) = if req.contains("/api/v2/app/version") {
                 ("200 OK", "v4.6.5")
             } else if req.contains("/api/v2/transfer/speedLimitsMode") {
@@ -559,6 +594,8 @@ fn test_torrent_control_mock_servers() {
                 body
             );
             let _ = s.write_all(resp.as_bytes());
+            let _ = s.flush();
+            let _ = s.shutdown(std::net::Shutdown::Write);
         }
     });
 
@@ -582,8 +619,7 @@ fn test_torrent_control_mock_servers() {
         let mut first = true;
         for stream in tr_listener.incoming().take(4) {
             let Ok(mut s) = stream else { break };
-            let mut buf = [0u8; 2048];
-            let _ = s.read(&mut buf);
+            let _ = read_http_request(&mut s);
             if first {
                 first = false;
                 let resp = "HTTP/1.1 409 Conflict\r\nX-Transmission-Session-Id: sess123\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -597,6 +633,8 @@ fn test_torrent_control_mock_servers() {
                 );
                 let _ = s.write_all(resp.as_bytes());
             }
+            let _ = s.flush();
+            let _ = s.shutdown(std::net::Shutdown::Write);
         }
     });
 
