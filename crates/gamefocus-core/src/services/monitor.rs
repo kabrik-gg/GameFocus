@@ -9,11 +9,11 @@ use chrono::{DateTime, Local, Utc};
 
 use crate::models::{
     ActiveGameInfo, ActivityLogEntry, AppConfig, AppRule, BackgroundOffenderRecord,
-    BackgroundProcessInfo, GameEntry, GameProfileMode, GameSessionRecord, GameSource,
-    MonitorSnapshot, SuggestedGameInfo, ThrottleAction, ThrottledProcessInfo,
+    BackgroundProcessInfo, GameEntry, GameProfileMode, GameProfileOverride, GameSessionRecord,
+    GameSource, MonitorSnapshot, SuggestedGameInfo, ThrottleAction, ThrottledProcessInfo,
 };
 use crate::native::win32::ProcessPowerThrottlingState;
-use crate::services::cpu_topology::{parse_affinity_mask, CpuTopologyInfo};
+use crate::services::cpu_topology::CpuTopologyInfo;
 use crate::services::defender::DefenderControlService;
 use crate::services::discord_games::DiscordGameDatabase;
 use crate::services::dnd::DoNotDisturbService;
@@ -35,6 +35,27 @@ use crate::services::timer_resolution::TimerResolutionService;
 use crate::services::torrent::TorrentControlService;
 use crate::services::windows_services::WindowsServicesControlService;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveGameSettings {
+    pub profile_mode: GameProfileMode,
+    pub has_custom_override: bool,
+    pub override_default_action: Option<ThrottleAction>,
+    pub isolate_background_cpu_sets: bool,
+    pub boost_game_priority: bool,
+    pub switch_power_plan: bool,
+    pub power_plan_guid: Option<String>,
+    pub high_timer_resolution: bool,
+    pub smart_trim_enabled: bool,
+    pub lower_background_io_priority: bool,
+    pub lower_background_memory_priority: bool,
+    pub prioritize_game_network_dscp: bool,
+    pub throttle_background_network: bool,
+    pub network_throttle_limit_kbps: i32,
+    pub enable_do_not_disturb: bool,
+    pub pause_windows_update: bool,
+    pub pause_windows_search: bool,
+}
+
 #[derive(Debug, Clone)]
 struct TrackedThrottleState {
     pid: u32,
@@ -45,13 +66,14 @@ struct TrackedThrottleState {
     original_power_throttling: Option<ProcessPowerThrottlingState>,
     original_io_priority: Option<i32>,
     original_memory_priority: Option<u32>,
-    original_affinity_mask: Option<usize>,
+    original_cpu_set_ids: Vec<u32>,
+    cpu_sets_modified: bool,
     applied_priority_class: u32,
     applied_action: ThrottleAction,
     eco_qos_enabled: bool,
     io_priority_lowered: bool,
     memory_priority_lowered: bool,
-    affinity_restricted: bool,
+    cpu_sets_restricted: bool,
     is_suspended: bool,
     is_pro_balance: bool,
     reason_tag: String,
@@ -67,9 +89,7 @@ struct BoostedGameState {
     start_time_utc: Option<DateTime<Utc>>,
     original_priority_class: u32,
     original_power_throttling: Option<ProcessPowerThrottlingState>,
-    original_affinity_mask: Option<usize>,
     applied_priority_boost: bool,
-    applied_affinity_mask: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -84,7 +104,7 @@ struct ActiveSessionAccumulator {
     game_name: String,
     started_at_utc: DateTime<Utc>,
     peak_throttled_count: i32,
-    total_trimmed_mb: f64,
+    trimmed_peak_mb_by_pid: HashMap<u32, f64>,
     cpu_sum: f64,
     cpu_sample_ticks: i32,
     standby_purge_count: i32,
@@ -156,6 +176,7 @@ struct EngineState {
     was_game_mode_active: bool,
     grace_deadline_utc: Option<DateTime<Utc>>,
     original_power_plan_guid: Option<String>,
+    applied_power_plan_guid: Option<String>,
     original_toast_enabled: Option<u32>,
     stopped_update_services: Vec<String>,
     defender_disabled_by_us: bool,
@@ -214,6 +235,7 @@ impl GameMonitorService {
                 was_game_mode_active: false,
                 grace_deadline_utc: None,
                 original_power_plan_guid: None,
+                applied_power_plan_guid: None,
                 original_toast_enabled: None,
                 stopped_update_services: Vec::new(),
                 defender_disabled_by_us: false,
@@ -507,7 +529,7 @@ impl GameMonitorService {
                 mem_load,
                 avail_mem_mb,
                 is_on_battery,
-                GameProfileMode::Default,
+                &Self::resolve_effective_settings(&[], is_on_battery, &config_snapshot),
                 None,
                 temp_pause_remaining,
                 None,
@@ -569,12 +591,7 @@ impl GameMonitorService {
                                 .get(&fg.pid)
                                 .map(|p| p.working_set_mb)
                                 .unwrap_or(0.0);
-                            let profile = config_snapshot
-                                .game_profiles
-                                .iter()
-                                .find(|(k, _)| k.eq_ignore_ascii_case(&game_id))
-                                .map(|(_, &v)| v)
-                                .unwrap_or(GameProfileMode::Default);
+                            let profile = Self::lookup_game_profile(&config_snapshot, &game_id);
                             active_games.push(ActiveGameInfo {
                                 game_id,
                                 name: display_name,
@@ -593,8 +610,8 @@ impl GameMonitorService {
         }
 
         let any_game_running = !active_games.is_empty() || force_mode;
-        let active_profile =
-            Self::resolve_effective_profile(&active_games, is_on_battery, &config_snapshot);
+        let effective =
+            Self::resolve_effective_settings(&active_games, is_on_battery, &config_snapshot);
         let mut countdown_seconds: Option<i32> = None;
         let mut should_throttle = false;
 
@@ -607,10 +624,11 @@ impl GameMonitorService {
                     &mut eng,
                     &config_snapshot,
                     &active_games,
-                    active_profile,
-                    is_on_battery,
+                    &effective,
                     now,
                 );
+            } else {
+                self.reconcile_dynamic_game_settings(&mut eng, &effective);
             }
         } else if eng.was_game_mode_active {
             if config_snapshot.restore_delay_seconds <= 0 {
@@ -646,14 +664,7 @@ impl GameMonitorService {
             eng.fullscreen_candidate_name = None;
             eng.fullscreen_candidate_since_utc = None;
 
-            self.apply_game_boosts(
-                &mut eng,
-                &active_games,
-                &running_by_pid,
-                &config_snapshot,
-                active_profile,
-                is_on_battery,
-            );
+            self.apply_game_boosts(&mut eng, &active_games, &running_by_pid, &effective);
             self.apply_game_gpu_preferences(&eng, &active_games, &config_snapshot);
             self.apply_game_mode_throttling(
                 &mut eng,
@@ -662,12 +673,12 @@ impl GameMonitorService {
                 &active_games,
                 &all_games,
                 &config_snapshot,
-                active_profile,
+                &effective,
                 mem_load,
                 now,
             );
             self.apply_standby_purge_if_needed(&mut eng, &config_snapshot, avail_mem_mb, now);
-            self.apply_network_qos_if_needed(&mut eng, &active_games, &config_snapshot);
+            self.apply_network_qos_if_needed(&mut eng, &active_games, &effective);
             self.update_active_session_metrics(
                 &mut eng,
                 &running_processes,
@@ -716,7 +727,7 @@ impl GameMonitorService {
             mem_load,
             avail_mem_mb,
             is_on_battery,
-            active_profile,
+            &effective,
             countdown_seconds,
             None,
             suggested_game,
@@ -731,8 +742,7 @@ impl GameMonitorService {
         eng: &mut EngineState,
         config: &AppConfig,
         active_games: &[ActiveGameInfo],
-        active_profile: GameProfileMode,
-        is_on_battery: bool,
+        effective: &EffectiveGameSettings,
         now: DateTime<Utc>,
     ) {
         let primary_game = active_games.first();
@@ -757,43 +767,16 @@ impl GameMonitorService {
             game_name: game_names.clone(),
             started_at_utc: now,
             peak_throttled_count: 0,
-            total_trimmed_mb: 0.0,
+            trimmed_peak_mb_by_pid: HashMap::new(),
             cpu_sum: 0.0,
             cpu_sample_ticks: 0,
             standby_purge_count: 0,
             offenders_by_name: HashMap::new(),
         });
 
-        let allow_heavy_power = !(is_on_battery && config.use_relaxed_profile_on_battery)
-            && active_profile != GameProfileMode::Relaxed;
+        self.reconcile_dynamic_game_settings(eng, effective);
 
-        if config.switch_power_plan_in_game && allow_heavy_power {
-            if let (Some(ref pps), Some(target_guid)) = (
-                &eng.deps.power_plan_service,
-                config.game_power_plan_guid.as_deref(),
-            ) {
-                if !target_guid.trim().is_empty() {
-                    if let Some(current) = pps.get_active_plan() {
-                        if !current.eq_ignore_ascii_case(target_guid)
-                            && pps.set_active_plan(target_guid)
-                        {
-                            eng.original_power_plan_guid = Some(current);
-                            self.log_external_message("Схема питания переключена на игровой режим");
-                        }
-                    }
-                }
-            }
-        }
-
-        if config.high_timer_resolution_in_game && allow_heavy_power {
-            if let Some(ref mut trs) = eng.deps.timer_resolution_service {
-                if trs.enable_high_resolution() {
-                    self.log_external_message("Таймер системы переведён в режим 0,5 мс");
-                }
-            }
-        }
-
-        if config.enable_do_not_disturb_in_game {
+        if effective.enable_do_not_disturb {
             if let Some(ref dnd) = eng.deps.dnd_service {
                 if eng.original_toast_enabled.is_none() {
                     eng.original_toast_enabled = dnd.enable_do_not_disturb();
@@ -804,7 +787,7 @@ impl GameMonitorService {
             }
         }
 
-        if config.pause_windows_update_in_game {
+        if effective.pause_windows_update {
             if let Some(ref wsc) = eng.deps.windows_services_control {
                 let stopped = wsc.pause_update_services();
                 if !stopped.is_empty() {
@@ -826,7 +809,7 @@ impl GameMonitorService {
             }
         }
 
-        if config.pause_windows_search_in_game {
+        if effective.pause_windows_search {
             if let Some(ref wsc) = eng.deps.windows_services_control {
                 let stopped = wsc.pause_search_indexer();
                 if !stopped.is_empty() {
@@ -869,37 +852,71 @@ impl GameMonitorService {
         }
     }
 
+    fn reconcile_dynamic_game_settings(
+        &self,
+        eng: &mut EngineState,
+        effective: &EffectiveGameSettings,
+    ) {
+        if let Some(ref pps) = eng.deps.power_plan_service {
+            let target_guid = effective
+                .power_plan_guid
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            if effective.switch_power_plan {
+                if let Some(guid) = target_guid {
+                    let already_applied = eng
+                        .applied_power_plan_guid
+                        .as_deref()
+                        .is_some_and(|g| g.eq_ignore_ascii_case(guid));
+                    if !already_applied {
+                        let base_plan = eng
+                            .original_power_plan_guid
+                            .clone()
+                            .or_else(|| pps.get_active_plan());
+                        if let Some(orig) = base_plan {
+                            if orig.eq_ignore_ascii_case(guid) {
+                                if let Some(prev) = eng.original_power_plan_guid.take() {
+                                    let _ = pps.set_active_plan(&prev);
+                                }
+                                eng.applied_power_plan_guid = None;
+                            } else if pps.set_active_plan(guid) {
+                                eng.original_power_plan_guid = Some(orig);
+                                eng.applied_power_plan_guid = Some(guid.to_string());
+                                self.log_external_message("Схема питания переключена по профилю игры");
+                            }
+                        }
+                    }
+                }
+            } else if let Some(orig) = eng.original_power_plan_guid.take() {
+                eng.applied_power_plan_guid = None;
+                let _ = pps.set_active_plan(&orig);
+                self.log_external_message("Схема питания восстановлена");
+            }
+        }
+
+        if let Some(ref mut trs) = eng.deps.timer_resolution_service {
+            if effective.high_timer_resolution {
+                if !trs.is_active() && trs.enable_high_resolution() {
+                    self.log_external_message("Таймер системы переведён в режим 0,5 мс");
+                }
+            } else if trs.is_active() {
+                trs.restore();
+            }
+        }
+    }
+
     fn apply_game_boosts(
         &self,
         eng: &mut EngineState,
         active_games: &[ActiveGameInfo],
         running_by_pid: &HashMap<u32, &RunningProcessSnapshot>,
-        config: &AppConfig,
-        active_profile: GameProfileMode,
-        is_on_battery: bool,
+        effective: &EffectiveGameSettings,
     ) {
-        let relaxed_mode = active_profile == GameProfileMode::Relaxed
-            || (is_on_battery && config.use_relaxed_profile_on_battery);
-        let want_priority = config.boost_active_game_priority && !relaxed_mode;
-        let desired_affinity = if relaxed_mode {
-            None
-        } else {
-            parse_affinity_mask(
-                &config.custom_game_affinity_mask,
-                eng.deps.cpu_topology.logical_processor_count,
-            )
-            .or_else(|| {
-                if config.pin_game_to_performance_cores
-                    && eng.deps.cpu_topology.game_affinity_mask != 0
-                {
-                    Some(eng.deps.cpu_topology.game_affinity_mask)
-                } else {
-                    None
-                }
-            })
-        };
+        let want_priority = effective.boost_game_priority;
 
-        if !want_priority && desired_affinity.is_none() {
+        if !want_priority {
             self.restore_all_boosted_games(eng);
             return;
         }
@@ -920,17 +937,13 @@ impl GameMonitorService {
                 continue;
             }
             if let Some(existing) = eng.boosted_games_by_pid.get(&game.pid) {
-                if existing.applied_priority_boost == want_priority
-                    && existing.applied_affinity_mask == desired_affinity
-                {
+                if existing.applied_priority_boost == want_priority {
                     continue;
                 }
                 self.restore_single_boosted_game(eng, game.pid);
             }
 
-            let boost =
-                self.process_controller
-                    .apply_game_boost(game.pid, want_priority, desired_affinity);
+            let boost = self.process_controller.apply_game_boost(game.pid, want_priority);
             if !boost.success {
                 continue;
             }
@@ -944,13 +957,7 @@ impl GameMonitorService {
                     start_time_utc: start_time,
                     original_priority_class: boost.original_priority_class,
                     original_power_throttling: boost.original_power_throttling,
-                    original_affinity_mask: boost.original_affinity_mask,
                     applied_priority_boost: want_priority,
-                    applied_affinity_mask: if boost.affinity_pinned {
-                        desired_affinity
-                    } else {
-                        None
-                    },
                 },
             );
         }
@@ -991,7 +998,7 @@ impl GameMonitorService {
         active_games: &[ActiveGameInfo],
         all_games: &[GameEntry],
         config: &AppConfig,
-        active_profile: GameProfileMode,
+        effective: &EffectiveGameSettings,
         system_mem_load: i32,
         now: DateTime<Utc>,
     ) {
@@ -1027,22 +1034,19 @@ impl GameMonitorService {
             None
         };
 
-        let lower_io =
-            config.lower_background_io_priority && active_profile != GameProfileMode::Relaxed;
-        let lower_mem =
-            config.lower_background_memory_priority && active_profile != GameProfileMode::Relaxed;
-        let affinity_mask = if config.restrict_background_cpu_affinity
-            && active_profile != GameProfileMode::Relaxed
-            && eng.deps.cpu_topology.background_affinity_mask != 0
+        let lower_io = effective.lower_background_io_priority;
+        let lower_mem = effective.lower_background_memory_priority;
+        let cpu_set_ids = if effective.isolate_background_cpu_sets
+            && !eng.deps.cpu_topology.background_cpu_set_ids.is_empty()
         {
-            Some(eng.deps.cpu_topology.background_affinity_mask)
+            Some(eng.deps.cpu_topology.background_cpu_set_ids.clone())
         } else {
             None
         };
 
-        let should_periodic_trim =
-            config.smart_trim_enabled && system_mem_load >= config.smart_trim_memory_threshold_percent;
-        let should_initial_trim = config.smart_trim_enabled
+        let should_periodic_trim = effective.smart_trim_enabled
+            && system_mem_load >= config.smart_trim_memory_threshold_percent;
+        let should_initial_trim = effective.smart_trim_enabled
             && (config.smart_trim_on_game_start
                 || system_mem_load >= config.smart_trim_memory_threshold_percent);
 
@@ -1069,14 +1073,15 @@ impl GameMonitorService {
                 continue;
             }
 
-            let target_action = RulesEngine::resolve_action(
+            let target_action = RulesEngine::resolve_action_with_default(
                 proc_snap,
                 config,
                 &active_game_pids,
                 &active_game_dirs,
                 self.process_controller.current_process_id(),
-                active_profile,
+                effective.profile_mode,
                 Some(&per_game_rules),
+                effective.override_default_action,
             );
 
             if target_action == ThrottleAction::Ignore {
@@ -1096,22 +1101,27 @@ impl GameMonitorService {
                     || tracked.memory_priority_lowered != lower_mem
                     || (target_action != ThrottleAction::Suspend
                         && (tracked.io_priority_lowered != lower_io
-                            || tracked.affinity_restricted != affinity_mask.is_some()));
+                            || tracked.cpu_sets_restricted != cpu_set_ids.is_some()));
 
                 if options_changed {
+                    let known_orig_cpu_sets = if tracked.cpu_sets_modified {
+                        Some(tracked.original_cpu_set_ids.clone())
+                    } else {
+                        None
+                    };
                     let reapplied = self.process_controller.apply_throttle(
                         proc_snap.pid,
                         &ThrottleOptions {
                             action: target_action,
                             lower_io_priority: lower_io,
                             lower_memory_priority: lower_mem,
-                            restrict_affinity_mask: affinity_mask,
+                            restrict_cpu_set_ids: cpu_set_ids.clone(),
                             known_original_memory_priority: tracked.original_memory_priority,
+                            known_original_cpu_set_ids: known_orig_cpu_sets,
                         },
                         Some(tracked.original_priority_class),
                         tracked.original_power_throttling,
                         tracked.original_io_priority,
-                        tracked.original_affinity_mask,
                         tracked.is_suspended,
                     );
 
@@ -1121,10 +1131,18 @@ impl GameMonitorService {
                         if tracked.original_memory_priority.is_none() {
                             tracked.original_memory_priority = reapplied.original_memory_priority;
                         }
+                        if !tracked.cpu_sets_modified {
+                            if let Some(orig_sets) = reapplied.original_cpu_set_ids {
+                                tracked.original_cpu_set_ids = orig_sets;
+                            }
+                        }
+                        if reapplied.cpu_sets_restricted {
+                            tracked.cpu_sets_modified = true;
+                        }
                         tracked.eco_qos_enabled = reapplied.eco_qos_enabled;
                         tracked.io_priority_lowered = reapplied.io_priority_lowered;
                         tracked.memory_priority_lowered = reapplied.memory_priority_lowered;
-                        tracked.affinity_restricted = reapplied.affinity_restricted;
+                        tracked.cpu_sets_restricted = reapplied.cpu_sets_restricted;
                         tracked.is_suspended = reapplied.is_suspended;
                         tracked.is_pro_balance = false;
                         tracked.reason_tag = if proc_snap.session_id == 0 {
@@ -1143,9 +1161,10 @@ impl GameMonitorService {
                     should_initial_trim
                 } else {
                     should_periodic_trim
+                        && proc_snap.working_set_mb >= 64.0
                         && tracked
                             .last_trim_utc
-                            .is_some_and(|t| (now - t).num_seconds() >= 60)
+                            .is_some_and(|t| (now - t).num_seconds() >= 300)
                 };
 
                 if should_trim_now {
@@ -1153,7 +1172,13 @@ impl GameMonitorService {
                     let freed = self.process_controller.trim_working_set(proc_snap.pid);
                     if freed > 0.0 {
                         if let Some(ref mut sess) = eng.active_session {
-                            sess.total_trimmed_mb += freed;
+                            let entry = sess
+                                .trimmed_peak_mb_by_pid
+                                .entry(proc_snap.pid)
+                                .or_insert(0.0);
+                            if freed > *entry {
+                                *entry = freed;
+                            }
                         }
                     }
                 }
@@ -1167,10 +1192,10 @@ impl GameMonitorService {
                     action: target_action,
                     lower_io_priority: lower_io,
                     lower_memory_priority: lower_mem,
-                    restrict_affinity_mask: affinity_mask,
+                    restrict_cpu_set_ids: cpu_set_ids.clone(),
                     known_original_memory_priority: None,
+                    known_original_cpu_set_ids: None,
                 },
-                None,
                 None,
                 None,
                 None,
@@ -1190,13 +1215,14 @@ impl GameMonitorService {
                 original_power_throttling: applied.original_power_throttling,
                 original_io_priority: applied.original_io_priority,
                 original_memory_priority: applied.original_memory_priority,
-                original_affinity_mask: applied.original_affinity_mask,
+                original_cpu_set_ids: applied.original_cpu_set_ids.unwrap_or_default(),
+                cpu_sets_modified: applied.cpu_sets_restricted,
                 applied_priority_class: applied.applied_priority_class,
                 applied_action: target_action,
                 eco_qos_enabled: applied.eco_qos_enabled,
                 io_priority_lowered: applied.io_priority_lowered,
                 memory_priority_lowered: applied.memory_priority_lowered,
-                affinity_restricted: applied.affinity_restricted,
+                cpu_sets_restricted: applied.cpu_sets_restricted,
                 is_suspended: applied.is_suspended,
                 is_pro_balance: false,
                 reason_tag: if proc_snap.session_id == 0 {
@@ -1217,7 +1243,13 @@ impl GameMonitorService {
                 let freed = self.process_controller.trim_working_set(proc_snap.pid);
                 if freed > 0.0 {
                     if let Some(ref mut sess) = eng.active_session {
-                        sess.total_trimmed_mb += freed;
+                        let entry = sess
+                            .trimmed_peak_mb_by_pid
+                            .entry(proc_snap.pid)
+                            .or_insert(0.0);
+                        if freed > *entry {
+                            *entry = freed;
+                        }
                     }
                 }
             }
@@ -1273,7 +1305,7 @@ impl GameMonitorService {
         &self,
         eng: &mut EngineState,
         active_games: &[ActiveGameInfo],
-        config: &AppConfig,
+        effective: &EffectiveGameSettings,
     ) {
         let targets: Vec<String> = eng
             .throttled_by_pid
@@ -1290,13 +1322,13 @@ impl GameMonitorService {
             return;
         };
 
-        if !config.throttle_background_network_in_game {
+        if !effective.throttle_background_network {
             qos.clear_background_policies();
         } else if !targets.is_empty() {
-            let _ = qos.apply_policies(&targets, config.network_throttle_limit_kbps);
+            let _ = qos.apply_policies(&targets, effective.network_throttle_limit_kbps);
         }
 
-        if !config.prioritize_game_network_dscp {
+        if !effective.prioritize_game_network_dscp {
             qos.clear_game_dscp_policies();
         } else if !game_exes.is_empty() {
             let _ = qos.apply_game_dscp_policies(&game_exes, 46);
@@ -1565,10 +1597,10 @@ impl GameMonitorService {
                             action: ThrottleAction::BelowNormal,
                             lower_io_priority: false,
                             lower_memory_priority: false,
-                            restrict_affinity_mask: None,
+                            restrict_cpu_set_ids: None,
                             known_original_memory_priority: None,
+                            known_original_cpu_set_ids: None,
                         },
-                        None,
                         None,
                         None,
                         None,
@@ -1586,13 +1618,14 @@ impl GameMonitorService {
                                 original_power_throttling: applied.original_power_throttling,
                                 original_io_priority: applied.original_io_priority,
                                 original_memory_priority: applied.original_memory_priority,
-                                original_affinity_mask: applied.original_affinity_mask,
+                                original_cpu_set_ids: Vec::new(),
+                                cpu_sets_modified: false,
                                 applied_priority_class: applied.applied_priority_class,
                                 applied_action: ThrottleAction::BelowNormal,
                                 eco_qos_enabled: applied.eco_qos_enabled,
                                 io_priority_lowered: false,
                                 memory_priority_lowered: false,
-                                affinity_restricted: false,
+                                cpu_sets_restricted: false,
                                 is_suspended: false,
                                 is_pro_balance: true,
                                 reason_tag: "ProBalance".to_string(),
@@ -1639,6 +1672,7 @@ impl GameMonitorService {
             }
         }
 
+        eng.applied_power_plan_guid = None;
         if let Some(orig_guid) = eng.original_power_plan_guid.take() {
             if let Some(ref pps) = eng.deps.power_plan_service {
                 pps.set_active_plan(&orig_guid);
@@ -1741,6 +1775,8 @@ impl GameMonitorService {
         });
         offenders.truncate(3);
 
+        let total_trimmed_mb: f64 = sess.trimmed_peak_mb_by_pid.values().sum();
+
         stats.record_session(GameSessionRecord {
             game_id: sess.game_id,
             game_name: sess.game_name,
@@ -1748,7 +1784,7 @@ impl GameMonitorService {
             ended_at_utc: ended,
             duration_seconds: duration_secs,
             peak_throttled_count: sess.peak_throttled_count,
-            total_trimmed_mb: (sess.total_trimmed_mb * 10.0).round() / 10.0,
+            total_trimmed_mb: (total_trimmed_mb * 10.0).round() / 10.0,
             avg_background_cpu_percent: avg_cpu,
             standby_purge_count: sess.standby_purge_count,
             top_background_offenders: offenders,
@@ -1767,7 +1803,8 @@ impl GameMonitorService {
                 original_power_throttling: state.original_power_throttling,
                 original_io_priority: state.original_io_priority,
                 original_memory_priority: state.original_memory_priority,
-                original_affinity_mask: state.original_affinity_mask,
+                restore_cpu_sets: state.cpu_sets_modified,
+                original_cpu_set_ids: state.original_cpu_set_ids.clone(),
                 was_suspended: state.is_suspended,
             })
     }
@@ -1792,7 +1829,8 @@ impl GameMonitorService {
                 original_power_throttling: state.original_power_throttling,
                 original_io_priority: None,
                 original_memory_priority: None,
-                original_affinity_mask: state.original_affinity_mask,
+                restore_cpu_sets: false,
+                original_cpu_set_ids: Vec::new(),
                 was_suspended: false,
             });
     }
@@ -1828,7 +1866,9 @@ impl GameMonitorService {
                 original_priority_class: t.original_priority_class,
                 original_io_priority: t.original_io_priority,
                 original_memory_priority: t.original_memory_priority,
-                original_affinity_mask: t.original_affinity_mask.map(|m| m as u64),
+                original_affinity_mask: None,
+                cpu_sets_modified: t.cpu_sets_modified,
+                original_cpu_set_ids: t.original_cpu_set_ids.clone(),
                 was_suspended: t.is_suspended,
             });
         }
@@ -1840,7 +1880,9 @@ impl GameMonitorService {
                 original_priority_class: b.original_priority_class,
                 original_io_priority: None,
                 original_memory_priority: None,
-                original_affinity_mask: b.original_affinity_mask.map(|m| m as u64),
+                original_affinity_mask: None,
+                cpu_sets_modified: false,
+                original_cpu_set_ids: Vec::new(),
                 was_suspended: false,
             });
         }
@@ -1966,12 +2008,7 @@ impl GameMonitorService {
                 continue;
             };
 
-            let profile = config
-                .game_profiles
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(&game_id))
-                .map(|(_, &v)| v)
-                .unwrap_or(GameProfileMode::Default);
+            let profile = Self::lookup_game_profile(config, &game_id);
 
             let info = ActiveGameInfo {
                 game_id,
@@ -1995,28 +2032,115 @@ impl GameMonitorService {
         (active, hidden)
     }
 
-    fn resolve_effective_profile(
+    fn lookup_game_profile(config: &AppConfig, game_id: &str) -> GameProfileMode {
+        if let Some((_, ov)) = config
+            .game_profile_overrides
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(game_id))
+        {
+            return ov.mode;
+        }
+        config
+            .game_profiles
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(game_id))
+            .map(|(_, &v)| v)
+            .unwrap_or(GameProfileMode::Default)
+    }
+
+    fn lookup_game_override<'a>(
+        config: &'a AppConfig,
+        game_id: &str,
+    ) -> Option<&'a GameProfileOverride> {
+        config
+            .game_profile_overrides
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(game_id))
+            .map(|(_, v)| v)
+    }
+
+    pub fn resolve_effective_settings(
         active_games: &[ActiveGameInfo],
         is_on_battery: bool,
         config: &AppConfig,
-    ) -> GameProfileMode {
-        if is_on_battery && config.use_relaxed_profile_on_battery {
-            return GameProfileMode::Relaxed;
-        }
-        if active_games
+    ) -> EffectiveGameSettings {
+        let profile_mode = if is_on_battery && config.use_relaxed_profile_on_battery {
+            GameProfileMode::Relaxed
+        } else if active_games
             .iter()
             .any(|g| g.profile == GameProfileMode::Competitive)
         {
-            return GameProfileMode::Competitive;
-        }
-        if !active_games.is_empty()
+            GameProfileMode::Competitive
+        } else if !active_games.is_empty()
             && active_games
                 .iter()
                 .all(|g| g.profile == GameProfileMode::Relaxed)
         {
-            return GameProfileMode::Relaxed;
+            GameProfileMode::Relaxed
+        } else {
+            GameProfileMode::Default
+        };
+
+        let selected_override: Option<&GameProfileOverride> = active_games
+            .iter()
+            .filter(|g| g.profile == GameProfileMode::Competitive)
+            .find_map(|g| Self::lookup_game_override(config, &g.game_id))
+            .or_else(|| {
+                active_games
+                    .iter()
+                    .find_map(|g| Self::lookup_game_override(config, &g.game_id))
+            });
+
+        let relaxed = profile_mode == GameProfileMode::Relaxed;
+        let ov = selected_override.cloned().unwrap_or_default();
+        let has_custom_override = selected_override.is_some_and(GameProfileOverride::has_custom_settings);
+
+        EffectiveGameSettings {
+            profile_mode,
+            has_custom_override,
+            override_default_action: ov.default_action,
+            isolate_background_cpu_sets: ov
+                .isolate_background_cpu_sets
+                .unwrap_or(config.restrict_background_cpu_affinity && !relaxed),
+            boost_game_priority: ov
+                .boost_game_priority
+                .unwrap_or(config.boost_active_game_priority && !relaxed),
+            switch_power_plan: ov
+                .switch_power_plan
+                .unwrap_or(config.switch_power_plan_in_game && !relaxed),
+            power_plan_guid: ov
+                .power_plan_guid
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| config.game_power_plan_guid.clone()),
+            high_timer_resolution: ov
+                .high_timer_resolution
+                .unwrap_or(config.high_timer_resolution_in_game && !relaxed),
+            smart_trim_enabled: ov.smart_trim_enabled.unwrap_or(config.smart_trim_enabled),
+            lower_background_io_priority: ov
+                .lower_background_io_priority
+                .unwrap_or(config.lower_background_io_priority && !relaxed),
+            lower_background_memory_priority: ov
+                .lower_background_memory_priority
+                .unwrap_or(config.lower_background_memory_priority && !relaxed),
+            prioritize_game_network_dscp: ov
+                .prioritize_game_network_dscp
+                .unwrap_or(config.prioritize_game_network_dscp),
+            throttle_background_network: ov
+                .throttle_background_network
+                .unwrap_or(config.throttle_background_network_in_game),
+            network_throttle_limit_kbps: ov
+                .network_throttle_limit_kbps
+                .unwrap_or(config.network_throttle_limit_kbps),
+            enable_do_not_disturb: ov
+                .enable_do_not_disturb
+                .unwrap_or(config.enable_do_not_disturb_in_game),
+            pause_windows_update: ov
+                .pause_windows_update
+                .unwrap_or(config.pause_windows_update_in_game),
+            pause_windows_search: ov
+                .pause_windows_search
+                .unwrap_or(config.pause_windows_search_in_game),
         }
-        GameProfileMode::Default
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2032,7 +2156,7 @@ impl GameMonitorService {
         system_mem_load: i32,
         avail_mem_mb: u64,
         is_on_battery: bool,
-        active_profile: GameProfileMode,
+        effective: &EffectiveGameSettings,
         countdown_seconds: Option<i32>,
         temp_pause_remaining: Option<i32>,
         suggested_game: Option<SuggestedGameInfo>,
@@ -2053,7 +2177,7 @@ impl GameMonitorService {
                 is_suspended: t.is_suspended,
                 io_priority_lowered: t.io_priority_lowered,
                 memory_priority_lowered: t.memory_priority_lowered,
-                affinity_restricted: t.affinity_restricted,
+                cpu_sets_restricted: t.cpu_sets_restricted,
                 is_pro_balance: t.is_pro_balance,
                 reason_tag: t.reason_tag.clone(),
                 cpu_percent: t.cpu_percent,
@@ -2140,7 +2264,11 @@ impl GameMonitorService {
             temporary_pause_remaining_seconds: temp_pause_remaining,
             system_memory_load_percent: system_mem_load,
             available_physical_memory_mb: avail_mem_mb,
-            active_profile,
+            active_profile: effective.profile_mode,
+            active_profile_has_overrides: effective.has_custom_override,
+            is_cpu_sets_active: eng.was_game_mode_active
+                && effective.isolate_background_cpu_sets
+                && !eng.deps.cpu_topology.background_cpu_set_ids.is_empty(),
             boosted_games_count: eng.boosted_games_by_pid.len(),
             is_power_plan_switched: eng.original_power_plan_guid.is_some(),
             is_do_not_disturb_active: eng.original_toast_enabled.is_some(),

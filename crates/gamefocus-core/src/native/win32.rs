@@ -19,6 +19,9 @@ pub const PROCESS_SET_QUOTA: u32 = 0x0100;
 pub const PROCESS_SET_INFORMATION: u32 = 0x0200;
 pub const PROCESS_SUSPEND_RESUME: u32 = 0x0800;
 pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+pub const PROCESS_SET_LIMITED_INFORMATION: u32 = 0x2000;
+
+pub const RELATION_CACHE: i32 = 2;
 
 pub const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
 pub const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
@@ -207,6 +210,12 @@ struct KernelExtraApi {
         Option<unsafe extern "system" fn(HANDLE, i32, *const c_void, u32) -> i32>,
     get_system_cpu_set_information:
         Option<unsafe extern "system" fn(*mut c_void, u32, *mut u32, HANDLE, u32) -> i32>,
+    get_logical_processor_information_ex:
+        Option<unsafe extern "system" fn(i32, *mut c_void, *mut u32) -> i32>,
+    get_process_default_cpu_sets:
+        Option<unsafe extern "system" fn(HANDLE, *mut u32, u32, *mut u32) -> i32>,
+    set_process_default_cpu_sets:
+        Option<unsafe extern "system" fn(HANDLE, *const u32, u32) -> i32>,
     process_id_to_session_id: Option<unsafe extern "system" fn(u32, *mut u32) -> i32>,
 }
 
@@ -219,6 +228,12 @@ fn kernel_extra() -> &'static KernelExtraApi {
             get_process_information: load_proc(hmod, b"GetProcessInformation\0"),
             set_process_information: load_proc(hmod, b"SetProcessInformation\0"),
             get_system_cpu_set_information: load_proc(hmod, b"GetSystemCpuSetInformation\0"),
+            get_logical_processor_information_ex: load_proc(
+                hmod,
+                b"GetLogicalProcessorInformationEx\0",
+            ),
+            get_process_default_cpu_sets: load_proc(hmod, b"GetProcessDefaultCpuSets\0"),
+            set_process_default_cpu_sets: load_proc(hmod, b"SetProcessDefaultCpuSets\0"),
             process_id_to_session_id: load_proc(hmod, b"ProcessIdToSessionId\0"),
         }
     })
@@ -496,6 +511,48 @@ pub unsafe fn get_system_cpu_set_information_raw(
         return false;
     };
     f(buffer, len, returned, std::ptr::null_mut(), 0) != 0
+}
+
+pub unsafe fn get_logical_processor_information_ex_raw(
+    relationship: i32,
+    buffer: *mut c_void,
+    len: *mut u32,
+) -> bool {
+    let Some(f) = kernel_extra().get_logical_processor_information_ex else {
+        return false;
+    };
+    f(relationship, buffer, len) != 0
+}
+
+pub unsafe fn get_process_default_cpu_sets(handle: HANDLE) -> Option<Vec<u32>> {
+    let f = kernel_extra().get_process_default_cpu_sets?;
+    let mut required: u32 = 0;
+    let first_ok = f(handle, std::ptr::null_mut(), 0, &mut required) != 0;
+    if first_ok && required == 0 {
+        return Some(Vec::new());
+    }
+    if required == 0 {
+        return None;
+    }
+    let mut buf = vec![0u32; required as usize];
+    let mut actual: u32 = 0;
+    if f(handle, buf.as_mut_ptr(), required, &mut actual) != 0 {
+        buf.truncate(actual as usize);
+        Some(buf)
+    } else {
+        None
+    }
+}
+
+pub unsafe fn set_process_default_cpu_sets(handle: HANDLE, cpu_set_ids: &[u32]) -> bool {
+    let Some(f) = kernel_extra().set_process_default_cpu_sets else {
+        return false;
+    };
+    if cpu_set_ids.is_empty() {
+        f(handle, std::ptr::null(), 0) != 0
+    } else {
+        f(handle, cpu_set_ids.as_ptr(), cpu_set_ids.len() as u32) != 0
+    }
 }
 
 pub fn process_id_to_session_id(pid: u32) -> Option<u32> {

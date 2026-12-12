@@ -76,6 +76,7 @@
     isRecordingHotkey: false,
     hotkeyHint: "",
     toastTimer: null,
+    editingProfileGameId: null,
   };
 
   function esc(str) {
@@ -104,6 +105,12 @@
     const val = Number(mb) || 0;
     if (val >= 1000) return `${Math.round(val).toLocaleString("ru-RU")} МБ`;
     return `${val.toFixed(1)} МБ`;
+  }
+
+  function formatRamSmart(mb) {
+    const val = Number(mb) || 0;
+    if (val >= 1024) return `${(val / 1024).toFixed(1)} ГБ`;
+    return `${Math.round(val)} МБ`;
   }
 
   function formatDuration(secs) {
@@ -248,8 +255,22 @@
 
     const pills = [];
     if (snap.is_game_mode_active) {
-      if (cfg.PinGameToPerformanceCores || cfg.CustomGameAffinityMask) {
-        pills.push(`<span class="opt-pill"><strong>P-Core</strong> привязка</span>`);
+      if (snap.is_cpu_sets_active) {
+        const topoKind = b.cpu_topology?.kind;
+        const cpuSetLabel =
+          topoKind === "AmdVcacheCcd"
+            ? "CCD CPU Sets"
+            : topoKind === "IntelHybrid"
+              ? "E-Cores CPU Sets"
+              : "CPU Sets";
+        pills.push(`<span class="opt-pill"><strong>${cpuSetLabel}</strong> фон</span>`);
+      }
+      if (snap.active_profile_has_overrides) {
+        pills.push(`<span class="opt-pill"><strong>Индивид. профиль</strong></span>`);
+      } else if (snap.active_profile && snap.active_profile !== "Default") {
+        pills.push(
+          `<span class="opt-pill">Профиль: <strong>${esc(PROFILE_LABELS[snap.active_profile] || snap.active_profile)}</strong></span>`
+        );
       }
       if (snap.is_game_dscp_active) {
         pills.push(`<span class="opt-pill"><strong>DSCP 46</strong> сеть</span>`);
@@ -359,7 +380,7 @@
             tags.push(`<span class="tag">${esc(p.applied_action)}</span>`);
             if (p.eco_qos_enabled) tags.push(`<span class="tag">EcoQoS</span>`);
             if (p.io_priority_lowered) tags.push(`<span class="tag">I/O</span>`);
-            if (p.affinity_restricted) tags.push(`<span class="tag">Ядра</span>`);
+            if (p.cpu_sets_restricted) tags.push(`<span class="tag">CPU Sets</span>`);
           }
           if (p.memory_priority_lowered) tags.push(`<span class="tag ram">RAM</span>`);
           if (p.is_pro_balance) tags.push(`<span class="tag">ProBalance</span>`);
@@ -594,7 +615,11 @@
             combined.length
               ? combined
                   .map((g) => {
-                    const prof = (cfg.GameProfiles || {})[g.Id] || "Default";
+                    const ov = (cfg.GameProfileOverrides || {})[g.Id];
+                    const prof = ov?.Mode || (cfg.GameProfiles || {})[g.Id] || "Default";
+                    const hasCustom =
+                      hasGameCustomSettings(ov) ||
+                      ((cfg.PerGameRules || {})[g.Id] || []).length > 0;
                     const hasExe = !!(g.ExecutablePath && g.ExecutablePath.trim());
                     const gpuOn = hasExe ? !!gpuPrefs[g.ExecutablePath.trim()] : false;
                     const pathLabel =
@@ -606,12 +631,13 @@
                         <div><input type="checkbox" ${g.IsEnabled ? "checked" : ""} data-game-en="${esc(g.Id)}" data-manual="${g.IsManual ? "1" : "0"}" /></div>
                         <div class="proc-name" title="${esc(g.Name)}">${esc(g.Name)}</div>
                         <div><span class="tag">${esc(SOURCE_LABELS[g.Source] || g.Source)}</span></div>
-                        <div>
-                          <select class="select-box" style="width:100%; height:26px; font-size:12px;" data-game-prof="${esc(g.Id)}">
+                        <div class="game-prof-cell">
+                          <select class="select-box" style="flex:1; min-width:0; height:26px; font-size:12px;" data-game-prof="${esc(g.Id)}">
                             <option value="Default" ${prof === "Default" ? "selected" : ""}>Обычный</option>
                             <option value="Relaxed" ${prof === "Relaxed" ? "selected" : ""}>Комфорт</option>
                             <option value="Competitive" ${prof === "Competitive" ? "selected" : ""}>Турнирный</option>
                           </select>
+                          <button class="btn-sm ${hasCustom ? "configured" : ""}" data-edit-prof="${esc(g.Id)}" title="Настроить индивидуальный профиль игры">Профиль${hasCustom ? " •" : ""}</button>
                         </div>
                         <div>${hasExe ? `<input type="checkbox" ${gpuOn ? "checked" : ""} data-gpu-exe="${esc(g.ExecutablePath.trim())}" title="Высокая производительность dGPU в Windows" />` : `<span style="color:var(--text-muted);">—</span>`}</div>
                         <div class="proc-sub" style="margin-top:0;" title="${esc(pathLabel)}">${esc(pathLabel)}</div>
@@ -675,6 +701,12 @@
           id: sel.getAttribute("data-game-prof"),
           profile: sel.value,
         });
+      });
+    });
+
+    ws.querySelectorAll("[data-edit-prof]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        openProfileModal(btn.getAttribute("data-edit-prof"));
       });
     });
 
@@ -896,9 +928,14 @@
     const sessions = b.sessions || [];
     const totalSessions = sessions.length;
     const totalSecs = sessions.reduce((s, r) => s + (r.DurationSeconds || 0), 0);
-    const totalTrimmed = Math.round(
-      sessions.reduce((s, r) => s + (r.TotalTrimmedMb || 0), 0)
+    const trimmedSessions = sessions.filter((r) => (r.TotalTrimmedMb || 0) > 0);
+    const totalTrimmedMb = trimmedSessions.reduce(
+      (s, r) => s + (r.TotalTrimmedMb || 0),
+      0
     );
+    const avgTrimmedMb = trimmedSessions.length
+      ? totalTrimmedMb / trimmedSessions.length
+      : 0;
     const avgCpu = totalSessions
       ? (
           sessions.reduce((s, r) => s + (r.AvgBackgroundCpuPercent || 0), 0) /
@@ -960,9 +997,9 @@
           <div class="kpi-label">Время в играх</div>
           <div class="kpi-val">${esc(formatDuration(totalSecs))}</div>
         </div>
-        <div class="kpi-cell">
-          <div class="kpi-label">Освобождено SmartTrim</div>
-          <div class="kpi-val">${totalTrimmed} МБ</div>
+        <div class="kpi-cell" title="Суммарно по всем сессиям: ${esc(formatRamSmart(totalTrimmedMb))}">
+          <div class="kpi-label">Ср. SmartTrim за сессию</div>
+          <div class="kpi-val">${esc(formatRamSmart(avgTrimmedMb))}</div>
         </div>
         <div class="kpi-cell">
           <div class="kpi-label">Средний фон CPU</div>
@@ -1038,7 +1075,7 @@
                     <div class="proc-name">${esc(s.GameName)}</div>
                     <div class="mono">${esc(formatDuration(s.DurationSeconds))}</div>
                     <div class="mono">${s.PeakThrottledCount}</div>
-                    <div class="mono">${Math.round(s.TotalTrimmedMb || 0)} МБ</div>
+                    <div class="mono">${esc(formatRamSmart(s.TotalTrimmedMb || 0))}</div>
                     <div class="mono">${(s.AvgBackgroundCpuPercent || 0).toFixed(1)}%</div>
                     <div class="mono">${s.StandbyPurgeCount || 0}</div>
                   </div>
@@ -1148,13 +1185,15 @@
 
         <div class="settings-card">
           <div class="settings-card-title">Процессор и память (CPU / RAM)</div>
-          ${chk("BoostActiveGamePriority", "Повышать приоритет активной игры")}
-          ${chk("PinGameToPerformanceCores", `Привязывать игру к P-ядрам (${esc(topo.topology_summary || "авто")})`)}
           <div class="setting-row">
-            <span>Своя маска ядер для игры (напр. 0-7)</span>
-            <input type="text" class="input-sm" id="cfg-affinity-mask" value="${esc(cfg.CustomGameAffinityMask || "")}" placeholder="Авто" />
+            <span>Топология CPU</span>
+            <span class="mono" style="color:var(--text-secondary);">${esc(topo.topology_summary || "авто")}</span>
           </div>
-          ${chk("RestrictBackgroundCpuAffinity", "Ограничивать ядра для фона")}
+          ${chk("BoostActiveGamePriority", "Повышать приоритет активной игры")}
+          ${chk("RestrictBackgroundCpuAffinity", "Изолировать фоновые процессы через CPU Sets (фоновые ядра / CCD)")}
+          <div style="font-size:11.5px; color:var(--text-muted); margin-top:-4px;">
+            SetProcessDefaultCpuSets применяется только к фоновым процессам и не затрагивает игры и античиты.
+          </div>
           ${chk("LowerBackgroundIoPriority", "Снижать дисковый I/O приоритет фона")}
           ${chk("LowerBackgroundMemoryPriority", "Снижать приоритет памяти (Memory Priority: Very Low)")}
           ${chk("ThrottleSession0BackgroundInGame", "Ограничивать безопасные службы (Session 0: без заморозки)")}
@@ -1303,10 +1342,6 @@
       cfg.GamePowerPlanGuid = e.target.value;
       saveConfig(true);
     });
-    document.getElementById("cfg-affinity-mask").addEventListener("change", (e) => {
-      cfg.CustomGameAffinityMask = e.target.value.trim();
-      saveConfig(true);
-    });
     document.getElementById("cfg-torrent-url").addEventListener("change", (e) => {
       cfg.TorrentWebUiUrl = e.target.value.trim();
       saveConfig(false);
@@ -1397,6 +1432,170 @@
         renderSettings(ws);
         break;
     }
+  }
+
+  function hasGameCustomSettings(ov) {
+    if (!ov) return false;
+    return (
+      ov.DefaultAction != null ||
+      ov.IsolateBackgroundCpuSets != null ||
+      ov.BoostGamePriority != null ||
+      ov.SwitchPowerPlan != null ||
+      !!(ov.PowerPlanGuid && ov.PowerPlanGuid.trim()) ||
+      ov.HighTimerResolution != null ||
+      ov.SmartTrimEnabled != null ||
+      ov.LowerBackgroundIoPriority != null ||
+      ov.LowerBackgroundMemoryPriority != null ||
+      ov.PrioritizeGameNetworkDscp != null ||
+      ov.ThrottleBackgroundNetwork != null ||
+      ov.NetworkThrottleLimitKbps != null ||
+      ov.EnableDoNotDisturb != null ||
+      ov.PauseWindowsUpdate != null ||
+      ov.PauseWindowsSearch != null
+    );
+  }
+
+  function triSelectHtml(id, val, globalBool) {
+    const defLabel = `По умолчанию (${globalBool ? "Вкл" : "Выкл"})`;
+    const cur = val === true ? "true" : val === false ? "false" : "";
+    return `
+      <select class="select-box" id="${id}">
+        <option value="" ${cur === "" ? "selected" : ""}>${esc(defLabel)}</option>
+        <option value="true" ${cur === "true" ? "selected" : ""}>Вкл</option>
+        <option value="false" ${cur === "false" ? "selected" : ""}>Выкл</option>
+      </select>
+    `;
+  }
+
+  function readTriSelect(id) {
+    const val = document.getElementById(id)?.value;
+    if (val === "true") return true;
+    if (val === "false") return false;
+    return null;
+  }
+
+  function openProfileModal(gameId) {
+    const b = state.bootstrap;
+    if (!b || !gameId) return;
+    const cfg = b.config;
+    const allGames = [...(cfg.ManualGames || []), ...(b.discovered_games || [])];
+    const game = allGames.find((g) => g.Id === gameId);
+    if (!game) return;
+
+    state.editingProfileGameId = gameId;
+    const ov = (cfg.GameProfileOverrides || {})[gameId] || {
+      Mode: (cfg.GameProfiles || {})[gameId] || "Default",
+    };
+    const plans = b.power_plans || [];
+    const topoSummary = b.cpu_topology?.topology_summary || "авто";
+
+    document.getElementById("profile-modal-title").textContent = `Профиль: ${game.Name}`;
+    document.getElementById("profile-modal-sub").textContent =
+      game.ExecutablePath || game.InstallDirectory || (game.ExecutableNames || []).join(", ");
+
+    document.getElementById("profile-modal-body").innerHTML = `
+      <div class="profile-form-grid">
+        <div class="profile-row">
+          <span>Режим профиля</span>
+          <select class="select-box" id="pm-mode">
+            <option value="Default" ${(ov.Mode || "Default") === "Default" ? "selected" : ""}>Обычный</option>
+            <option value="Relaxed" ${ov.Mode === "Relaxed" ? "selected" : ""}>Комфорт</option>
+            <option value="Competitive" ${ov.Mode === "Competitive" ? "selected" : ""}>Турнирный</option>
+          </select>
+        </div>
+        <div class="profile-row">
+          <span>Действие для фона по умолчанию</span>
+          <select class="select-box" id="pm-default-action">
+            <option value="">По умолчанию (${esc(ACTION_LABELS[cfg.DefaultAction] || cfg.DefaultAction)})</option>
+            ${Object.entries(ACTION_LABELS)
+              .map(
+                ([k, lbl]) =>
+                  `<option value="${k}" ${ov.DefaultAction === k ? "selected" : ""}>${esc(lbl)}</option>`
+              )
+              .join("")}
+          </select>
+        </div>
+        <div class="profile-row">
+          <span>Изолировать фон через CPU Sets (${esc(topoSummary)})</span>
+          ${triSelectHtml("pm-cpu-sets", ov.IsolateBackgroundCpuSets, cfg.RestrictBackgroundCpuAffinity)}
+        </div>
+        <div class="profile-row">
+          <span>Повышать приоритет процесса игры</span>
+          ${triSelectHtml("pm-boost-prio", ov.BoostGamePriority, cfg.BoostActiveGamePriority)}
+        </div>
+        <div class="profile-row">
+          <span>Переключать схему питания в игре</span>
+          ${triSelectHtml("pm-power-plan-en", ov.SwitchPowerPlan, cfg.SwitchPowerPlanInGame)}
+        </div>
+        <div class="profile-row">
+          <span>Схема питания для этой игры</span>
+          <select class="select-box" id="pm-power-plan-guid">
+            <option value="">По умолчанию (из общих настроек)</option>
+            ${plans
+              .map(
+                (p) =>
+                  `<option value="${esc(p.guid_string)}" ${(ov.PowerPlanGuid || "").toLowerCase() === p.guid_string.toLowerCase() ? "selected" : ""}>${esc(p.name)}</option>`
+              )
+              .join("")}
+          </select>
+        </div>
+        <div class="profile-row">
+          <span>Системный таймер 0.5 мс</span>
+          ${triSelectHtml("pm-timer", ov.HighTimerResolution, cfg.HighTimerResolutionInGame)}
+        </div>
+        <div class="profile-row">
+          <span>SmartTrim фоновой RAM</span>
+          ${triSelectHtml("pm-smart-trim", ov.SmartTrimEnabled, cfg.SmartTrimEnabled)}
+        </div>
+        <div class="profile-row">
+          <span>Снижать дисковый I/O приоритет фона</span>
+          ${triSelectHtml("pm-io-prio", ov.LowerBackgroundIoPriority, cfg.LowerBackgroundIoPriority)}
+        </div>
+        <div class="profile-row">
+          <span>Снижать Memory Priority фона</span>
+          ${triSelectHtml("pm-mem-prio", ov.LowerBackgroundMemoryPriority, cfg.LowerBackgroundMemoryPriority)}
+        </div>
+        <div class="profile-row">
+          <span>Приоритет сети игры (DSCP 46)</span>
+          ${triSelectHtml("pm-dscp", ov.PrioritizeGameNetworkDscp, cfg.PrioritizeGameNetworkDscp)}
+        </div>
+        <div class="profile-row">
+          <span>Ограничение скорости сети фона (QoS)</span>
+          ${triSelectHtml("pm-net-throttle", ov.ThrottleBackgroundNetwork, cfg.ThrottleBackgroundNetworkInGame)}
+        </div>
+        <div class="profile-row">
+          <span>Лимит скорости фона (КБ/с)</span>
+          <select class="select-box" id="pm-net-kbps">
+            <option value="">По умолчанию (${cfg.NetworkThrottleLimitKbps || 512} КБ/с)</option>
+            ${[128, 256, 512, 1024, 2048, 5120]
+              .map(
+                (v) =>
+                  `<option value="${v}" ${ov.NetworkThrottleLimitKbps === v ? "selected" : ""}>${v} КБ/с</option>`
+              )
+              .join("")}
+          </select>
+        </div>
+        <div class="profile-row">
+          <span>Режим «Не беспокоить» (DND)</span>
+          ${triSelectHtml("pm-dnd", ov.EnableDoNotDisturb, cfg.EnableDoNotDisturbInGame)}
+        </div>
+        <div class="profile-row">
+          <span>Пауза Windows Update</span>
+          ${triSelectHtml("pm-wu", ov.PauseWindowsUpdate, cfg.PauseWindowsUpdateInGame)}
+        </div>
+        <div class="profile-row">
+          <span>Пауза Windows Search</span>
+          ${triSelectHtml("pm-wsearch", ov.PauseWindowsSearch, cfg.PauseWindowsSearchInGame)}
+        </div>
+      </div>
+    `;
+
+    document.getElementById("profile-modal").classList.remove("hidden");
+  }
+
+  function closeProfileModal() {
+    state.editingProfileGameId = null;
+    document.getElementById("profile-modal").classList.add("hidden");
   }
 
   async function openProcessPicker(target) {
@@ -1529,6 +1728,61 @@
       renderPickerList();
     });
 
+    // Per-game profile modal
+    document.getElementById("btn-profile-close").addEventListener("click", closeProfileModal);
+    document.getElementById("btn-profile-rules").addEventListener("click", () => {
+      const gid = state.editingProfileGameId;
+      closeProfileModal();
+      if (gid) {
+        state.rulesScopeGameId = gid;
+        state.tab = "rules";
+        renderCurrentTab();
+      }
+    });
+    document.getElementById("btn-profile-reset").addEventListener("click", async () => {
+      const gid = state.editingProfileGameId;
+      if (!gid) return;
+      state.bootstrap.config = await invokeCmd("set_game_profile_override", {
+        id: gid,
+        profileOverride: { Mode: "Default" },
+      });
+      closeProfileModal();
+      showToast("Профиль игры сброшен к общим настройкам");
+      renderCurrentTab();
+    });
+    document.getElementById("btn-profile-save").addEventListener("click", async () => {
+      const gid = state.editingProfileGameId;
+      if (!gid) return;
+      const netKbpsRaw = document.getElementById("pm-net-kbps")?.value;
+      const guidRaw = document.getElementById("pm-power-plan-guid")?.value;
+      const defActionRaw = document.getElementById("pm-default-action")?.value;
+      const overridePayload = {
+        Mode: document.getElementById("pm-mode")?.value || "Default",
+        DefaultAction: defActionRaw || null,
+        IsolateBackgroundCpuSets: readTriSelect("pm-cpu-sets"),
+        BoostGamePriority: readTriSelect("pm-boost-prio"),
+        SwitchPowerPlan: readTriSelect("pm-power-plan-en"),
+        PowerPlanGuid: guidRaw || null,
+        HighTimerResolution: readTriSelect("pm-timer"),
+        SmartTrimEnabled: readTriSelect("pm-smart-trim"),
+        LowerBackgroundIoPriority: readTriSelect("pm-io-prio"),
+        LowerBackgroundMemoryPriority: readTriSelect("pm-mem-prio"),
+        PrioritizeGameNetworkDscp: readTriSelect("pm-dscp"),
+        ThrottleBackgroundNetwork: readTriSelect("pm-net-throttle"),
+        NetworkThrottleLimitKbps: netKbpsRaw ? Number(netKbpsRaw) : null,
+        EnableDoNotDisturb: readTriSelect("pm-dnd"),
+        PauseWindowsUpdate: readTriSelect("pm-wu"),
+        PauseWindowsSearch: readTriSelect("pm-wsearch"),
+      };
+      state.bootstrap.config = await invokeCmd("set_game_profile_override", {
+        id: gid,
+        profileOverride: overridePayload,
+      });
+      closeProfileModal();
+      showToast("Индивидуальный профиль игры сохранён");
+      renderCurrentTab();
+    });
+
     // Global key handler (hotkey capture + Escape modal close)
     window.addEventListener("keydown", async (ev) => {
       if (state.isRecordingHotkey) {
@@ -1566,6 +1820,7 @@
 
       if (ev.key === "Escape") {
         document.getElementById("picker-modal").classList.add("hidden");
+        closeProfileModal();
       }
     });
 

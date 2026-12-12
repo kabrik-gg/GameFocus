@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::models::{AppConfig, AppRule, GameProfileMode};
+use crate::models::{AppConfig, AppRule, GameProfileMode, GameProfileOverride};
 
 #[derive(Debug, Clone)]
 pub struct ConfigService {
@@ -123,11 +123,41 @@ impl ConfigService {
 
         let mut clean_profiles: HashMap<String, GameProfileMode> = HashMap::new();
         for (k, v) in &config.game_profiles {
-            if !k.trim().is_empty() {
-                clean_profiles.insert(k.clone(), *v);
+            let trimmed = k.trim();
+            if !trimmed.is_empty() && *v != GameProfileMode::Default {
+                clean_profiles.insert(trimmed.to_string(), *v);
             }
         }
+
+        let mut clean_overrides: HashMap<String, GameProfileOverride> = HashMap::new();
+        for (k, ov) in &config.game_profile_overrides {
+            let trimmed = k.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut normalized_ov = ov.clone();
+            normalized_ov.power_plan_guid = normalized_ov
+                .power_plan_guid
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            normalized_ov.network_throttle_limit_kbps = normalized_ov
+                .network_throttle_limit_kbps
+                .map(|v| v.clamp(64, 100000));
+            if normalized_ov.is_empty() {
+                continue;
+            }
+            if normalized_ov.mode == GameProfileMode::Default {
+                clean_profiles.remove(trimmed);
+            } else {
+                clean_profiles.insert(trimmed.to_string(), normalized_ov.mode);
+            }
+            clean_overrides.insert(trimmed.to_string(), normalized_ov);
+        }
+
         config.game_profiles = clean_profiles;
+        config.game_profile_overrides = clean_overrides;
     }
 }
 

@@ -12,8 +12,8 @@ use windows_sys::Win32::System::ProcessStatus::{
 };
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessId, GetPriorityClass, GetProcessAffinityMask, GetProcessTimes, OpenProcess,
-    QueryFullProcessImageNameW, SetPriorityClass, SetProcessAffinityMask, TerminateProcess,
+    GetCurrentProcessId, GetPriorityClass, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
+    SetPriorityClass, TerminateProcess,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
@@ -24,14 +24,15 @@ use crate::native::audio::get_active_audio_process_ids;
 use crate::services::protected::ProtectedProcesses;
 use crate::native::win32::{
     filetime_to_ms, filetime_to_utc, from_wide_slice, get_memory_priority,
-    get_power_throttling_state, nt_query_io_priority, nt_resume_process, nt_set_io_priority,
-    nt_suspend_process, process_id_to_session_id, set_memory_priority, set_power_throttling_state,
+    get_power_throttling_state, get_process_default_cpu_sets, nt_query_io_priority,
+    nt_resume_process, nt_set_io_priority, nt_suspend_process, process_id_to_session_id,
+    set_memory_priority, set_power_throttling_state, set_process_default_cpu_sets,
     ProcessPowerThrottlingState, ScopedHandle, ABOVE_NORMAL_PRIORITY_CLASS,
     BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, IO_PRIORITY_VERY_LOW,
     MEMORY_PRIORITY_VERY_LOW, MONITOR_DEFAULTTONEAREST, NORMAL_PRIORITY_CLASS,
     PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SET_QUOTA,
-    PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SET_LIMITED_INFORMATION,
+    PROCESS_SET_QUOTA, PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -52,8 +53,9 @@ pub struct ThrottleOptions {
     pub action: ThrottleAction,
     pub lower_io_priority: bool,
     pub lower_memory_priority: bool,
-    pub restrict_affinity_mask: Option<usize>,
+    pub restrict_cpu_set_ids: Option<Vec<u32>>,
     pub known_original_memory_priority: Option<u32>,
+    pub known_original_cpu_set_ids: Option<Vec<u32>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -64,11 +66,11 @@ pub struct ThrottleApplyResult {
     pub original_power_throttling: Option<ProcessPowerThrottlingState>,
     pub original_io_priority: Option<i32>,
     pub original_memory_priority: Option<u32>,
-    pub original_affinity_mask: Option<usize>,
+    pub original_cpu_set_ids: Option<Vec<u32>>,
     pub eco_qos_enabled: bool,
     pub io_priority_lowered: bool,
     pub memory_priority_lowered: bool,
-    pub affinity_restricted: bool,
+    pub cpu_sets_restricted: bool,
     pub is_suspended: bool,
 }
 
@@ -77,8 +79,6 @@ pub struct BoostApplyResult {
     pub success: bool,
     pub original_priority_class: u32,
     pub original_power_throttling: Option<ProcessPowerThrottlingState>,
-    pub original_affinity_mask: Option<usize>,
-    pub affinity_pinned: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -89,7 +89,8 @@ pub struct RestoreProcessRequest {
     pub original_power_throttling: Option<ProcessPowerThrottlingState>,
     pub original_io_priority: Option<i32>,
     pub original_memory_priority: Option<u32>,
-    pub original_affinity_mask: Option<usize>,
+    pub restore_cpu_sets: bool,
+    pub original_cpu_set_ids: Vec<u32>,
     pub was_suspended: bool,
 }
 
@@ -120,16 +121,10 @@ pub trait ProcessController: Send + Sync {
         known_original_priority: Option<u32>,
         known_original_throttling: Option<ProcessPowerThrottlingState>,
         known_original_io_priority: Option<i32>,
-        known_original_affinity: Option<usize>,
         was_suspended: bool,
     ) -> ThrottleApplyResult;
 
-    fn apply_game_boost(
-        &self,
-        pid: u32,
-        boost_priority: bool,
-        affinity_mask: Option<usize>,
-    ) -> BoostApplyResult;
+    fn apply_game_boost(&self, pid: u32, boost_priority: bool) -> BoostApplyResult;
     fn trim_working_set(&self, pid: u32) -> f64;
     fn kill_process(&self, pid: u32, expected_start_time_utc: Option<DateTime<Utc>>) -> bool;
     fn restore_process(&self, request: &RestoreProcessRequest) -> bool;
@@ -204,7 +199,7 @@ impl Win32ProcessController {
         known_original_throttling: Option<ProcessPowerThrottlingState>,
         known_original_io_priority: Option<i32>,
         known_original_memory_priority: Option<u32>,
-        known_original_affinity: Option<usize>,
+        known_original_cpu_set_ids: Option<Vec<u32>>,
         lower_memory_priority: bool,
         already_suspended: bool,
     ) -> ThrottleApplyResult {
@@ -259,11 +254,11 @@ impl Win32ProcessController {
                 original_power_throttling: known_original_throttling,
                 original_io_priority: known_original_io_priority,
                 original_memory_priority,
-                original_affinity_mask: known_original_affinity,
+                original_cpu_set_ids: known_original_cpu_set_ids,
                 eco_qos_enabled: false,
                 io_priority_lowered: false,
                 memory_priority_lowered,
-                affinity_restricted: false,
+                cpu_sets_restricted: false,
                 is_suspended: true,
             }
         }
@@ -473,7 +468,6 @@ impl ProcessController for Win32ProcessController {
         known_original_priority: Option<u32>,
         known_original_throttling: Option<ProcessPowerThrottlingState>,
         known_original_io_priority: Option<i32>,
-        known_original_affinity: Option<usize>,
         was_suspended: bool,
     ) -> ThrottleApplyResult {
         if options.action == ThrottleAction::Ignore {
@@ -486,18 +480,28 @@ impl ProcessController for Win32ProcessController {
                 known_original_throttling,
                 known_original_io_priority,
                 options.known_original_memory_priority,
-                known_original_affinity,
+                options.known_original_cpu_set_ids.clone(),
                 options.lower_memory_priority,
                 was_suspended,
             );
         }
 
         unsafe {
-            let mut access = PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION;
+            let mut access = PROCESS_SET_INFORMATION
+                | PROCESS_SET_LIMITED_INFORMATION
+                | PROCESS_QUERY_LIMITED_INFORMATION;
             if was_suspended {
                 access |= PROCESS_SUSPEND_RESUME;
             }
-            let handle = OpenProcess(access, 0, pid);
+            let mut handle = OpenProcess(access, 0, pid);
+            if handle.is_null() {
+                let mut fallback_access =
+                    PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION;
+                if was_suspended {
+                    fallback_access |= PROCESS_SUSPEND_RESUME;
+                }
+                handle = OpenProcess(fallback_access, 0, pid);
+            }
             if handle.is_null() {
                 return ThrottleApplyResult::default();
             }
@@ -518,14 +522,10 @@ impl ProcessController for Win32ProcessController {
             let original_io = known_original_io_priority.or_else(|| nt_query_io_priority(handle));
             let original_memory_priority =
                 options.known_original_memory_priority.or_else(|| get_memory_priority(handle));
-
-            let mut original_affinity = known_original_affinity;
-            if original_affinity.is_none() {
-                let (mut proc_aff, mut sys_aff) = (0usize, 0usize);
-                if GetProcessAffinityMask(handle, &mut proc_aff, &mut sys_aff) != 0 {
-                    original_affinity = Some(proc_aff);
-                }
-            }
+            let original_cpu_set_ids = options
+                .known_original_cpu_set_ids
+                .clone()
+                .or_else(|| get_process_default_cpu_sets(handle));
 
             let target_priority = match options.action {
                 ThrottleAction::Idle => IDLE_PRIORITY_CLASS,
@@ -566,17 +566,13 @@ impl ProcessController for Win32ProcessController {
                 let _ = set_memory_priority(handle, orig_mem);
             }
 
-            let mut affinity_restricted = false;
-            if let Some(mask) = options.restrict_affinity_mask.filter(|&m| m != 0) {
-                let (mut _proc_aff, mut sys_aff) = (0usize, 0usize);
-                if GetProcessAffinityMask(handle, &mut _proc_aff, &mut sys_aff) != 0 {
-                    let effective = mask & sys_aff;
-                    if effective != 0 {
-                        affinity_restricted = SetProcessAffinityMask(handle, effective) != 0;
-                    }
+            let mut cpu_sets_restricted = false;
+            if let Some(ref ids) = options.restrict_cpu_set_ids {
+                if !ids.is_empty() {
+                    cpu_sets_restricted = set_process_default_cpu_sets(handle, ids);
                 }
-            } else if let Some(orig_aff) = original_affinity.filter(|&m| m != 0) {
-                let _ = SetProcessAffinityMask(handle, orig_aff);
+            } else if let Some(ref orig_ids) = options.known_original_cpu_set_ids {
+                let _ = set_process_default_cpu_sets(handle, orig_ids);
             }
 
             if !priority_applied && !eco_applied {
@@ -595,23 +591,18 @@ impl ProcessController for Win32ProcessController {
                 original_power_throttling: original_throttling,
                 original_io_priority: original_io,
                 original_memory_priority,
-                original_affinity_mask: original_affinity,
+                original_cpu_set_ids,
                 eco_qos_enabled: eco_applied,
                 io_priority_lowered: io_lowered,
                 memory_priority_lowered,
-                affinity_restricted,
+                cpu_sets_restricted,
                 is_suspended: false,
             }
         }
     }
 
-    fn apply_game_boost(
-        &self,
-        pid: u32,
-        boost_priority: bool,
-        affinity_mask: Option<usize>,
-    ) -> BoostApplyResult {
-        if !boost_priority && affinity_mask.is_none_or(|m| m == 0) {
+    fn apply_game_boost(&self, pid: u32, boost_priority: bool) -> BoostApplyResult {
+        if !boost_priority {
             return BoostApplyResult::default();
         }
 
@@ -632,45 +623,26 @@ impl ProcessController for Win32ProcessController {
             }
 
             let original_throttling = get_power_throttling_state(handle);
-            let mut prio_ok = false;
-            if boost_priority {
-                let boosted_priority = if matches!(
-                    original_priority,
-                    NORMAL_PRIORITY_CLASS | BELOW_NORMAL_PRIORITY_CLASS | IDLE_PRIORITY_CLASS
-                ) {
-                    SetPriorityClass(handle, ABOVE_NORMAL_PRIORITY_CLASS) != 0
-                } else {
-                    true
-                };
+            let boosted_priority = if matches!(
+                original_priority,
+                NORMAL_PRIORITY_CLASS | BELOW_NORMAL_PRIORITY_CLASS | IDLE_PRIORITY_CLASS
+            ) {
+                SetPriorityClass(handle, ABOVE_NORMAL_PRIORITY_CLASS) != 0
+            } else {
+                true
+            };
 
-                let high_qos = ProcessPowerThrottlingState {
-                    version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-                    control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-                    state_mask: 0,
-                };
-                let high_qos_applied = set_power_throttling_state(handle, &high_qos);
-                prio_ok = boosted_priority || high_qos_applied;
-            }
-
-            let mut original_affinity_mask = None;
-            let mut affinity_pinned = false;
-            if let Some(mask) = affinity_mask.filter(|&m| m != 0) {
-                let (mut proc_aff, mut sys_aff) = (0usize, 0usize);
-                if GetProcessAffinityMask(handle, &mut proc_aff, &mut sys_aff) != 0 {
-                    original_affinity_mask = Some(proc_aff);
-                    let effective = mask & sys_aff;
-                    if effective != 0 {
-                        affinity_pinned = SetProcessAffinityMask(handle, effective) != 0;
-                    }
-                }
-            }
+            let high_qos = ProcessPowerThrottlingState {
+                version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+                state_mask: 0,
+            };
+            let high_qos_applied = set_power_throttling_state(handle, &high_qos);
 
             BoostApplyResult {
-                success: prio_ok || affinity_pinned,
+                success: boosted_priority || high_qos_applied,
                 original_priority_class: original_priority,
                 original_power_throttling: original_throttling,
-                original_affinity_mask,
-                affinity_pinned,
             }
         }
     }
@@ -735,11 +707,21 @@ impl ProcessController for Win32ProcessController {
 
     fn restore_process(&self, request: &RestoreProcessRequest) -> bool {
         unsafe {
-            let mut access = PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION;
+            let mut access = PROCESS_SET_INFORMATION
+                | PROCESS_SET_LIMITED_INFORMATION
+                | PROCESS_QUERY_LIMITED_INFORMATION;
             if request.was_suspended {
                 access |= PROCESS_SUSPEND_RESUME;
             }
-            let handle = OpenProcess(access, 0, request.pid);
+            let mut handle = OpenProcess(access, 0, request.pid);
+            if handle.is_null() {
+                let mut fallback_access =
+                    PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION;
+                if request.was_suspended {
+                    fallback_access |= PROCESS_SUSPEND_RESUME;
+                }
+                handle = OpenProcess(fallback_access, 0, request.pid);
+            }
             if handle.is_null() {
                 return false;
             }
@@ -782,8 +764,8 @@ impl ProcessController for Win32ProcessController {
                 let _ = set_memory_priority(handle, orig_mem);
             }
 
-            if let Some(orig_aff) = request.original_affinity_mask.filter(|&m| m != 0) {
-                let _ = SetProcessAffinityMask(handle, orig_aff);
+            if request.restore_cpu_sets {
+                let _ = set_process_default_cpu_sets(handle, &request.original_cpu_set_ids);
             }
 
             resumed || restored_prio || restored_eco

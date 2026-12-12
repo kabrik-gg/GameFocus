@@ -22,6 +22,8 @@ pub struct ModifiedProcessRecoveryRecord {
     pub original_io_priority: Option<i32>,
     pub original_memory_priority: Option<u32>,
     pub original_affinity_mask: Option<u64>,
+    pub cpu_sets_modified: bool,
+    pub original_cpu_set_ids: Vec<u32>,
     pub was_suspended: bool,
 }
 
@@ -94,9 +96,8 @@ impl RecoveryStateService {
                         original_power_throttling: None,
                         original_io_priority: proc_rec.original_io_priority,
                         original_memory_priority: proc_rec.original_memory_priority,
-                        original_affinity_mask: proc_rec
-                            .original_affinity_mask
-                            .map(|m| m as usize),
+                        restore_cpu_sets: proc_rec.cpu_sets_modified,
+                        original_cpu_set_ids: proc_rec.original_cpu_set_ids,
                         was_suspended: proc_rec.was_suspended,
                     };
                     if process_controller.restore_process(&req) {

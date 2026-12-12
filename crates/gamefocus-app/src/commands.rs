@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use gamefocus_core::models::{
     file_stem_or_name, generate_hex_id, AppConfig, AppRule, GameEntry, GameProfileMode,
-    GameSessionRecord, GameSource, MonitorSnapshot, ThrottleAction,
+    GameProfileOverride, GameSessionRecord, GameSource, MonitorSnapshot, ThrottleAction,
 };
 use gamefocus_core::native::win32::CREATE_NO_WINDOW;
 use gamefocus_core::services::config::ConfigService;
@@ -392,7 +392,36 @@ pub fn set_game_profile(
     if profile == GameProfileMode::Default {
         cfg.game_profiles.remove(&id);
     } else {
-        cfg.game_profiles.insert(id, profile);
+        cfg.game_profiles.insert(id.clone(), profile);
+    }
+    if let Some(ov) = cfg.game_profile_overrides.get_mut(&id) {
+        ov.mode = profile;
+        if ov.is_empty() {
+            cfg.game_profile_overrides.remove(&id);
+        }
+    }
+    let (saved, _, _, _) = persist_and_apply_config(&app, &state, cfg, true)?;
+    Ok(saved)
+}
+
+#[tauri::command]
+pub fn set_game_profile_override(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    profile_override: GameProfileOverride,
+) -> Result<AppConfig, String> {
+    let mut cfg = state.inner.lock().unwrap().config.clone();
+    if profile_override.is_empty() {
+        cfg.game_profile_overrides.remove(&id);
+        cfg.game_profiles.remove(&id);
+    } else {
+        if profile_override.mode == GameProfileMode::Default {
+            cfg.game_profiles.remove(&id);
+        } else {
+            cfg.game_profiles.insert(id.clone(), profile_override.mode);
+        }
+        cfg.game_profile_overrides.insert(id, profile_override);
     }
     let (saved, _, _, _) = persist_and_apply_config(&app, &state, cfg, true)?;
     Ok(saved)
@@ -420,6 +449,7 @@ pub fn remove_manual_game(
     let mut cfg = state.inner.lock().unwrap().config.clone();
     cfg.manual_games.retain(|g| g.id != id);
     cfg.game_profiles.remove(&id);
+    cfg.game_profile_overrides.remove(&id);
     cfg.per_game_rules.remove(&id);
     let (saved, _, _, _) = persist_and_apply_config(&app, &state, cfg, true)?;
     let discovered = state.inner.lock().unwrap().discovered_games.clone();

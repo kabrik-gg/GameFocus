@@ -79,6 +79,29 @@ impl RulesEngine {
         active_profile: GameProfileMode,
         game_specific_rules: Option<&[AppRule]>,
     ) -> ThrottleAction {
+        Self::resolve_action_with_default(
+            proc_snap,
+            config,
+            active_game_pids,
+            active_game_dirs,
+            current_pid,
+            active_profile,
+            game_specific_rules,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_action_with_default(
+        proc_snap: &RunningProcessSnapshot,
+        config: &AppConfig,
+        active_game_pids: &HashSet<u32>,
+        active_game_dirs: &[String],
+        current_pid: u32,
+        active_profile: GameProfileMode,
+        game_specific_rules: Option<&[AppRule]>,
+        override_default_action: Option<ThrottleAction>,
+    ) -> ThrottleAction {
         if proc_snap.pid <= 4 || proc_snap.pid == current_pid {
             return ThrottleAction::Ignore;
         }
@@ -147,6 +170,10 @@ impl RulesEngine {
 
         if let Some(rule) = matched_rule {
             return clamp_session0(rule.action);
+        }
+
+        if let Some(explicit_default) = override_default_action {
+            return clamp_session0(explicit_default);
         }
 
         if active_profile == GameProfileMode::Relaxed {

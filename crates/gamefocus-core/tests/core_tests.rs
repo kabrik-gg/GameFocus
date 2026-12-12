@@ -9,17 +9,19 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use gamefocus_core::models::{
-    AppConfig, AppRule, GameEntry, GameProfileMode, GameSource, ThrottleAction,
+    ActiveGameInfo, AppConfig, AppRule, GameEntry, GameProfileMode, GameProfileOverride,
+    GameSource, ThrottleAction,
 };
 use gamefocus_core::native::audio::get_active_audio_process_ids;
 use gamefocus_core::native::win32::{
-    get_memory_priority, reg_delete_value, ProcessPowerThrottlingState, ScopedHandle,
-    BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    get_memory_priority, get_process_default_cpu_sets, reg_delete_value,
+    ProcessPowerThrottlingState, ScopedHandle, BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS,
+    NORMAL_PRIORITY_CLASS, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use gamefocus_core::services::config::ConfigService;
 use gamefocus_core::services::cpu_topology::{
-    parse_affinity_mask, CpuTopologyInfo, CpuTopologyService,
+    classify_topology, parse_l3_cache_domains, parse_system_cpu_set_information, CpuTopologyInfo,
+    CpuTopologyKind, CpuTopologyService,
 };
 use gamefocus_core::services::discord_games::{
     parse_raw_discord_json, DiscordGameDatabase, DiscordGamesService,
@@ -49,9 +51,9 @@ use windows_sys::Win32::System::Threading::OpenProcess;
 struct MockProcessController {
     processes: Mutex<Vec<RunningProcessSnapshot>>,
     throttled: Mutex<HashMap<u32, ThrottleAction>>,
+    throttled_cpu_sets: Mutex<HashMap<u32, Option<Vec<u32>>>>,
     suspended: Mutex<HashSet<u32>>,
     boosted: Mutex<HashSet<u32>>,
-    boosted_affinity: Mutex<HashMap<u32, Option<usize>>>,
     trimmed: Mutex<HashSet<u32>>,
     restored: Mutex<Vec<u32>>,
     mem_load: Mutex<i32>,
@@ -64,9 +66,9 @@ impl MockProcessController {
         Self {
             processes: Mutex::new(Vec::new()),
             throttled: Mutex::new(HashMap::new()),
+            throttled_cpu_sets: Mutex::new(HashMap::new()),
             suspended: Mutex::new(HashSet::new()),
             boosted: Mutex::new(HashSet::new()),
-            boosted_affinity: Mutex::new(HashMap::new()),
             trimmed: Mutex::new(HashSet::new()),
             restored: Mutex::new(Vec::new()),
             mem_load: Mutex::new(50),
@@ -108,10 +110,17 @@ impl ProcessController for MockProcessController {
         _known_original_priority: Option<u32>,
         _known_original_throttling: Option<ProcessPowerThrottlingState>,
         _known_original_io_priority: Option<i32>,
-        _known_original_affinity: Option<usize>,
         _was_suspended: bool,
     ) -> ThrottleApplyResult {
         self.throttled.lock().unwrap().insert(pid, options.action);
+        self.throttled_cpu_sets.lock().unwrap().insert(
+            pid,
+            if options.action == ThrottleAction::Suspend {
+                None
+            } else {
+                options.restrict_cpu_set_ids.clone()
+            },
+        );
         if options.action == ThrottleAction::Suspend {
             self.suspended.lock().unwrap().insert(pid);
         } else {
@@ -126,32 +135,25 @@ impl ProcessController for MockProcessController {
                 _ => NORMAL_PRIORITY_CLASS,
             },
             original_memory_priority: Some(5),
+            original_cpu_set_ids: Some(Vec::new()),
             eco_qos_enabled: options.action != ThrottleAction::Suspend,
             io_priority_lowered: options.lower_io_priority && options.action != ThrottleAction::Suspend,
             memory_priority_lowered: options.lower_memory_priority,
-            affinity_restricted: options.restrict_affinity_mask.is_some()
+            cpu_sets_restricted: options.restrict_cpu_set_ids.as_ref().is_some_and(|v| !v.is_empty())
                 && options.action != ThrottleAction::Suspend,
             is_suspended: options.action == ThrottleAction::Suspend,
             ..Default::default()
         }
     }
-    fn apply_game_boost(
-        &self,
-        pid: u32,
-        boost_priority: bool,
-        affinity_mask: Option<usize>,
-    ) -> BoostApplyResult {
-        if !boost_priority && affinity_mask.is_none_or(|m| m == 0) {
+    fn apply_game_boost(&self, pid: u32, boost_priority: bool) -> BoostApplyResult {
+        if !boost_priority {
             return BoostApplyResult::default();
         }
         self.boosted.lock().unwrap().insert(pid);
-        self.boosted_affinity.lock().unwrap().insert(pid, affinity_mask);
         BoostApplyResult {
             success: true,
             original_priority_class: NORMAL_PRIORITY_CLASS,
             original_power_throttling: None,
-            original_affinity_mask: affinity_mask.map(|_| 0xFFFF),
-            affinity_pinned: affinity_mask.is_some_and(|m| m != 0),
         }
     }
     fn trim_working_set(&self, pid: u32) -> f64 {
@@ -164,9 +166,9 @@ impl ProcessController for MockProcessController {
     fn restore_process(&self, request: &RestoreProcessRequest) -> bool {
         self.restored.lock().unwrap().push(request.pid);
         self.throttled.lock().unwrap().remove(&request.pid);
+        self.throttled_cpu_sets.lock().unwrap().remove(&request.pid);
         self.suspended.lock().unwrap().remove(&request.pid);
         self.boosted.lock().unwrap().remove(&request.pid);
-        self.boosted_affinity.lock().unwrap().remove(&request.pid);
         true
     }
 }
@@ -680,16 +682,23 @@ fn test_live_win32_process_controller_throttle_boost_trim_restore() {
     let procs = ctrl.get_session_processes();
     assert!(!procs.is_empty());
 
+    let topo = CpuTopologyService.detect();
+    let cpu_sets_to_apply = if !topo.background_cpu_set_ids.is_empty() {
+        Some(topo.background_cpu_set_ids.clone())
+    } else {
+        None
+    };
+
     let res = ctrl.apply_throttle(
         pid,
         &ThrottleOptions {
             action: ThrottleAction::BelowNormal,
             lower_io_priority: true,
             lower_memory_priority: true,
-            restrict_affinity_mask: None,
+            restrict_cpu_set_ids: cpu_sets_to_apply.clone(),
             known_original_memory_priority: None,
+            known_original_cpu_set_ids: None,
         },
-        None,
         None,
         None,
         None,
@@ -698,8 +707,17 @@ fn test_live_win32_process_controller_throttle_boost_trim_restore() {
     assert!(res.success);
     assert!(res.memory_priority_lowered);
     assert!(res.original_memory_priority.is_some());
+    if let Some(ref applied_ids) = cpu_sets_to_apply {
+        assert!(res.cpu_sets_restricted);
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            assert!(!h.is_null());
+            let _guard = ScopedHandle(h);
+            assert_eq!(get_process_default_cpu_sets(h), Some(applied_ids.clone()));
+        }
+    }
 
-    let boost = ctrl.apply_game_boost(pid, true, None);
+    let boost = ctrl.apply_game_boost(pid, true);
     assert!(boost.success);
 
     let _trimmed = ctrl.trim_working_set(pid);
@@ -711,7 +729,8 @@ fn test_live_win32_process_controller_throttle_boost_trim_restore() {
         original_power_throttling: res.original_power_throttling,
         original_io_priority: res.original_io_priority,
         original_memory_priority: res.original_memory_priority,
-        original_affinity_mask: res.original_affinity_mask,
+        restore_cpu_sets: res.cpu_sets_restricted,
+        original_cpu_set_ids: res.original_cpu_set_ids.unwrap_or_default(),
         was_suspended: false,
     });
     assert!(restored);
@@ -721,6 +740,9 @@ fn test_live_win32_process_controller_throttle_boost_trim_restore() {
         assert!(!h.is_null());
         let _guard = ScopedHandle(h);
         assert_eq!(get_memory_priority(h), res.original_memory_priority);
+        if res.cpu_sets_restricted {
+            assert_eq!(get_process_default_cpu_sets(h), Some(Vec::new()));
+        }
     }
 
     let _ = child.kill();
@@ -962,73 +984,218 @@ fn test_d3d_fullscreen_auto_activation() {
     assert!(!snap_chrome.is_game_mode_active);
 }
 
-#[test]
-fn test_cpu_affinity_mask_parser_and_game_pinning() {
-    assert_eq!(parse_affinity_mask("", 16), None);
-    assert_eq!(parse_affinity_mask("0-3", 16), Some(0b1111));
-    assert_eq!(parse_affinity_mask("0, 2, 4-5", 16), Some(0b110101));
-    assert_eq!(parse_affinity_mask("0xFF", 4), Some(0b1111));
-    assert_eq!(parse_affinity_mask("bad", 16), None);
-    assert_eq!(parse_affinity_mask("5-2", 16), None);
+fn make_cpu_set_buffer(entries: &[(u32, u16, u8, u8, u8)]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(entries.len() * 32);
+    for &(id, group, lp_idx, llc_idx, eff) in entries {
+        let mut rec = [0u8; 32];
+        rec[0..4].copy_from_slice(&32u32.to_le_bytes());
+        rec[4..8].copy_from_slice(&0i32.to_le_bytes()); // CpuSetInformation = 0
+        rec[8..12].copy_from_slice(&id.to_le_bytes());
+        rec[12..14].copy_from_slice(&group.to_le_bytes());
+        rec[14] = lp_idx;
+        rec[16] = llc_idx;
+        rec[18] = eff;
+        buf.extend_from_slice(&rec);
+    }
+    buf
+}
 
+fn make_l3_cache_buffer(domains: &[(u32, u16, u64)]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(domains.len() * 56);
+    for &(cache_size_bytes, group, mask) in domains {
+        let mut rec = [0u8; 56];
+        rec[0..4].copy_from_slice(&2i32.to_le_bytes()); // RelationCache = 2
+        rec[4..8].copy_from_slice(&56u32.to_le_bytes());
+        rec[8] = 3; // L3 cache level
+        rec[12..16].copy_from_slice(&cache_size_bytes.to_le_bytes());
+        rec[38..40].copy_from_slice(&1u16.to_le_bytes()); // GroupCount = 1
+        rec[40..48].copy_from_slice(&mask.to_le_bytes());
+        rec[48..50].copy_from_slice(&group.to_le_bytes());
+        buf.extend_from_slice(&rec);
+    }
+    buf
+}
+
+#[test]
+fn test_cpu_topology_amd_vcache_ccd_and_intel_hybrid() {
+    // 1. AMD 7950X3D-style asymmetric dual-CCD: CCD0 = 96 MB L3 (threads 0..15), CCD1 = 32 MB L3 (threads 16..31)
+    let mut amd_sets_raw = Vec::new();
+    for i in 0..32u8 {
+        amd_sets_raw.push((0x100 + i as u32, 0u16, i, if i < 16 { 0 } else { 1 }, 0u8));
+    }
+    let amd_sets = parse_system_cpu_set_information(&make_cpu_set_buffer(&amd_sets_raw));
+    let l3_buf = make_l3_cache_buffer(&[
+        (96 * 1024 * 1024, 0, 0x0000_FFFF),
+        (32 * 1024 * 1024, 0, 0xFFFF_0000),
+    ]);
+    let l3_domains = parse_l3_cache_domains(&l3_buf);
+    let amd_topo = classify_topology(32, &amd_sets, &l3_domains);
+    assert_eq!(amd_topo.kind, CpuTopologyKind::AmdVcacheCcd);
+    assert!(amd_topo.is_vcache_ccd);
+    assert!(!amd_topo.is_hybrid);
+    assert_eq!(amd_topo.background_cpu_set_ids.len(), 16);
+    assert_eq!(amd_topo.game_cpu_set_ids.len(), 16);
+    assert!(amd_topo.background_cpu_set_ids.iter().all(|&id| id >= 0x110));
+    assert!(amd_topo.game_cpu_set_ids.iter().all(|&id| id < 0x110));
+
+    // 2. Intel Hybrid: P-cores (eff=1, threads 0..7), E-cores (eff=0, threads 8..15)
+    let mut intel_sets_raw = Vec::new();
+    for i in 0..16u8 {
+        intel_sets_raw.push((0x200 + i as u32, 0u16, i, 0, if i < 8 { 1 } else { 0 }));
+    }
+    let intel_sets = parse_system_cpu_set_information(&make_cpu_set_buffer(&intel_sets_raw));
+    let sym_l3 = parse_l3_cache_domains(&make_l3_cache_buffer(&[(24 * 1024 * 1024, 0, 0xFFFF)]));
+    let intel_topo = classify_topology(16, &intel_sets, &sym_l3);
+    assert_eq!(intel_topo.kind, CpuTopologyKind::IntelHybrid);
+    assert!(intel_topo.is_hybrid);
+    assert!(!intel_topo.is_vcache_ccd);
+    assert_eq!(
+        intel_topo.background_cpu_set_ids,
+        (8..16).map(|i| 0x200 + i).collect::<Vec<u32>>()
+    );
+
+    // 3. Standard symmetric CPU fallback
+    let sym_sets_raw: Vec<_> = (0..8u8).map(|i| (0x300 + i as u32, 0u16, i, 0, 0)).collect();
+    let sym_sets = parse_system_cpu_set_information(&make_cpu_set_buffer(&sym_sets_raw));
+    let sym_topo = classify_topology(8, &sym_sets, &sym_l3);
+    assert_eq!(sym_topo.kind, CpuTopologyKind::Standard);
+    assert_eq!(sym_topo.background_cpu_set_ids, vec![0x304, 0x305, 0x306, 0x307]);
+}
+
+#[test]
+fn test_background_cpu_sets_applied_and_game_and_anticheats_untouched() {
     let mock = Arc::new(MockProcessController::new());
     let mut cfg = AppConfig::create_default();
-    cfg.pin_game_to_performance_cores = true;
-    cfg.boost_active_game_priority = false;
+    cfg.restrict_background_cpu_affinity = true;
+    cfg.boost_active_game_priority = true;
+    cfg.restore_delay_seconds = 0;
 
     let game = GameEntry {
-        id: "manual:affgame".into(),
-        name: "Affinity Game".into(),
+        id: "manual:valorant".into(),
+        name: "VALORANT".into(),
         source: GameSource::Manual,
-        executable_names: vec!["affgame".into()],
+        executable_names: vec!["valorant".into()],
         is_manual: true,
         is_enabled: true,
         ..Default::default()
     };
 
+    let bg_ids = vec![0x110, 0x111, 0x112, 0x113];
     let monitor = GameMonitorService::new(
         mock.clone(),
-        cfg.clone(),
+        cfg,
         vec![game],
         None,
         MonitorDependencies {
             cpu_topology: CpuTopologyInfo {
                 logical_processor_count: 16,
-                is_hybrid: true,
+                kind: CpuTopologyKind::AmdVcacheCcd,
+                is_hybrid: false,
+                is_vcache_ccd: true,
+                background_cpu_set_ids: bg_ids.clone(),
+                game_cpu_set_ids: vec![0x100, 0x101, 0x102, 0x103],
                 background_affinity_mask: 0xFF00,
                 game_affinity_mask: 0x00FF,
-                topology_summary: "Hybrid".into(),
+                topology_summary: "AMD 3D V-Cache CCD".into(),
             },
             ..Default::default()
         },
     );
 
-    *mock.processes.lock().unwrap() = vec![RunningProcessSnapshot {
-        pid: 910,
-        process_name: "affgame".into(),
-        executable_path: Some(r"D:\Games\affgame.exe".into()),
-        session_id: 1,
-        start_time_utc: None,
-        cpu_total_time_ms: 0.0,
-        working_set_mb: 800.0,
-        has_visible_window: true,
-        is_playing_audio: true,
-    }];
+    *mock.processes.lock().unwrap() = vec![
+        RunningProcessSnapshot {
+            pid: 910,
+            process_name: "valorant".into(),
+            executable_path: Some(r"C:\Riot Games\VALORANT\valorant.exe".into()),
+            session_id: 1,
+            start_time_utc: None,
+            cpu_total_time_ms: 0.0,
+            working_set_mb: 2500.0,
+            has_visible_window: true,
+            is_playing_audio: true,
+        },
+        RunningProcessSnapshot {
+            pid: 911,
+            process_name: "chrome".into(),
+            executable_path: Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe".into()),
+            session_id: 1,
+            start_time_utc: None,
+            cpu_total_time_ms: 0.0,
+            working_set_mb: 600.0,
+            has_visible_window: false,
+            is_playing_audio: false,
+        },
+        RunningProcessSnapshot {
+            pid: 912,
+            process_name: "vgc".into(),
+            executable_path: Some(r"C:\Program Files\Riot Vanguard\vgc.exe".into()),
+            session_id: 1,
+            start_time_utc: None,
+            cpu_total_time_ms: 0.0,
+            working_set_mb: 40.0,
+            has_visible_window: false,
+            is_playing_audio: false,
+        },
+        RunningProcessSnapshot {
+            pid: 913,
+            process_name: "vgk".into(),
+            executable_path: Some(r"C:\Program Files\Riot Vanguard\vgk.exe".into()),
+            session_id: 1,
+            start_time_utc: None,
+            cpu_total_time_ms: 0.0,
+            working_set_mb: 20.0,
+            has_visible_window: false,
+            is_playing_audio: false,
+        },
+        RunningProcessSnapshot {
+            pid: 914,
+            process_name: "easyanticheat".into(),
+            executable_path: Some(r"C:\Program Files (x86)\EasyAntiCheat\EasyAntiCheat.exe".into()),
+            session_id: 1,
+            start_time_utc: None,
+            cpu_total_time_ms: 0.0,
+            working_set_mb: 35.0,
+            has_visible_window: false,
+            is_playing_audio: false,
+        },
+        RunningProcessSnapshot {
+            pid: 915,
+            process_name: "beservice".into(),
+            executable_path: Some(r"C:\Program Files (x86)\Common Files\BattlEye\BEService.exe".into()),
+            session_id: 1,
+            start_time_utc: None,
+            cpu_total_time_ms: 0.0,
+            working_set_mb: 30.0,
+            has_visible_window: false,
+            is_playing_audio: false,
+        },
+        RunningProcessSnapshot {
+            pid: 916,
+            process_name: "faceitclient".into(),
+            executable_path: Some(r"C:\Program Files\FACEIT AC\faceitclient.exe".into()),
+            session_id: 1,
+            start_time_utc: None,
+            cpu_total_time_ms: 0.0,
+            working_set_mb: 45.0,
+            has_visible_window: false,
+            is_playing_audio: false,
+        },
+    ];
 
-    let _ = monitor.run_single_tick();
-    assert_eq!(
-        mock.boosted_affinity.lock().unwrap().get(&910),
-        Some(&Some(0x00FF))
-    );
+    let snap = monitor.run_single_tick();
+    assert!(snap.is_game_mode_active);
+    assert!(snap.is_cpu_sets_active);
+    assert!(mock.boosted.lock().unwrap().contains(&910));
 
-    // Custom mask overrides hybrid P-core mask
-    cfg.custom_game_affinity_mask = "0-3".into();
-    monitor.update_config(cfg);
-    let _ = monitor.run_single_tick();
-    assert_eq!(
-        mock.boosted_affinity.lock().unwrap().get(&910),
-        Some(&Some(0b1111))
-    );
+    let cpu_sets_map = mock.throttled_cpu_sets.lock().unwrap();
+    assert_eq!(cpu_sets_map.get(&911), Some(&Some(bg_ids)));
+    // Game and anti-cheats must never be throttled or receive CPU set restrictions
+    for untouched_pid in [910u32, 912, 913, 914, 915, 916] {
+        assert!(!cpu_sets_map.contains_key(&untouched_pid));
+        assert!(!mock.throttled.lock().unwrap().contains_key(&untouched_pid));
+    }
+    assert_eq!(snap.throttled_processes.len(), 1);
+    assert!(snap.throttled_processes[0].cpu_sets_restricted);
 }
 
 #[test]
@@ -1561,4 +1728,254 @@ fn test_smart_trim_on_game_start_suspended_and_memory_priority() {
         .throttled_processes
         .iter()
         .all(|p| !p.memory_priority_lowered));
+}
+
+#[test]
+fn test_per_game_profile_overrides_resolution_and_roundtrip() {
+    let dir = temp_test_dir("ProfileOverrides");
+    let cfg_svc = ConfigService::new(Some(dir.clone()));
+
+    let mut cfg = AppConfig::create_default();
+    cfg.restrict_background_cpu_affinity = false;
+    cfg.high_timer_resolution_in_game = false;
+    cfg.prioritize_game_network_dscp = false;
+    cfg.throttle_background_network_in_game = false;
+    cfg.smart_trim_enabled = true;
+    cfg.restore_delay_seconds = 0;
+
+    cfg.game_profile_overrides.insert(
+        "steam:730".to_string(),
+        GameProfileOverride {
+            mode: GameProfileMode::Competitive,
+            default_action: Some(ThrottleAction::Idle),
+            isolate_background_cpu_sets: Some(true),
+            boost_game_priority: Some(true),
+            switch_power_plan: Some(true),
+            power_plan_guid: Some("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c".to_string()),
+            high_timer_resolution: Some(true),
+            smart_trim_enabled: Some(false),
+            lower_background_io_priority: Some(true),
+            lower_background_memory_priority: Some(true),
+            prioritize_game_network_dscp: Some(true),
+            throttle_background_network: Some(true),
+            network_throttle_limit_kbps: Some(256),
+            enable_do_not_disturb: Some(true),
+            pause_windows_update: Some(true),
+            pause_windows_search: Some(true),
+        },
+    );
+
+    cfg_svc.save(&cfg).unwrap();
+    let loaded = cfg_svc.load();
+    assert_eq!(
+        loaded.game_profiles.get("steam:730"),
+        Some(&GameProfileMode::Competitive)
+    );
+    let ov = loaded.game_profile_overrides.get("steam:730").unwrap();
+    assert_eq!(ov.default_action, Some(ThrottleAction::Idle));
+    assert_eq!(ov.network_throttle_limit_kbps, Some(256));
+
+    let active_games = vec![ActiveGameInfo {
+        game_id: "steam:730".into(),
+        name: "CS2".into(),
+        source: GameSource::Steam,
+        pid: 3001,
+        process_name: "cs2".into(),
+        executable_path: Some(r"D:\Steam\cs2.exe".into()),
+        has_visible_window: true,
+        working_set_mb: 3000.0,
+        profile: GameProfileMode::Competitive,
+    }];
+
+    let eff = GameMonitorService::resolve_effective_settings(&active_games, false, &loaded);
+    assert_eq!(eff.profile_mode, GameProfileMode::Competitive);
+    assert!(eff.has_custom_override);
+    assert_eq!(eff.override_default_action, Some(ThrottleAction::Idle));
+    assert!(eff.isolate_background_cpu_sets);
+    assert!(eff.high_timer_resolution);
+    assert!(!eff.smart_trim_enabled);
+    assert!(eff.prioritize_game_network_dscp);
+    assert!(eff.throttle_background_network);
+    assert_eq!(eff.network_throttle_limit_kbps, 256);
+
+    // Verify monitor applies per-game overrides and reacts to mid-session override updates
+    let mock = Arc::new(MockProcessController::new());
+    let bg_ids = vec![0x11, 0x12];
+    let game = GameEntry {
+        id: "steam:730".into(),
+        name: "CS2".into(),
+        source: GameSource::Steam,
+        executable_names: vec!["cs2".into()],
+        is_enabled: true,
+        ..Default::default()
+    };
+
+    let monitor = GameMonitorService::new(
+        mock.clone(),
+        loaded.clone(),
+        vec![game],
+        None,
+        MonitorDependencies {
+            cpu_topology: CpuTopologyInfo {
+                logical_processor_count: 8,
+                kind: CpuTopologyKind::Standard,
+                background_cpu_set_ids: bg_ids.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+
+    *mock.processes.lock().unwrap() = vec![
+        RunningProcessSnapshot {
+            pid: 3001,
+            process_name: "cs2".into(),
+            executable_path: Some(r"D:\Steam\cs2.exe".into()),
+            session_id: 1,
+            start_time_utc: None,
+            cpu_total_time_ms: 0.0,
+            working_set_mb: 3000.0,
+            has_visible_window: true,
+            is_playing_audio: true,
+        },
+        RunningProcessSnapshot {
+            pid: 3002,
+            process_name: "bgapp".into(),
+            executable_path: Some(r"C:\Tools\bgapp.exe".into()),
+            session_id: 1,
+            start_time_utc: None,
+            cpu_total_time_ms: 0.0,
+            working_set_mb: 250.0,
+            has_visible_window: false,
+            is_playing_audio: false,
+        },
+    ];
+
+    let snap1 = monitor.run_single_tick();
+    assert!(snap1.active_profile_has_overrides);
+    assert!(snap1.is_cpu_sets_active);
+    assert_eq!(
+        mock.throttled.lock().unwrap().get(&3002),
+        Some(&ThrottleAction::Idle)
+    );
+    assert_eq!(
+        mock.throttled_cpu_sets.lock().unwrap().get(&3002),
+        Some(&Some(bg_ids))
+    );
+    assert!(mock.trimmed.lock().unwrap().is_empty());
+
+    // Mid-session change: disable CPU Sets & switch default action to BelowNormal
+    let mut updated = loaded;
+    updated.game_profile_overrides.insert(
+        "steam:730".to_string(),
+        GameProfileOverride {
+            mode: GameProfileMode::Default,
+            default_action: Some(ThrottleAction::BelowNormal),
+            isolate_background_cpu_sets: Some(false),
+            ..Default::default()
+        },
+    );
+    monitor.update_config(updated);
+    let snap2 = monitor.run_single_tick();
+    assert!(!snap2.is_cpu_sets_active);
+    assert_eq!(
+        mock.throttled.lock().unwrap().get(&3002),
+        Some(&ThrottleAction::BelowNormal)
+    );
+    assert_eq!(
+        mock.throttled_cpu_sets.lock().unwrap().get(&3002),
+        Some(&None)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_smart_trim_does_not_double_count_repeated_trims_per_pid() {
+    let dir = temp_test_dir("SmartTrimDedup");
+    let mock = Arc::new(MockProcessController::new());
+    let clock = Arc::new(Mutex::new(Utc::now()));
+    let clock_fn = {
+        let c = Arc::clone(&clock);
+        Arc::new(move || *c.lock().unwrap())
+    };
+
+    let mut cfg = AppConfig::create_default();
+    cfg.restore_delay_seconds = 0;
+    cfg.smart_trim_enabled = true;
+    cfg.smart_trim_on_game_start = true;
+    cfg.smart_trim_memory_threshold_percent = 80;
+
+    let game = GameEntry {
+        id: "manual:trimgame".into(),
+        name: "Trim Game".into(),
+        source: GameSource::Manual,
+        executable_names: vec!["trimgame".into()],
+        is_manual: true,
+        is_enabled: true,
+        ..Default::default()
+    };
+
+    let stats_svc = SessionStatsService::new(Some(dir.clone()));
+    let monitor = GameMonitorService::new(
+        mock.clone(),
+        cfg,
+        vec![game],
+        Some(clock_fn),
+        MonitorDependencies {
+            session_stats_service: Some(stats_svc),
+            ..Default::default()
+        },
+    );
+
+    *mock.mem_load.lock().unwrap() = 85;
+    *mock.processes.lock().unwrap() = vec![
+        RunningProcessSnapshot {
+            pid: 6100,
+            process_name: "trimgame".into(),
+            executable_path: Some(r"D:\Games\trimgame.exe".into()),
+            session_id: 1,
+            start_time_utc: None,
+            cpu_total_time_ms: 0.0,
+            working_set_mb: 1500.0,
+            has_visible_window: true,
+            is_playing_audio: true,
+        },
+        RunningProcessSnapshot {
+            pid: 6101,
+            process_name: "leakybg".into(),
+            executable_path: Some(r"C:\Apps\leakybg.exe".into()),
+            session_id: 1,
+            start_time_utc: None,
+            cpu_total_time_ms: 0.0,
+            working_set_mb: 300.0,
+            has_visible_window: false,
+            is_playing_audio: false,
+        },
+    ];
+
+    // Initial trim
+    let _ = monitor.run_single_tick();
+    assert!(mock.trimmed.lock().unwrap().contains(&6101));
+
+    // At +60s, periodic trim should NOT fire (300s cooldown)
+    mock.trimmed.lock().unwrap().clear();
+    *clock.lock().unwrap() += chrono::Duration::seconds(60);
+    let _ = monitor.run_single_tick();
+    assert!(mock.trimmed.lock().unwrap().is_empty());
+
+    // At +310s total, periodic trim fires again for pid 6101
+    *clock.lock().unwrap() += chrono::Duration::seconds(250);
+    let _ = monitor.run_single_tick();
+    assert!(mock.trimmed.lock().unwrap().contains(&6101));
+
+    // End session and verify pid 6101 was only counted once at its peak (12.5 MB, not 25.0 MB)
+    mock.processes.lock().unwrap().retain(|p| p.pid != 6100);
+    let _ = monitor.run_single_tick();
+
+    let loaded = SessionStatsService::new(Some(dir.clone())).load_all();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].total_trimmed_mb, 12.5);
+
+    let _ = fs::remove_dir_all(&dir);
 }

@@ -21,6 +21,54 @@ pub enum GameProfileMode {
     Relaxed,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct GameProfileOverride {
+    pub mode: GameProfileMode,
+    pub default_action: Option<ThrottleAction>,
+    pub isolate_background_cpu_sets: Option<bool>,
+    pub boost_game_priority: Option<bool>,
+    pub switch_power_plan: Option<bool>,
+    pub power_plan_guid: Option<String>,
+    pub high_timer_resolution: Option<bool>,
+    pub smart_trim_enabled: Option<bool>,
+    pub lower_background_io_priority: Option<bool>,
+    pub lower_background_memory_priority: Option<bool>,
+    pub prioritize_game_network_dscp: Option<bool>,
+    pub throttle_background_network: Option<bool>,
+    pub network_throttle_limit_kbps: Option<i32>,
+    pub enable_do_not_disturb: Option<bool>,
+    pub pause_windows_update: Option<bool>,
+    pub pause_windows_search: Option<bool>,
+}
+
+impl GameProfileOverride {
+    pub fn has_custom_settings(&self) -> bool {
+        self.default_action.is_some()
+            || self.isolate_background_cpu_sets.is_some()
+            || self.boost_game_priority.is_some()
+            || self.switch_power_plan.is_some()
+            || self
+                .power_plan_guid
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || self.high_timer_resolution.is_some()
+            || self.smart_trim_enabled.is_some()
+            || self.lower_background_io_priority.is_some()
+            || self.lower_background_memory_priority.is_some()
+            || self.prioritize_game_network_dscp.is_some()
+            || self.throttle_background_network.is_some()
+            || self.network_throttle_limit_kbps.is_some()
+            || self.enable_do_not_disturb.is_some()
+            || self.pause_windows_update.is_some()
+            || self.pause_windows_search.is_some()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.mode == GameProfileMode::Default && !self.has_custom_settings()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum ThemePreference {
     #[default]
@@ -229,6 +277,7 @@ pub struct AppConfig {
     pub enabled_discovered_game_ids: HashSet<String>,
     pub dismissed_suggested_games: HashSet<String>,
     pub game_profiles: HashMap<String, GameProfileMode>,
+    pub game_profile_overrides: HashMap<String, GameProfileOverride>,
     pub per_game_rules: HashMap<String, Vec<AppRule>>,
 }
 
@@ -292,6 +341,7 @@ impl Default for AppConfig {
             enabled_discovered_game_ids: HashSet::new(),
             dismissed_suggested_games: HashSet::new(),
             game_profiles: HashMap::new(),
+            game_profile_overrides: HashMap::new(),
             per_game_rules: HashMap::new(),
         }
     }
@@ -371,7 +421,7 @@ pub struct ThrottledProcessInfo {
     pub is_suspended: bool,
     pub io_priority_lowered: bool,
     pub memory_priority_lowered: bool,
-    pub affinity_restricted: bool,
+    pub cpu_sets_restricted: bool,
     pub is_pro_balance: bool,
     pub reason_tag: String,
     pub cpu_percent: f64,
@@ -405,6 +455,8 @@ pub struct MonitorSnapshot {
     pub system_memory_load_percent: i32,
     pub available_physical_memory_mb: u64,
     pub active_profile: GameProfileMode,
+    pub active_profile_has_overrides: bool,
+    pub is_cpu_sets_active: bool,
     pub boosted_games_count: usize,
     pub is_power_plan_switched: bool,
     pub is_do_not_disturb_active: bool,

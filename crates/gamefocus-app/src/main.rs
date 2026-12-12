@@ -234,6 +234,7 @@ fn main() {
             commands::add_manual_game_path,
             commands::set_game_enabled,
             commands::set_game_profile,
+            commands::set_game_profile_override,
             commands::set_game_gpu_preference,
             commands::remove_manual_game,
             commands::apply_rule_preset,

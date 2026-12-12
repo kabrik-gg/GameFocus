@@ -94,6 +94,26 @@
   </div>
 </div>
 
+<div class="modal-backdrop hidden" id="profile-modal">
+  <div class="modal-card profile-modal-card">
+    <div class="modal-head">
+      <div>
+        <span class="section-title" id="profile-modal-title">Профиль игры</span>
+        <div class="proc-sub" id="profile-modal-sub"></div>
+      </div>
+      <button class="btn-sm" id="btn-profile-close">Закрыть</button>
+    </div>
+    <div class="modal-body profile-modal-body" id="profile-modal-body"></div>
+    <div class="modal-foot" id="profile-modal-foot">
+      <button class="btn-sm" id="btn-profile-rules">Правила процессов →</button>
+      <div style="display:flex; gap:8px;">
+        <button class="btn" id="btn-profile-reset">Сбросить</button>
+        <button class="btn accent" id="btn-profile-save">Сохранить</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <div class="toast hidden" id="toast"></div>
 
 <script src="app.js"></script>
