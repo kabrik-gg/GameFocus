@@ -45,9 +45,10 @@ jobs:
           $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force -Path dist, stage | Out-Null
           Copy-Item target/release/GameFocus.exe dist/GameFocus.exe
-          Copy-Item target/release/GameFocus.exe, README.md, CHANGELOG.md stage/
+          Copy-Item target/release/WebView2Loader.dll dist/WebView2Loader.dll
+          Copy-Item target/release/GameFocus.exe, target/release/WebView2Loader.dll, README.md, CHANGELOG.md stage/
           Compress-Archive -Path stage/* -DestinationPath dist/GameFocus-windows-x64.zip -Force
-          $sums = foreach ($f in @("GameFocus.exe", "GameFocus-windows-x64.zip")) {
+          $sums = foreach ($f in @("GameFocus.exe", "WebView2Loader.dll", "GameFocus-windows-x64.zip")) {
             $h = (Get-FileHash "dist/$f" -Algorithm SHA256).Hash
             "$h  $f"
           }
