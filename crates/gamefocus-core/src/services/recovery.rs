@@ -10,6 +10,7 @@ use crate::services::dnd::DoNotDisturbService;
 use crate::services::network_qos::NetworkQoSService;
 use crate::services::power_plan::PowerPlanService;
 use crate::services::process_controller::{ProcessController, RestoreProcessRequest};
+use crate::services::wallpaper_display::{WallpaperDisplayService, WallpaperPauseState};
 use crate::services::windows_services::WindowsServicesControlService;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -35,6 +36,10 @@ pub struct ActiveRecoveryState {
     pub stopped_services: Vec<String>,
     pub defender_scan_disabled: bool,
     pub network_qos_applied: bool,
+    pub paused_wallpaper_engine_exe: Option<String>,
+    pub paused_lively_exe: Option<String>,
+    pub original_display_hz: Option<u32>,
+    pub secondary_monitors_disabled: bool,
     pub processes: Vec<ModifiedProcessRecoveryRecord>,
 }
 
@@ -72,6 +77,7 @@ impl RecoveryStateService {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn recover_from_crash(
         &self,
         process_controller: &dyn ProcessController,
@@ -80,6 +86,28 @@ impl RecoveryStateService {
         services_control: Option<&WindowsServicesControlService>,
         defender_control: Option<&DefenderControlService>,
         network_qos: Option<&mut NetworkQoSService>,
+    ) -> usize {
+        self.recover_from_crash_with_display(
+            process_controller,
+            power_plan_service,
+            dnd_service,
+            services_control,
+            defender_control,
+            network_qos,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn recover_from_crash_with_display(
+        &self,
+        process_controller: &dyn ProcessController,
+        power_plan_service: Option<&PowerPlanService>,
+        dnd_service: Option<&DoNotDisturbService>,
+        services_control: Option<&WindowsServicesControlService>,
+        defender_control: Option<&DefenderControlService>,
+        network_qos: Option<&mut NetworkQoSService>,
+        wallpaper_display: Option<&WallpaperDisplayService>,
     ) -> usize {
         if !self.state_file_path.exists() {
             return 0;
@@ -132,6 +160,22 @@ impl RecoveryStateService {
                 if let Some(nq) = network_qos {
                     if state.network_qos_applied {
                         nq.clear_policies();
+                    }
+                }
+
+                if let Some(wd) = wallpaper_display {
+                    let wp = WallpaperPauseState {
+                        wallpaper_engine_exe: state.paused_wallpaper_engine_exe,
+                        lively_exe: state.paused_lively_exe,
+                    };
+                    if wp.is_active() {
+                        wd.resume_live_wallpapers(&wp);
+                    }
+                    if state.original_display_hz.is_some() || state.secondary_monitors_disabled {
+                        wd.restore_display_settings(
+                            state.original_display_hz,
+                            state.secondary_monitors_disabled,
+                        );
                     }
                 }
             }

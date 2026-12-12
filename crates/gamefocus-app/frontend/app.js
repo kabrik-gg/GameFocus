@@ -78,6 +78,11 @@
     hotkeyHint: "",
     toastTimer: null,
     editingProfileGameId: null,
+    settingsTab: "general", // general | diagnostics
+    diagnostics: null,
+    diagnosticsLoading: false,
+    updateCheck: null,
+    updateChecking: false,
   };
 
   function esc(str) {
@@ -194,6 +199,13 @@
       case "cpu_desc":
         arr.sort((a, b) => (b.cpu_percent || 0) - (a.cpu_percent || 0));
         break;
+      case "vram_desc":
+        arr.sort(
+          (a, b) =>
+            (b.vram_mb || 0) - (a.vram_mb || 0) ||
+            (b.gpu_percent || 0) - (a.gpu_percent || 0)
+        );
+        break;
       case "name_asc":
         arr.sort((a, b) => (a.process_name || "").localeCompare(b.process_name || ""));
         break;
@@ -230,6 +242,10 @@
     document.querySelectorAll("#rail-nav .rail-btn").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.tab === state.tab);
     });
+    const verEl = document.querySelector(".ver-tag");
+    if (verEl && b.app_version) {
+      verEl.textContent = `v${b.app_version}`;
+    }
 
     const logs = snap.recent_logs || [];
     const latest = logs[logs.length - 1];
@@ -356,6 +372,26 @@
       if ((snap.stutter_count || 0) > 0) {
         pills.push(`<span class="opt-pill"><strong>Фризы</strong> ${snap.stutter_count}</span>`);
       }
+      if ((snap.stutter_guard_active_count || 0) > 0) {
+        pills.push(
+          `<span class="opt-pill"><strong>Stutter Guard</strong> ${snap.stutter_guard_active_count}</span>`
+        );
+      }
+      if ((snap.gpu_vram_frozen_count || 0) > 0) {
+        pills.push(
+          `<span class="opt-pill"><strong>VRAM Freeze</strong> ${snap.gpu_vram_frozen_count}</span>`
+        );
+      }
+      if (snap.is_wallpaper_paused) {
+        pills.push(`<span class="opt-pill"><strong>Живые обои</strong> пауза</span>`);
+      }
+      if (snap.is_display_managed) {
+        pills.push(`<span class="opt-pill"><strong>Экран</strong> игровой</span>`);
+      }
+      if (snap.has_battery && snap.is_on_battery) {
+        const pct = snap.battery_percent != null ? ` ${snap.battery_percent}%` : "";
+        pills.push(`<span class="opt-pill"><strong>Батарея</strong>${pct}</span>`);
+      }
     } else {
       pills.push(
         `<span class="opt-pill">Отслеживается игр: <strong>${trackedGamesCount}</strong></span>`
@@ -368,6 +404,10 @@
       }
       if (cfg.ThrottleSession0BackgroundInGame) {
         pills.push(`<span class="opt-pill"><strong>Session 0</strong> службы</span>`);
+      }
+      if (snap.has_battery && snap.is_on_battery) {
+        const pct = snap.battery_percent != null ? ` ${snap.battery_percent}%` : "";
+        pills.push(`<span class="opt-pill"><strong>Батарея</strong>${pct}</span>`);
       }
     }
 
@@ -447,6 +487,7 @@
           <strong>Stutter Blame:</strong> фриз ${Math.round(latest.frame_time_ms || 0)} мс —
           виновник <span class="mono">${esc(latest.culprit_process)}.exe</span>
           <span class="tag s0" style="margin-left:6px;">${esc(latest.dominant_cause)}</span>
+          ${latest.auto_escalated ? `<span class="tag ok" style="margin-left:4px;">Авто-прижат</span>` : ""}
           <span style="font-size:11.5px; color:var(--text-secondary); margin-left:8px;">${esc(details.join(" · "))}</span>
         </div>
         <div style="display:flex; gap:8px; flex-shrink:0;">
@@ -481,10 +522,14 @@
         p.memory_priority_lowered ? "ram" : "",
         p.cpu_sets_restricted ? "cpu sets" : "",
         p.is_pro_balance ? "probalance" : "",
-        p.is_suspended ? "заморожен suspend" : ""
+        p.is_suspended ? "заморожен suspend" : "",
+        (p.vram_mb || 0) >= 50 || (p.gpu_percent || 0) >= 2 ? "vram gpu" : ""
       );
     } else {
-      fields.push(p.status_text);
+      fields.push(
+        p.status_text,
+        (p.vram_mb || 0) >= 50 || (p.gpu_percent || 0) >= 2 ? "vram gpu" : ""
+      );
     }
     return matchesSearchTokens(fields, query);
   }
@@ -508,6 +553,10 @@
           if (p.is_suspended) {
             if (p.reason_tag === "Work Freeze") {
               tags.push(`<span class="tag frozen">Work Freeze</span>`);
+            } else if (p.reason_tag === "GPU/VRAM") {
+              tags.push(`<span class="tag frozen">GPU/VRAM</span>`);
+            } else if (p.reason_tag === "Stutter Guard") {
+              tags.push(`<span class="tag frozen">Stutter Guard</span>`);
             } else if (p.reason_tag === "Апдейтер") {
               tags.push(`<span class="tag s0">Апдейтер</span>`);
             } else {
@@ -521,14 +570,19 @@
           }
           if (p.memory_priority_lowered) tags.push(`<span class="tag ram">RAM</span>`);
           if (p.is_pro_balance) tags.push(`<span class="tag">ProBalance</span>`);
+          if (p.reason_tag === "Stutter Guard" && !p.is_suspended) tags.push(`<span class="tag s0">Stutter Guard</span>`);
           if (p.reason_tag === "Ping Guard") tags.push(`<span class="tag s0">Ping Guard</span>`);
           if (p.reason_tag === "Апдейтер" && !p.is_suspended) tags.push(`<span class="tag s0">Апдейтер</span>`);
           if (p.reason_tag === "Session 0") tags.push(`<span class="tag s0">Session 0</span>`);
 
+          const vramPart =
+            (p.vram_mb || 0) >= 10 || (p.gpu_percent || 0) >= 1
+              ? ` · VRAM ${Math.round(p.vram_mb || 0)} МБ${(p.gpu_percent || 0) >= 1 ? ` · GPU ${Math.round(p.gpu_percent)}%` : ""}`
+              : "";
           const sub =
-            p.reason_tag === "Session 0"
+            (p.reason_tag === "Session 0"
               ? `PID ${p.pid} · Служба (без заморозки)`
-              : `PID ${p.pid} · Пользовательская сессия`;
+              : `PID ${p.pid} · Пользовательская сессия`) + vramPart;
 
           return `
             <div class="grid-row cols-overview">
@@ -559,11 +613,15 @@
     return list
       .map((p) => {
         const tagCls = p.is_throttled ? "ram" : p.is_whitelisted ? "ok" : "";
+        const gpuSub =
+          (p.vram_mb || 0) >= 10 || (p.gpu_percent || 0) >= 1
+            ? ` · VRAM ${Math.round(p.vram_mb || 0)} МБ${(p.gpu_percent || 0) >= 1 ? ` · GPU ${Math.round(p.gpu_percent)}%` : ""}`
+            : "";
         return `
           <div class="grid-row cols-overview">
             <div>
               <div class="proc-name">${esc(p.process_name)}.exe</div>
-              <div class="proc-sub">PID ${p.pid}</div>
+              <div class="proc-sub">PID ${p.pid}${esc(gpuSub)}</div>
             </div>
             <div class="mono">${esc(formatMb(p.working_set_mb))} <span style="color:var(--text-muted); margin-left:8px;">${(p.cpu_percent || 0).toFixed(1)}%</span></div>
             <div class="badges"><span class="tag ${tagCls}">${esc(p.status_text)}</span></div>
@@ -701,6 +759,7 @@
               <option value="ram_desc" ${state.overviewSort === "ram_desc" ? "selected" : ""}>RAM ↓</option>
               <option value="ram_asc" ${state.overviewSort === "ram_asc" ? "selected" : ""}>RAM ↑</option>
               <option value="cpu_desc" ${state.overviewSort === "cpu_desc" ? "selected" : ""}>CPU ↓</option>
+              <option value="vram_desc" ${state.overviewSort === "vram_desc" ? "selected" : ""}>VRAM ↓</option>
               <option value="name_asc" ${state.overviewSort === "name_asc" ? "selected" : ""}>Имя ↑</option>
               <option value="pid_asc" ${state.overviewSort === "pid_asc" ? "selected" : ""}>PID ↑</option>
             </select>
@@ -1261,6 +1320,40 @@
       .sort((a, b2) => b2.count - a.count || b2.peakScore - a.peakScore)
       .slice(0, 3);
 
+    const isInAnyRule = (name) => {
+      const norm = normalizeProcName(name);
+      if (!norm) return true;
+      return (b.config?.Rules || []).some((r) => normalizeProcName(r.ProcessName) === norm);
+    };
+
+    const lastCulpritNames = [];
+    if (lastSession) {
+      const seen = new Set();
+      for (const c of lastSession.TopStutterCulprits || []) {
+        const norm = normalizeProcName(c.ProcessName);
+        if (norm && !seen.has(norm) && !isInAnyRule(norm)) {
+          seen.add(norm);
+          lastCulpritNames.push(norm);
+        }
+      }
+      for (const o of lastSession.TopBackgroundOffenders || []) {
+        const norm = normalizeProcName(o.ProcessName);
+        if (
+          norm &&
+          !seen.has(norm) &&
+          !isInAnyRule(norm) &&
+          ((o.PeakCpuPercent || 0) >= 3 || (o.PeakRamMb || 0) >= 250)
+        ) {
+          seen.add(norm);
+          lastCulpritNames.push(norm);
+        }
+      }
+    }
+    const postGameNames = lastCulpritNames.slice(0, 5);
+    const allStutterNames = topStutterCulprits
+      .map((c) => normalizeProcName(c.name))
+      .filter((n) => n && !isInAnyRule(n));
+
     const lastBeforeAfterCardHtml = lastSession
       ? (() => {
           const baseCpu =
@@ -1280,6 +1373,16 @@
             lastSession.OnePercentLowFps != null
               ? `1% Low: ${Math.round(lastSession.OnePercentLowFps)} FPS`
               : "ETW FPS не активен";
+          const postActionHtml = postGameNames.length
+            ? `
+              <div class="post-game-action-bar">
+                <span style="font-size:12px; color:var(--text-secondary);">
+                  Замеченные в фоне: <span class="mono">${postGameNames.map((n) => `${esc(n)}.exe`).join(", ")}</span>
+                </span>
+                <button class="btn accent" id="btn-post-game-throttle">Ограничить топ-виновников навсегда</button>
+              </div>
+            `
+            : "";
           return `
             <div class="card">
               <div class="section-title">Последняя сессия: До / После — ${esc(lastSession.GameName)}</div>
@@ -1305,6 +1408,7 @@
                   <div class="ba-sub">Фризов / перехватов сети</div>
                 </div>
               </div>
+              ${postActionHtml}
             </div>
           `;
         })()
@@ -1354,7 +1458,14 @@
         topStutterCulprits.length
           ? `
         <div class="card">
-          <div class="section-title">Виновники фризов (Stutter Blame)</div>
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:10px;">
+            <div class="section-title">Виновники фризов (Stutter Blame)</div>
+            ${
+              allStutterNames.length
+                ? `<button class="btn-sm" id="btn-stutter-throttle-all">Ограничить всех (${allStutterNames.length})</button>`
+                : ""
+            }
+          </div>
           <div class="offenders-grid">
             ${topStutterCulprits
               .map(
@@ -1458,9 +1569,112 @@
         alwaysThrottleInGames(btn.getAttribute("data-always-throttle"));
       });
     });
+    document.getElementById("btn-post-game-throttle")?.addEventListener("click", async () => {
+      if (!postGameNames.length) return;
+      const res = await invokeCmd("add_rules_batch", {
+        processNames: postGameNames,
+        action: "Idle",
+        note: "Из итогов последней сессии",
+      });
+      if (res.config) b.config = res.config;
+      showToast(res.message);
+      renderCurrentTab();
+    });
+    document.getElementById("btn-stutter-throttle-all")?.addEventListener("click", async () => {
+      if (!allStutterNames.length) return;
+      const res = await invokeCmd("add_rules_batch", {
+        processNames: allStutterNames,
+        action: "Idle",
+        note: "Stutter Blame (все виновники)",
+      });
+      if (res.config) b.config = res.config;
+      showToast(res.message);
+      renderCurrentTab();
+    });
+  }
+
+  function renderDiagnosticsSubtab(ws) {
+    if (!state.diagnostics && !state.diagnosticsLoading) {
+      state.diagnosticsLoading = true;
+      invokeCmd("run_system_diagnostics")
+        .then((items) => {
+          state.diagnostics = items;
+          state.diagnosticsLoading = false;
+          if (state.tab === "settings" && state.settingsTab === "diagnostics") {
+            renderCurrentTab();
+          }
+        })
+        .catch(() => {
+          state.diagnosticsLoading = false;
+        });
+    }
+
+    const items = state.diagnostics || [];
+    const statusLabel = (st) =>
+      st === "ok" ? ["OK", "ok"] : st === "warn" ? ["Внимание", "s0"] : ["Инфо", "ram"];
+
+    ws.innerHTML = `
+      <div class="card" style="padding:10px 16px;">
+        <div class="scope-row">
+          <div style="display:flex; gap:8px; align-items:center;">
+            <button class="pill-switch" id="btn-set-tab-general">Настройки</button>
+            <button class="pill-switch active" id="btn-set-tab-diag">Диагностика ПК</button>
+            <span style="font-size:12px; color:var(--text-muted); margin-left:8px;">
+              Только чтение — параметры Windows не изменяются
+            </span>
+          </div>
+          <button class="btn-sm" id="btn-diag-rerun">${state.diagnosticsLoading ? "Проверка..." : "Проверить заново"}</button>
+        </div>
+      </div>
+      ${
+        state.diagnosticsLoading && !items.length
+          ? `<div class="empty-state">Чтение системных параметров Windows...</div>`
+          : `
+        <div class="diag-grid">
+          ${items
+            .map((item) => {
+              const [lbl, cls] = statusLabel(item.status);
+              return `
+                <div class="diag-card">
+                  <div class="diag-card-head">
+                    <span class="diag-title">${esc(item.title)}</span>
+                    <span class="tag ${cls}">${lbl}</span>
+                  </div>
+                  <div class="diag-val">${esc(item.current_value)}</div>
+                  <div class="diag-rec">${esc(item.recommendation)}</div>
+                </div>
+              `;
+            })
+            .join("")}
+        </div>
+      `
+      }
+    `;
+
+    document.getElementById("btn-set-tab-general").addEventListener("click", () => {
+      state.settingsTab = "general";
+      renderCurrentTab();
+    });
+    document.getElementById("btn-diag-rerun").addEventListener("click", async () => {
+      state.diagnosticsLoading = true;
+      renderCurrentTab();
+      try {
+        state.diagnostics = await invokeCmd("run_system_diagnostics");
+      } finally {
+        state.diagnosticsLoading = false;
+        if (state.tab === "settings" && state.settingsTab === "diagnostics") {
+          renderCurrentTab();
+        }
+      }
+    });
   }
 
   function renderSettings(ws) {
+    if (state.settingsTab === "diagnostics") {
+      renderDiagnosticsSubtab(ws);
+      return;
+    }
+
     const b = state.bootstrap;
     const cfg = b.config;
     const plans = b.power_plans || [];
@@ -1470,7 +1684,38 @@
     const chk = (key, label) =>
       `<label class="check-label"><input type="checkbox" data-cfg-bool="${key}" ${cfg[key] ? "checked" : ""} /><span>${esc(label)}</span></label>`;
 
+    const upd = state.updateCheck;
+    const updateBannerHtml = upd
+      ? upd.update_available
+        ? `
+          <div class="update-banner">
+            <div>
+              <strong>Доступна новая версия ${esc(upd.latest_version)}</strong>
+              <span style="color:var(--text-secondary); margin-left:6px;">(текущая: v${esc(upd.current_version)})</span>
+            </div>
+            <div style="display:flex; gap:8px;">
+              <button class="btn accent" id="btn-open-release">Открыть релиз на GitHub</button>
+            </div>
+          </div>
+        `
+        : `
+          <div class="update-banner" style="border-color:var(--border);">
+            <div>Установлена актуальная версия <span class="mono">v${esc(upd.current_version)}</span> (последняя: <span class="mono">${esc(upd.latest_version)}</span>)</div>
+          </div>
+        `
+      : "";
+
     ws.innerHTML = `
+      <div class="card" style="padding:10px 16px;">
+        <div class="scope-row">
+          <div style="display:flex; gap:8px; align-items:center;">
+            <button class="pill-switch active" id="btn-set-tab-general">Настройки</button>
+            <button class="pill-switch" id="btn-set-tab-diag">Диагностика ПК</button>
+          </div>
+          <span class="mono" style="color:var(--text-muted);">GameFocus v${esc(b.app_version || "1.0.0")}</span>
+        </div>
+      </div>
+
       <div class="settings-grid">
         <div class="settings-card">
           <div class="settings-card-title">Интерфейс, автозапуск и окна</div>
@@ -1489,6 +1734,10 @@
           ${chk("AutoUnloadUiInGame", "Автовыгрузка окна в трей через 20 с в игре (если не в фокусе)")}
           ${chk("LowRamWebviewMode", "Облегчённый WebView2 (без GPU-процесса, действует при новом открытии окна)")}
           ${chk("ShowNotifications", "Показывать уведомления о смене режима")}
+          <div class="setting-row">
+            ${chk("ShowHudToast", "Компактный HUD-тост в игре (без перехвата фокуса)")}
+            <button class="btn-sm" id="btn-test-hud">Тест HUD</button>
+          </div>
           ${chk("EnableDoNotDisturbInGame", "Включать «Не беспокоить» во время игры")}
           <div style="font-size:11.5px; color:var(--text-muted);">
             Права: ${b.is_elevated ? "Администратор (полный доступ)" : "Пользователь"} · Планировщик: ${b.startup_synced ? "ОК" : "требует прав"}
@@ -1540,7 +1789,7 @@
         </div>
 
         <div class="settings-card">
-          <div class="settings-card-title">Процессор и память (CPU / RAM)</div>
+          <div class="settings-card-title">Процессор и память (CPU / RAM / VRAM)</div>
           <div class="setting-row">
             <span>Топология CPU</span>
             <span class="mono" style="color:var(--text-secondary);">${esc(topo.topology_summary || "авто")}</span>
@@ -1566,6 +1815,17 @@
           </div>
           ${chk("SmartTrimOnGameStart", "Очищать RAM сразу при входе в игру (вкл. замороженные)")}
           ${chk("WorkToGameFreezeEnabled", "Work-to-Game Freeze: замораживать дерево процессов (браузеры, IDE, дочерние воркеры) + SmartTrim (Alt+Tab < 50 мс)")}
+          <div class="setting-row">
+            ${chk("FreezeHighVramBackgroundInGame", "Замораживать фон с высоким VRAM от (Alt+Tab < 50 мс)")}
+            <select class="select-box" data-cfg-num="VramFreezeThresholdMb">
+              ${[100, 150, 250, 400]
+                .map(
+                  (v) =>
+                    `<option value="${v}" ${cfg.VramFreezeThresholdMb === v ? "selected" : ""}>${v} МБ</option>`
+                )
+                .join("")}
+            </select>
+          </div>
           <div class="setting-row">
             <label class="check-label"><input type="checkbox" data-cfg-bool="PurgeStandbyMemoryEnabled" ${cfg.PurgeStandbyMemoryEnabled ? "checked" : ""} /><span>Standby RAM (Low-Priority + объединение) ниже</span></label>
             <div style="display:flex; gap:6px; align-items:center;">
@@ -1604,10 +1864,12 @@
         </div>
 
         <div class="settings-card">
-          <div class="settings-card-title">Система, сеть и торрент-клиент</div>
+          <div class="settings-card-title">Система, экран, ноутбук и сеть</div>
+          ${chk("PauseLiveWallpapersInGame", "Ставить живые обои на паузу (Wallpaper Engine / Lively)")}
+          ${chk("MaximizeDisplayRefreshRateInGame", "Максимум герцовки основного монитора в игре (с откатом)")}
+          ${chk("DisableSecondaryMonitorsInGame", "Отключать доп. мониторы в игре (только основной, с откатом)")}
           ${chk("HighTimerResolutionInGame", "Высокое разрешение системного таймера (0.5 ms)")}
           ${chk("PreferHighPerfGpuForGames", "Предпочитать dGPU для найденных игр")}
-          ${chk("UseRelaxedProfileOnBattery", "Мягкий профиль при работе от батареи")}
           <div class="setting-row">
             ${chk("SwitchPowerPlanInGame", "Схема питания в игре")}
             <select class="select-box" id="cfg-power-plan" style="max-width:215px;">
@@ -1617,6 +1879,27 @@
                     `<option value="${esc(p.guid_string)}" ${(cfg.GamePowerPlanGuid || "").toLowerCase() === p.guid_string.toLowerCase() ? "selected" : ""}>${esc(p.name)}</option>`
                 )
                 .join("")}
+            </select>
+          </div>
+          ${chk("UseRelaxedProfileOnBattery", "Мягкий профиль для ноутбука при питании от батареи")}
+          ${chk("BatteryDisableHighTimer", "Отключать 0.5 мс таймер при работе от батареи")}
+          <div class="setting-row">
+            ${chk("BatteryAutoSwitchPowerPlan", "Схема от батареи")}
+            <select class="select-box" id="cfg-battery-plan" style="max-width:215px;">
+              ${plans
+                .map(
+                  (p) =>
+                    `<option value="${esc(p.guid_string)}" ${(cfg.BatteryPowerPlanGuid || "").toLowerCase() === p.guid_string.toLowerCase() ? "selected" : ""}>${esc(p.name)}</option>`
+                )
+                .join("")}
+            </select>
+          </div>
+          <div class="setting-row">
+            <span>Действие для фона от батареи</span>
+            <select class="select-box" data-cfg-val="BatteryDefaultAction">
+              <option value="EcoQoSOnly" ${cfg.BatteryDefaultAction === "EcoQoSOnly" ? "selected" : ""}>Только EcoQoS</option>
+              <option value="BelowNormal" ${cfg.BatteryDefaultAction === "BelowNormal" ? "selected" : ""}>Ниже обычного + EcoQoS</option>
+              <option value="Idle" ${cfg.BatteryDefaultAction === "Idle" ? "selected" : ""}>Низкий (Idle) + EcoQoS</option>
             </select>
           </div>
           ${chk("PauseWindowsUpdateInGame", "Приостанавливать Windows Update и Delivery Optimization")}
@@ -1658,6 +1941,23 @@
           </div>
           ${chk("StutterBlameEnabled", "Live Stutter Blame Engine (ETW-детектор виновников фризов)")}
           <div class="setting-row">
+            ${chk("StutterBlameAutoThrottle", "Авто-реакция на рецидивистов")}
+            <div style="display:flex; gap:6px;">
+              <select class="select-box" data-cfg-num="StutterBlameAutoThreshold">
+                ${[2, 3, 5]
+                  .map(
+                    (v) =>
+                      `<option value="${v}" ${cfg.StutterBlameAutoThreshold === v ? "selected" : ""}>${v} фриза/60с</option>`
+                  )
+                  .join("")}
+              </select>
+              <select class="select-box" data-cfg-val="StutterBlameAutoAction">
+                <option value="Idle" ${cfg.StutterBlameAutoAction === "Idle" ? "selected" : ""}>Idle</option>
+                <option value="Suspend" ${cfg.StutterBlameAutoAction === "Suspend" ? "selected" : ""}>Заморозить</option>
+              </select>
+            </div>
+          </div>
+          <div class="setting-row">
             ${chk("TorrentControlEnabled", "Ограничивать торрент-клиент")}
             <div style="display:flex; gap:6px;">
               <select class="select-box" data-cfg-val="TorrentClientType">
@@ -1684,12 +1984,21 @@
           <div style="display:flex; gap:8px; flex-wrap:wrap;">
             <button class="btn" id="btn-cfg-export">Экспорт настроек...</button>
             <button class="btn" id="btn-cfg-import">Импорт настроек...</button>
+            <button class="btn" id="btn-prof-export">Экспорт профилей...</button>
+            <button class="btn" id="btn-prof-import">Импорт профилей...</button>
             <button class="btn" id="btn-cfg-folder">Открыть папку конфига</button>
+            <button class="btn" id="btn-check-updates">${state.updateChecking ? "Проверка..." : "Проверить обновления"}</button>
           </div>
           <button class="btn-danger" id="btn-cfg-reset">Сбросить настройки по умолчанию</button>
         </div>
+        ${updateBannerHtml}
       </div>
     `;
+
+    document.getElementById("btn-set-tab-diag").addEventListener("click", () => {
+      state.settingsTab = "diagnostics";
+      renderCurrentTab();
+    });
 
     const saveConfig = async (reEvaluate = true) => {
       const payload = await invokeCmd("update_config", { config: cfg, reEvaluate });
@@ -1722,6 +2031,10 @@
       cfg.GamePowerPlanGuid = e.target.value;
       saveConfig(true);
     });
+    document.getElementById("cfg-battery-plan").addEventListener("change", (e) => {
+      cfg.BatteryPowerPlanGuid = e.target.value;
+      saveConfig(true);
+    });
     document.getElementById("cfg-torrent-url").addEventListener("change", (e) => {
       cfg.TorrentWebUiUrl = e.target.value.trim();
       saveConfig(false);
@@ -1735,6 +2048,10 @@
       saveConfig(false);
     });
 
+    document.getElementById("btn-test-hud").addEventListener("click", async () => {
+      const res = await invokeCmd("test_hud_toast");
+      showToast(res.message);
+    });
     document.getElementById("btn-purge-standby").addEventListener("click", async () => {
       const res = await invokeCmd("purge_standby_now");
       showToast(res.message);
@@ -1780,8 +2097,38 @@
       }
       if (res.message) showToast(res.message);
     });
+    document.getElementById("btn-prof-export").addEventListener("click", async () => {
+      const res = await invokeCmd("export_profiles_dialog");
+      if (res.message) showToast(res.message);
+    });
+    document.getElementById("btn-prof-import").addEventListener("click", async () => {
+      const res = await invokeCmd("import_profiles_dialog");
+      if (res.config) {
+        b.config = res.config;
+        renderCurrentTab();
+      }
+      if (res.message) showToast(res.message);
+    });
     document.getElementById("btn-cfg-folder").addEventListener("click", () => {
       invokeCmd("open_config_folder");
+    });
+    document.getElementById("btn-check-updates").addEventListener("click", async () => {
+      if (state.updateChecking) return;
+      state.updateChecking = true;
+      renderCurrentTab();
+      try {
+        state.updateCheck = await invokeCmd("check_for_updates");
+      } catch (err) {
+        showToast(err?.message || String(err));
+      } finally {
+        state.updateChecking = false;
+        if (state.tab === "settings") renderCurrentTab();
+      }
+    });
+    document.getElementById("btn-open-release")?.addEventListener("click", async () => {
+      if (state.updateCheck?.release_url) {
+        await invokeCmd("open_release_url", { url: state.updateCheck.release_url });
+      }
     });
     document.getElementById("btn-cfg-reset").addEventListener("click", async () => {
       state.bootstrap = await invokeCmd("reset_defaults");
@@ -1835,7 +2182,10 @@
       ov.WorkToGameFreeze != null ||
       ov.PauseBackgroundUpdaters != null ||
       ov.PingSpikeGuard != null ||
-      ov.StutterBlame != null
+      ov.StutterBlame != null ||
+      ov.PauseLiveWallpapers != null ||
+      ov.StutterBlameAutoThrottle != null ||
+      ov.FreezeHighVramBackground != null
     );
   }
 
@@ -1986,6 +2336,18 @@
         <div class="profile-row">
           <span>Live Stutter Blame Engine (ETW)</span>
           ${triSelectHtml("pm-stutter-blame", ov.StutterBlame, cfg.StutterBlameEnabled)}
+        </div>
+        <div class="profile-row">
+          <span>Авто-реакция Stutter Blame</span>
+          ${triSelectHtml("pm-stutter-auto", ov.StutterBlameAutoThrottle, cfg.StutterBlameAutoThrottle)}
+        </div>
+        <div class="profile-row">
+          <span>Пауза живых обоев в игре</span>
+          ${triSelectHtml("pm-wallpapers", ov.PauseLiveWallpapers, cfg.PauseLiveWallpapersInGame)}
+        </div>
+        <div class="profile-row">
+          <span>Заморозка фона с высоким VRAM</span>
+          ${triSelectHtml("pm-vram-freeze", ov.FreezeHighVramBackground, cfg.FreezeHighVramBackgroundInGame)}
         </div>
       </div>
     `;
@@ -2177,6 +2539,9 @@
         PauseBackgroundUpdaters: readTriSelect("pm-updaters"),
         PingSpikeGuard: readTriSelect("pm-ping-guard"),
         StutterBlame: readTriSelect("pm-stutter-blame"),
+        PauseLiveWallpapers: readTriSelect("pm-wallpapers"),
+        StutterBlameAutoThrottle: readTriSelect("pm-stutter-auto"),
+        FreezeHighVramBackground: readTriSelect("pm-vram-freeze"),
       };
       state.bootstrap.config = await invokeCmd("set_game_profile_override", {
         id: gid,

@@ -23,6 +23,7 @@ use gamefocus_core::services::cpu_topology::{
     classify_topology, parse_l3_cache_domains, parse_system_cpu_set_information, CpuTopologyInfo,
     CpuTopologyKind, CpuTopologyService,
 };
+use gamefocus_core::services::diagnostics::SystemDiagnosticsService;
 use gamefocus_core::services::discord_games::{
     parse_raw_discord_json, DiscordGameDatabase, DiscordGamesService,
 };
@@ -32,6 +33,7 @@ use gamefocus_core::services::etw_telemetry::{
     FrameTimeAnalyzer, StutterSuspectInput,
 };
 use gamefocus_core::services::foreground_hook::ForegroundHookService;
+use gamefocus_core::services::gpu_monitor::parse_pdh_pid;
 use gamefocus_core::services::gpu_preference::GpuPreferenceService;
 use gamefocus_core::services::monitor::{GameMonitorService, MonitorDependencies};
 use gamefocus_core::services::network_qos::NetworkQoSService;
@@ -50,6 +52,10 @@ use gamefocus_core::services::session_stats::SessionStatsService;
 use gamefocus_core::services::startup::StartupService;
 use gamefocus_core::services::timer_resolution::TimerResolutionService;
 use gamefocus_core::services::torrent::TorrentControlService;
+use gamefocus_core::services::updater::{compare_semver, parse_github_release_json};
+use gamefocus_core::services::wallpaper_display::{
+    find_wallpaper_cli_targets, select_max_refresh_rate, DisplayModeCandidate,
+};
 use windows_sys::Win32::System::Registry::HKEY_CURRENT_USER;
 use windows_sys::Win32::System::Threading::OpenProcess;
 
@@ -2925,4 +2931,297 @@ fn test_work_to_game_freeze_process_tree_and_instant_alt_tab_unfreeze() {
     assert!(mock.suspended.lock().unwrap().contains(&9101));
     assert!(mock.suspended.lock().unwrap().contains(&9102));
     assert!(mock.suspended.lock().unwrap().contains(&9103));
+}
+
+#[test]
+fn test_wallpaper_cli_target_detection_and_refresh_rate_selection() {
+    let running = vec![
+        RunningProcessSnapshot {
+            pid: 101,
+            process_name: "wallpaper64".into(),
+            executable_path: Some(r"D:\Steam\wallpaper_engine\wallpaper64.exe".into()),
+            ..Default::default()
+        },
+        RunningProcessSnapshot {
+            pid: 102,
+            process_name: "lively".into(),
+            executable_path: Some(r"C:\Apps\Lively\Lively.exe".into()),
+            ..Default::default()
+        },
+    ];
+    let targets = find_wallpaper_cli_targets(&running);
+    assert_eq!(
+        targets.wallpaper_engine_exe.as_deref(),
+        Some(r"D:\Steam\wallpaper_engine\wallpaper64.exe")
+    );
+    assert!(targets
+        .lively_exe
+        .as_deref()
+        .is_some_and(|p| p.ends_with("Lively.exe") || p.ends_with("Livelycu.exe")));
+
+    let current = DisplayModeCandidate {
+        width: 1920,
+        height: 1080,
+        bits_per_pel: 32,
+        frequency_hz: 60,
+    };
+    let modes = vec![
+        DisplayModeCandidate {
+            width: 1920,
+            height: 1080,
+            bits_per_pel: 32,
+            frequency_hz: 144,
+        },
+        DisplayModeCandidate {
+            width: 1920,
+            height: 1080,
+            bits_per_pel: 32,
+            frequency_hz: 240,
+        },
+        DisplayModeCandidate {
+            width: 2560,
+            height: 1440,
+            bits_per_pel: 32,
+            frequency_hz: 360,
+        },
+    ];
+    assert_eq!(select_max_refresh_rate(current, &modes), Some(240));
+    assert_eq!(
+        select_max_refresh_rate(
+            DisplayModeCandidate {
+                frequency_hz: 240,
+                ..current
+            },
+            &modes
+        ),
+        None
+    );
+}
+
+#[test]
+fn test_profiles_bundle_export_import_preserves_personal_settings() {
+    let dir = std::env::temp_dir().join(format!("gf_prof_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let svc = ConfigService::new(Some(dir.clone()));
+
+    let mut source_cfg = AppConfig::create_default();
+    source_cfg.rules.push(AppRule::new("myproc", ThrottleAction::Idle, "Rule note"));
+    source_cfg
+        .game_profiles
+        .insert("steam:730".into(), GameProfileMode::Competitive);
+    source_cfg.torrent_username = "secret_user".into();
+
+    let bundle_path = dir.join("profiles.json");
+    svc.export_profiles_to(&bundle_path, &source_cfg).unwrap();
+
+    let mut local_cfg = AppConfig::create_default();
+    local_cfg.torrent_username = "keep_my_local_login".into();
+    local_cfg.show_hud_toast = false;
+
+    let imported = svc.import_profiles_from(&bundle_path, &local_cfg).unwrap();
+    assert_eq!(imported.torrent_username, "keep_my_local_login");
+    assert!(!imported.show_hud_toast);
+    assert_eq!(
+        imported.game_profiles.get("steam:730").copied(),
+        Some(GameProfileMode::Competitive)
+    );
+    assert!(imported.rules.iter().any(|r| r.process_name == "myproc"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_updater_semver_and_github_release_parsing() {
+    assert_eq!(
+        compare_semver("1.0.5", "v1.1.0"),
+        std::cmp::Ordering::Less
+    );
+    assert_eq!(
+        compare_semver("1.1.0", "v1.1.0"),
+        std::cmp::Ordering::Equal
+    );
+    assert_eq!(
+        compare_semver("1.2.0", "v1.1.9"),
+        std::cmp::Ordering::Greater
+    );
+
+    let json = br#"{
+        "tag_name": "v1.2.0",
+        "name": "GameFocus v1.2.0",
+        "published_at": "2026-12-12T20:00:00Z",
+        "html_url": "https://github.com/kabrik-gg/GameFocus/releases/tag/v1.2.0",
+        "assets": [
+            {
+                "name": "GameFocus_Setup_1.2.0.exe",
+                "browser_download_url": "https://github.com/kabrik-gg/GameFocus/releases/download/v1.2.0/GameFocus_Setup_1.2.0.exe"
+            }
+        ]
+    }"#;
+    let parsed = parse_github_release_json(json, "1.0.0").unwrap();
+    assert!(parsed.update_available);
+    assert_eq!(parsed.latest_version, "v1.2.0");
+    assert!(parsed.installer_url.is_some());
+}
+
+#[test]
+fn test_battery_profile_disables_high_timer_and_switches_power_plan() {
+    let mut cfg = AppConfig::create_default();
+    cfg.high_timer_resolution_in_game = true;
+    cfg.switch_power_plan_in_game = true;
+    cfg.game_power_plan_guid = Some("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c".into());
+    cfg.use_relaxed_profile_on_battery = true;
+    cfg.battery_disable_high_timer = true;
+    cfg.battery_auto_switch_power_plan = true;
+    cfg.battery_power_plan_guid = Some("381b4222-f694-41f0-9685-ff5bb260df2e".into());
+    cfg.battery_default_action = ThrottleAction::EcoQoSOnly;
+
+    let ac = GameMonitorService::resolve_effective_settings(&[], false, &cfg);
+    assert!(ac.high_timer_resolution);
+    assert_eq!(
+        ac.power_plan_guid.as_deref(),
+        Some("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c")
+    );
+    assert_eq!(ac.override_default_action, None);
+
+    let bat = GameMonitorService::resolve_effective_settings(&[], true, &cfg);
+    assert_eq!(bat.profile_mode, GameProfileMode::Relaxed);
+    assert!(!bat.high_timer_resolution);
+    assert!(bat.switch_power_plan);
+    assert_eq!(
+        bat.power_plan_guid.as_deref(),
+        Some("381b4222-f694-41f0-9685-ff5bb260df2e")
+    );
+    assert_eq!(bat.override_default_action, Some(ThrottleAction::EcoQoSOnly));
+}
+
+#[test]
+fn test_stutter_blame_auto_escalates_repeat_offender() {
+    let mock = Arc::new(MockProcessController::new());
+    let etw_state = Arc::new(Mutex::new(MockEtwState::default()));
+    let now = chrono::Utc::now();
+    let clock = Arc::new(Mutex::new(now));
+    let clock_clone = Arc::clone(&clock);
+    let clock_fn: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync> =
+        Arc::new(move || *clock_clone.lock().unwrap());
+
+    let mut cfg = AppConfig::create_default();
+    cfg.default_action = ThrottleAction::BelowNormal;
+    cfg.stutter_blame_enabled = true;
+    cfg.stutter_blame_auto_throttle = true;
+    cfg.stutter_blame_auto_threshold = 2;
+    cfg.stutter_blame_auto_action = ThrottleAction::Idle;
+
+    let games = vec![GameEntry {
+        id: "manual:stuttergame".into(),
+        name: "StutterGame".into(),
+        source: GameSource::Manual,
+        install_directory: Some(r"D:\Games\StutterGame".into()),
+        executable_names: vec!["stuttergame".into()],
+        executable_path: Some(r"D:\Games\StutterGame\stuttergame.exe".into()),
+        is_manual: true,
+        is_enabled: true,
+    }];
+
+    let deps = MonitorDependencies {
+        etw_telemetry: Some(Box::new(MockEtwTelemetryBackend {
+            state: Arc::clone(&etw_state),
+        })),
+        ..Default::default()
+    };
+
+    let monitor = GameMonitorService::new(
+        Arc::clone(&mock) as Arc<dyn ProcessController>,
+        cfg,
+        games,
+        Some(clock_fn),
+        deps,
+    );
+
+    *mock.processes.lock().unwrap() = vec![
+        RunningProcessSnapshot {
+            pid: 5100,
+            process_name: "stuttergame".into(),
+            executable_path: Some(r"D:\Games\StutterGame\stuttergame.exe".into()),
+            session_id: 1,
+            has_visible_window: true,
+            ..Default::default()
+        },
+        RunningProcessSnapshot {
+            pid: 5200,
+            process_name: "heavy_bg".into(),
+            session_id: 1,
+            cpu_total_time_ms: 100.0,
+            disk_io_bytes: 1_000_000,
+            page_fault_count: 100,
+            ..Default::default()
+        },
+    ];
+
+    // Tick 1: enters game mode, heavy_bg throttled with BelowNormal
+    let s1 = monitor.run_single_tick();
+    assert!(s1.is_game_mode_active);
+    assert_eq!(
+        mock.throttled.lock().unwrap().get(&5200).copied(),
+        Some(ThrottleAction::BelowNormal)
+    );
+
+    // Tick 2 (+2s): spike #1 caused by heavy_bg disk I/O -> below threshold 2, stays BelowNormal
+    *clock.lock().unwrap() += chrono::Duration::seconds(2);
+    if let Some(p) = mock.processes.lock().unwrap().iter_mut().find(|p| p.pid == 5200) {
+        p.cpu_total_time_ms = 2500.0;
+        p.disk_io_bytes = 95_000_000;
+        p.page_fault_count = 6000;
+    }
+    etw_state.lock().unwrap().next_delta = EtwTickDelta {
+        stutter_spikes_ms: vec![78.0],
+        ..Default::default()
+    };
+    let s2 = monitor.run_single_tick();
+    assert_eq!(s2.stutter_guard_active_count, 0);
+
+    // Tick 3 (+4s): spike #2 caused by heavy_bg -> threshold reached, auto-escalates to Idle!
+    *clock.lock().unwrap() += chrono::Duration::seconds(2);
+    if let Some(p) = mock.processes.lock().unwrap().iter_mut().find(|p| p.pid == 5200) {
+        p.cpu_total_time_ms = 5500.0;
+        p.disk_io_bytes = 210_000_000;
+        p.page_fault_count = 14000;
+    }
+    etw_state.lock().unwrap().next_delta = EtwTickDelta {
+        stutter_spikes_ms: vec![92.0],
+        ..Default::default()
+    };
+    let s3 = monitor.run_single_tick();
+    assert_eq!(s3.stutter_guard_active_count, 1);
+    assert_eq!(
+        mock.throttled.lock().unwrap().get(&5200).copied(),
+        Some(ThrottleAction::Idle)
+    );
+    assert!(s3.recent_stutters.first().is_some_and(|e| e.auto_escalated));
+}
+
+#[test]
+fn test_pdh_pid_parser_and_gpu_monitor_safety() {
+    assert_eq!(
+        parse_pdh_pid("pid_18132_luid_0x00000000_0x0000e7a9_phys_0_eng_0_engtype_3d"),
+        Some(18132)
+    );
+    assert_eq!(
+        parse_pdh_pid("PID_404_luid_0x00000000_phys_0"),
+        Some(404)
+    );
+    assert_eq!(parse_pdh_pid("invalid_instance"), None);
+
+    let mut gpu = gamefocus_core::services::gpu_monitor::GpuMonitorService::new();
+    let _map = gpu.sample();
+}
+
+#[test]
+fn test_system_diagnostics_returns_core_checks() {
+    let pps = PowerPlanService;
+    let items = SystemDiagnosticsService.run_all(&pps);
+    assert!(items.len() >= 7);
+    assert!(items.iter().any(|i| i.id == "game_mode"));
+    assert!(items.iter().any(|i| i.id == "hags"));
+    assert!(items.iter().any(|i| i.id == "timer_resolution"));
+    assert!(items.iter().any(|i| i.id == "usb_pcie_pm"));
 }

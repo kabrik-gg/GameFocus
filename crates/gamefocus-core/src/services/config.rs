@@ -2,7 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::models::{AppConfig, AppRule, GameProfileMode, GameProfileOverride};
+use crate::models::{
+    AppConfig, AppRule, GameProfileMode, GameProfileOverride, ProfilesBundle, ThrottleAction,
+};
 
 #[derive(Debug, Clone)]
 pub struct ConfigService {
@@ -72,6 +74,43 @@ impl ConfigService {
         Ok(loaded)
     }
 
+    pub fn export_profiles_to(&self, file_path: &Path, config: &AppConfig) -> Result<(), String> {
+        let mut normalized = config.clone();
+        Self::normalize(&mut normalized);
+        let bundle = ProfilesBundle {
+            format_version: 1,
+            rules: normalized.rules,
+            game_profiles: normalized.game_profiles,
+            game_profile_overrides: normalized.game_profile_overrides,
+            per_game_rules: normalized.per_game_rules,
+        };
+        if let Some(dir) = file_path.parent() {
+            if !dir.as_os_str().is_empty() {
+                fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            }
+        }
+        let json = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
+        fs::write(file_path, json).map_err(|e| e.to_string())
+    }
+
+    pub fn import_profiles_from(
+        &self,
+        file_path: &Path,
+        current: &AppConfig,
+    ) -> Result<AppConfig, String> {
+        let json = fs::read_to_string(file_path).map_err(|e| e.to_string())?;
+        let bundle: ProfilesBundle = serde_json::from_str(&json)
+            .map_err(|_| "Файл профилей пуст или имеет неверный формат.".to_string())?;
+        let mut updated = current.clone();
+        updated.rules = bundle.rules;
+        updated.game_profiles = bundle.game_profiles;
+        updated.game_profile_overrides = bundle.game_profile_overrides;
+        updated.per_game_rules = bundle.per_game_rules;
+        Self::normalize(&mut updated);
+        self.save(&updated)?;
+        Ok(updated)
+    }
+
     pub fn normalize(config: &mut AppConfig) {
         config.poll_interval_ms = config.poll_interval_ms.clamp(500, 30000);
         config.restore_delay_seconds = config.restore_delay_seconds.clamp(0, 120);
@@ -84,6 +123,14 @@ impl ConfigService {
         config.network_throttle_limit_kbps = config.network_throttle_limit_kbps.clamp(64, 100000);
         config.ping_spike_threshold_kbps = config.ping_spike_threshold_kbps.clamp(128, 51200);
         config.ping_spike_trigger_seconds = config.ping_spike_trigger_seconds.clamp(1, 15);
+        config.stutter_blame_auto_threshold = config.stutter_blame_auto_threshold.clamp(2, 10);
+        config.vram_freeze_threshold_mb = config.vram_freeze_threshold_mb.clamp(50, 4096);
+        if config.stutter_blame_auto_action == ThrottleAction::Ignore {
+            config.stutter_blame_auto_action = ThrottleAction::Idle;
+        }
+        if config.battery_default_action == ThrottleAction::Suspend {
+            config.battery_default_action = ThrottleAction::EcoQoSOnly;
+        }
 
         if config.global_hotkey_preset.trim().is_empty() {
             config.global_hotkey_preset = "Ctrl+Alt+G".to_string();

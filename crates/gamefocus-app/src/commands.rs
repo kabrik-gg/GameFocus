@@ -9,11 +9,16 @@ use gamefocus_core::models::{
 };
 use gamefocus_core::native::win32::CREATE_NO_WINDOW;
 use gamefocus_core::services::config::ConfigService;
+use gamefocus_core::services::diagnostics::{DiagnosticCheckItem, SystemDiagnosticsService};
 use gamefocus_core::services::discord_games::DiscordDatabaseStats;
+use gamefocus_core::services::power_plan::PowerPlanService;
 use gamefocus_core::services::process_controller::RunningProcessSnapshot;
 use gamefocus_core::services::protected::ProtectedProcesses;
 use gamefocus_core::services::rules::{RulePresetKind, RulesEngine};
 use gamefocus_core::services::torrent::TorrentControlService;
+use gamefocus_core::services::updater::{
+    check_latest_release, UpdateCheckResult, ALLOWED_RELEASE_URL_PREFIX,
+};
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 
@@ -778,4 +783,172 @@ pub fn request_window_minimize(app: AppHandle, state: State<'_, AppState>) {
 #[tauri::command]
 pub fn request_app_exit(app: AppHandle) {
     shutdown_application_cleanly(&app);
+}
+
+#[tauri::command]
+pub fn check_for_updates() -> Result<UpdateCheckResult, String> {
+    check_latest_release(env!("CARGO_PKG_VERSION"))
+}
+
+#[tauri::command]
+pub fn open_release_url(url: String) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let trimmed = url.trim();
+    if !trimmed.starts_with(ALLOWED_RELEASE_URL_PREFIX)
+        || trimmed.contains(['"', '&', '|', '<', '>', ';', '\r', '\n'])
+    {
+        return Err("Недопустимая ссылка релиза".to_string());
+    }
+    Command::new("cmd.exe")
+        .args(["/C", "start", "", trimmed])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("Не удалось открыть браузер: {}", e))?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn export_profiles_dialog(state: State<'_, AppState>) -> Result<ActionFeedback, String> {
+    let picked = rfd::FileDialog::new()
+        .add_filter("JSON профили GameFocus", &["json"])
+        .set_file_name("gamefocus-profiles.json")
+        .set_title("Экспорт профилей и правил GameFocus")
+        .save_file();
+    let Some(path) = picked else {
+        return Ok(ActionFeedback {
+            ok: false,
+            message: String::new(),
+            config: None,
+            discord_stats: None,
+        });
+    };
+    let cfg = state.inner.lock().unwrap().config.clone();
+    state.config_service.export_profiles_to(&path, &cfg)?;
+    Ok(ActionFeedback {
+        ok: true,
+        message: format!("Профили экспортированы: {}", path.display()),
+        config: None,
+        discord_stats: None,
+    })
+}
+
+#[tauri::command]
+pub fn import_profiles_dialog(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ActionFeedback, String> {
+    let picked = rfd::FileDialog::new()
+        .add_filter("JSON профили GameFocus", &["json"])
+        .set_title("Импорт профилей и правил GameFocus")
+        .pick_file();
+    let Some(path) = picked else {
+        return Ok(ActionFeedback {
+            ok: false,
+            message: String::new(),
+            config: None,
+            discord_stats: None,
+        });
+    };
+    let current = state.inner.lock().unwrap().config.clone();
+    let loaded = state.config_service.import_profiles_from(&path, &current)?;
+    let (saved, _, _, _) = persist_and_apply_config(&app, &state, loaded, true)?;
+    Ok(ActionFeedback {
+        ok: true,
+        message: "Профили и правила успешно импортированы".to_string(),
+        config: Some(saved),
+        discord_stats: None,
+    })
+}
+
+#[tauri::command]
+pub fn test_hud_toast(state: State<'_, AppState>) -> ActionFeedback {
+    let snap = state.inner.lock().unwrap().latest_snapshot.clone();
+    let avail = snap.available_physical_memory_mb;
+    let ram_text = if avail >= 1024 {
+        format!("{:.1} ГБ", (avail as f64) / 1024.0)
+    } else {
+        format!("{} МБ", avail)
+    };
+    let active_name = snap
+        .active_games
+        .first()
+        .map(|g| g.name.clone())
+        .unwrap_or_else(|| "Тестовый HUD".to_string());
+    state.hud_toast.show(
+        &format!("GameFocus · {}", active_name),
+        &format!(
+            "Ограничено: {} · Свободно: {} ОЗУ (без перехвата фокуса)",
+            snap.throttled_processes.len(),
+            ram_text
+        ),
+        true,
+    );
+    ActionFeedback {
+        ok: true,
+        message: "HUD-тост показан в правом верхнем углу".to_string(),
+        config: None,
+        discord_stats: None,
+    }
+}
+
+#[tauri::command]
+pub fn run_system_diagnostics() -> Vec<DiagnosticCheckItem> {
+    let pps = PowerPlanService;
+    SystemDiagnosticsService.run_all(&pps)
+}
+
+#[tauri::command]
+pub fn add_rules_batch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    process_names: Vec<String>,
+    action: ThrottleAction,
+    note: String,
+) -> Result<ActionFeedback, String> {
+    let mut cfg = state.inner.lock().unwrap().config.clone();
+    let mut added = 0usize;
+    let note_clean = if note.trim().is_empty() {
+        "Из итогов сессии".to_string()
+    } else {
+        note.trim().to_string()
+    };
+
+    for raw in process_names {
+        let norm = AppRule::normalize_process_name(Some(&raw));
+        if norm.is_empty() || ProtectedProcesses::is_hard_protected(&norm) {
+            continue;
+        }
+        if let Some(existing) = cfg
+            .rules
+            .iter_mut()
+            .find(|r| AppRule::normalize_process_name(Some(&r.process_name)) == norm)
+        {
+            if existing.action != ThrottleAction::Ignore && existing.action != action {
+                existing.action = action;
+                existing.note = note_clean.clone();
+                added += 1;
+            }
+        } else {
+            cfg.rules.push(AppRule::new(&norm, action, &note_clean));
+            added += 1;
+        }
+    }
+
+    let (saved, _, _, _) = persist_and_apply_config(&app, &state, cfg, true)?;
+    let msg = if added > 0 {
+        state.monitor.log_external_message(&format!(
+            "Добавлено правил по итогам сессии: {}",
+            added
+        ));
+        format!("Ограничено навсегда: {} проц.", added)
+    } else {
+        "Все выбранные процессы уже добавлены в правила или защищены".to_string()
+    };
+
+    Ok(ActionFeedback {
+        ok: true,
+        message: msg,
+        config: Some(saved),
+        discord_stats: None,
+    })
 }

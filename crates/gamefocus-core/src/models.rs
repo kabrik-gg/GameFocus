@@ -44,6 +44,9 @@ pub struct GameProfileOverride {
     pub pause_background_updaters: Option<bool>,
     pub ping_spike_guard: Option<bool>,
     pub stutter_blame: Option<bool>,
+    pub pause_live_wallpapers: Option<bool>,
+    pub stutter_blame_auto_throttle: Option<bool>,
+    pub freeze_high_vram_background: Option<bool>,
 }
 
 impl GameProfileOverride {
@@ -70,6 +73,9 @@ impl GameProfileOverride {
             || self.pause_background_updaters.is_some()
             || self.ping_spike_guard.is_some()
             || self.stutter_blame.is_some()
+            || self.pause_live_wallpapers.is_some()
+            || self.stutter_blame_auto_throttle.is_some()
+            || self.freeze_high_vram_background.is_some()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -283,6 +289,15 @@ pub struct AppConfig {
     pub prefer_high_perf_gpu_for_games: bool,
     pub high_timer_resolution_in_game: bool,
     pub use_relaxed_profile_on_battery: bool,
+    pub battery_auto_switch_power_plan: bool,
+    pub battery_power_plan_guid: Option<String>,
+    pub battery_disable_high_timer: bool,
+    pub battery_default_action: ThrottleAction,
+    pub pause_live_wallpapers_in_game: bool,
+    pub maximize_display_refresh_rate_in_game: bool,
+    pub disable_secondary_monitors_in_game: bool,
+    pub freeze_high_vram_background_in_game: bool,
+    pub vram_freeze_threshold_mb: u32,
 
     pub pro_balance_enabled: bool,
     pub pro_balance_cpu_threshold_percent: i32,
@@ -290,6 +305,7 @@ pub struct AppConfig {
     pub global_hotkey_enabled: bool,
     pub global_hotkey_preset: String,
     pub show_notifications: bool,
+    pub show_hud_toast: bool,
     pub enable_do_not_disturb_in_game: bool,
 
     pub torrent_control_enabled: bool,
@@ -312,6 +328,9 @@ pub struct AppConfig {
     pub ping_spike_threshold_kbps: u32,
     pub ping_spike_trigger_seconds: u32,
     pub stutter_blame_enabled: bool,
+    pub stutter_blame_auto_throttle: bool,
+    pub stutter_blame_auto_threshold: u32,
+    pub stutter_blame_auto_action: ThrottleAction,
 
     pub rules: Vec<AppRule>,
     pub manual_games: Vec<GameEntry>,
@@ -360,12 +379,22 @@ impl Default for AppConfig {
             prefer_high_perf_gpu_for_games: false,
             high_timer_resolution_in_game: true,
             use_relaxed_profile_on_battery: true,
+            battery_auto_switch_power_plan: false,
+            battery_power_plan_guid: Some("381b4222-f694-41f0-9685-ff5bb260df2e".to_string()),
+            battery_disable_high_timer: true,
+            battery_default_action: ThrottleAction::EcoQoSOnly,
+            pause_live_wallpapers_in_game: true,
+            maximize_display_refresh_rate_in_game: false,
+            disable_secondary_monitors_in_game: false,
+            freeze_high_vram_background_in_game: false,
+            vram_freeze_threshold_mb: 150,
             pro_balance_enabled: true,
             pro_balance_cpu_threshold_percent: 15,
             pro_balance_trigger_seconds: 3,
             global_hotkey_enabled: true,
             global_hotkey_preset: "Ctrl+Alt+G".to_string(),
             show_notifications: true,
+            show_hud_toast: true,
             enable_do_not_disturb_in_game: false,
             torrent_control_enabled: false,
             torrent_client_type: "qBittorrent".to_string(),
@@ -386,6 +415,9 @@ impl Default for AppConfig {
             ping_spike_threshold_kbps: 1024,
             ping_spike_trigger_seconds: 3,
             stutter_blame_enabled: true,
+            stutter_blame_auto_throttle: true,
+            stutter_blame_auto_threshold: 2,
+            stutter_blame_auto_action: ThrottleAction::Idle,
             rules: Vec::new(),
             manual_games: Vec::new(),
             disabled_discovered_game_ids: HashSet::new(),
@@ -477,6 +509,8 @@ pub struct ThrottledProcessInfo {
     pub reason_tag: String,
     pub cpu_percent: f64,
     pub working_set_mb: f64,
+    pub vram_mb: f64,
+    pub gpu_percent: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -485,6 +519,8 @@ pub struct BackgroundProcessInfo {
     pub process_name: String,
     pub cpu_percent: f64,
     pub working_set_mb: f64,
+    pub vram_mb: f64,
+    pub gpu_percent: f64,
     pub status_text: String,
     pub is_throttled: bool,
     pub is_whitelisted: bool,
@@ -508,6 +544,17 @@ pub struct StutterBlameEvent {
     pub page_faults_per_sec: f64,
     pub network_kbps: f64,
     pub score: f64,
+    pub auto_escalated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct ProfilesBundle {
+    pub format_version: u32,
+    pub rules: Vec<AppRule>,
+    pub game_profiles: HashMap<String, GameProfileMode>,
+    pub game_profile_overrides: HashMap<String, GameProfileOverride>,
+    pub per_game_rules: HashMap<String, Vec<AppRule>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -529,6 +576,8 @@ pub struct MonitorSnapshot {
     pub is_power_plan_switched: bool,
     pub is_do_not_disturb_active: bool,
     pub is_on_battery: bool,
+    pub battery_percent: Option<u8>,
+    pub has_battery: bool,
     pub is_high_timer_active: bool,
     pub is_windows_update_paused: bool,
     pub is_defender_deferred: bool,
@@ -536,6 +585,10 @@ pub struct MonitorSnapshot {
     pub is_game_dscp_active: bool,
     pub is_torrent_controlled: bool,
     pub is_etw_active: bool,
+    pub is_wallpaper_paused: bool,
+    pub is_display_managed: bool,
+    pub stutter_guard_active_count: usize,
+    pub gpu_vram_frozen_count: usize,
     pub live_fps: Option<f64>,
     pub live_one_percent_low_fps: Option<f64>,
     pub stutter_count: u32,

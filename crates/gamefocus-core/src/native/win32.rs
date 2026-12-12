@@ -277,6 +277,15 @@ struct PowrprofApi {
             *mut u32,
         ) -> u32,
     >,
+    power_read_ac_value_index: Option<
+        unsafe extern "system" fn(
+            *mut c_void,
+            *const GuidRaw,
+            *const GuidRaw,
+            *const GuidRaw,
+            *mut u32,
+        ) -> u32,
+    >,
 }
 
 fn powrprof() -> &'static PowrprofApi {
@@ -289,6 +298,7 @@ fn powrprof() -> &'static PowrprofApi {
             power_set_active_scheme: load_proc(hmod, b"PowerSetActiveScheme\0"),
             power_enumerate: load_proc(hmod, b"PowerEnumerate\0"),
             power_read_friendly_name: load_proc(hmod, b"PowerReadFriendlyName\0"),
+            power_read_ac_value_index: load_proc(hmod, b"PowerReadACValueIndex\0"),
         }
     })
 }
@@ -376,6 +386,9 @@ struct User32ExtraApi {
     set_win_event_hook:
         Option<unsafe extern "system" fn(u32, u32, HMODULE, usize, u32, u32, u32) -> HANDLE>,
     unhook_win_event: Option<unsafe extern "system" fn(HANDLE) -> i32>,
+    set_display_config: Option<
+        unsafe extern "system" fn(u32, *const c_void, u32, *const c_void, u32) -> i32,
+    >,
 }
 
 fn user32_extra() -> &'static User32ExtraApi {
@@ -386,8 +399,26 @@ fn user32_extra() -> &'static User32ExtraApi {
         User32ExtraApi {
             set_win_event_hook: load_proc(hmod, b"SetWinEventHook\0"),
             unhook_win_event: load_proc(hmod, b"UnhookWinEvent\0"),
+            set_display_config: load_proc(hmod, b"SetDisplayConfig\0"),
         }
     })
+}
+
+pub unsafe fn set_display_config(
+    num_path_array_elements: u32,
+    path_array: *const c_void,
+    num_mode_info_array_elements: u32,
+    mode_info_array: *const c_void,
+    flags: u32,
+) -> Option<i32> {
+    let f = user32_extra().set_display_config?;
+    Some(f(
+        num_path_array_elements,
+        path_array,
+        num_mode_info_array_elements,
+        mode_info_array,
+        flags,
+    ))
 }
 
 pub unsafe fn set_win_event_hook(
@@ -732,6 +763,21 @@ pub unsafe fn power_read_friendly_name(guid: &GuidRaw) -> Option<String> {
         } else {
             Some(s)
         }
+    } else {
+        None
+    }
+}
+
+pub unsafe fn power_read_ac_value_index(
+    scheme: &GuidRaw,
+    subgroup: &GuidRaw,
+    setting: &GuidRaw,
+) -> Option<u32> {
+    let f = powrprof().power_read_ac_value_index?;
+    let mut val: u32 = 0;
+    let status = f(std::ptr::null_mut(), scheme, subgroup, setting, &mut val);
+    if status == 0 {
+        Some(val)
     } else {
         None
     }

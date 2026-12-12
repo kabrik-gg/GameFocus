@@ -2,6 +2,7 @@
 
 mod commands;
 mod hotkeys;
+mod hud_toast;
 mod single_instance;
 mod state;
 mod theme;
@@ -19,6 +20,7 @@ use gamefocus_core::services::discovery::{GameBarRegistryWatcher, GameDiscoveryS
 use gamefocus_core::services::dnd::DoNotDisturbService;
 use gamefocus_core::services::etw_telemetry::Win32EtwTelemetryBackend;
 use gamefocus_core::services::foreground_hook::ForegroundHookService;
+use gamefocus_core::services::gpu_monitor::GpuMonitorService;
 use gamefocus_core::services::gpu_preference::GpuPreferenceService;
 use gamefocus_core::services::monitor::{
     GameMonitorService, MonitorCallbacks, MonitorDependencies,
@@ -33,10 +35,12 @@ use gamefocus_core::services::standby_memory::StandbyMemoryService;
 use gamefocus_core::services::startup::StartupService;
 use gamefocus_core::services::timer_resolution::TimerResolutionService;
 use gamefocus_core::services::torrent::TorrentControlService;
+use gamefocus_core::services::wallpaper_display::WallpaperDisplayService;
 use gamefocus_core::services::windows_services::WindowsServicesControlService;
 use tauri::Manager;
 
 use crate::commands::GamesSyncPayload;
+use crate::hud_toast::HudToastService;
 use crate::single_instance::SingleInstanceGuard;
 use crate::state::{
     emit_if_window_open, open_or_focus_main_window, shutdown_application_cleanly,
@@ -108,15 +112,18 @@ fn main() {
     let windows_services_control = WindowsServicesControlService;
     let defender_control = DefenderControlService;
     let standby_memory_service = StandbyMemoryService;
+    let wallpaper_display_service = WallpaperDisplayService;
+    let gpu_monitor_service = GpuMonitorService::new();
     let mut network_qos_service = NetworkQoSService::default();
 
-    let recovered_count = recovery_state_service.recover_from_crash(
+    let recovered_count = recovery_state_service.recover_from_crash_with_display(
         process_controller.as_ref(),
         Some(&power_plan_service),
         Some(&dnd_service),
         Some(&windows_services_control),
         Some(&defender_control),
         Some(&mut network_qos_service),
+        Some(&wallpaper_display_service),
     );
 
     let monitor = GameMonitorService::new(
@@ -142,6 +149,8 @@ fn main() {
             network_qos_service: Some(network_qos_service),
             etw_telemetry: Some(Box::new(Win32EtwTelemetryBackend::new())),
             discord_database: Some(Arc::clone(&initial_discord_db)),
+            wallpaper_display_service: Some(wallpaper_display_service),
+            gpu_monitor_service: Some(gpu_monitor_service),
         },
     );
 
@@ -168,6 +177,7 @@ fn main() {
         raw_tray_tx.clone(),
         Arc::new(|| {}),
     ));
+    let hud_toast = Arc::new(HudToastService::start());
 
     let initial_hotkey_ok =
         tray.update_hotkey(config.global_hotkey_enabled, &config.global_hotkey_preset);
@@ -215,6 +225,7 @@ fn main() {
         discord_games_service,
         tray: Arc::clone(&tray),
         tray_tx: raw_tray_tx,
+        hud_toast: Arc::clone(&hud_toast),
         is_elevated,
         _single_instance: Mutex::new(Some(single_instance)),
         _game_bar_watcher: Mutex::new(None),
@@ -253,6 +264,13 @@ fn main() {
             commands::validate_hotkey,
             commands::export_config_dialog,
             commands::import_config_dialog,
+            commands::export_profiles_dialog,
+            commands::import_profiles_dialog,
+            commands::check_for_updates,
+            commands::open_release_url,
+            commands::test_hud_toast,
+            commands::run_system_diagnostics,
+            commands::add_rules_batch,
             commands::reset_defaults,
             commands::open_config_folder,
             commands::request_window_close,
@@ -343,6 +361,7 @@ fn main() {
             let h_sess = handle.clone();
             let tray_for_snap = Arc::clone(&tray);
             let tray_for_notif = Arc::clone(&tray);
+            let hud_for_toast = Arc::clone(&hud_toast);
             monitor.set_callbacks(MonitorCallbacks {
                 on_snapshot: Some(Box::new(move |snap| {
                     tray_for_snap.update_snapshot(&snap);
@@ -392,6 +411,9 @@ fn main() {
                 })),
                 on_notification: Some(Box::new(move |title, message| {
                     tray_for_notif.show_notification(&title, &message);
+                })),
+                on_hud_toast: Some(Box::new(move |title, subtitle, active_accent| {
+                    hud_for_toast.show(&title, &subtitle, active_accent);
                 })),
                 on_session_completed: Some(Box::new(move || {
                     let st = h_sess.state::<AppState>();

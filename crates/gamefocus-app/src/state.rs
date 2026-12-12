@@ -22,6 +22,7 @@ use gamefocus_core::services::startup::StartupService;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
+use crate::hud_toast::HudToastService;
 use crate::single_instance::SingleInstanceGuard;
 use crate::theme::resolve_theme_mode;
 use crate::tray_hotkey::{TrayEvent, TrayHotkeyManager};
@@ -56,6 +57,7 @@ pub struct AppState {
     pub discord_games_service: DiscordGamesService,
     pub tray: Arc<TrayHotkeyManager>,
     pub tray_tx: Sender<TrayEvent>,
+    pub hud_toast: Arc<HudToastService>,
     pub is_elevated: bool,
     pub _single_instance: Mutex<Option<SingleInstanceGuard>>,
     pub _game_bar_watcher: Mutex<Option<GameBarRegistryWatcher>>,
@@ -73,6 +75,7 @@ pub struct BootstrapPayload {
     pub cpu_topology: CpuTopologyInfo,
     pub discord_stats: DiscordDatabaseStats,
     pub resolved_theme: String,
+    pub app_version: String,
     pub is_elevated: bool,
     pub hotkey_ok: bool,
     pub startup_synced: bool,
@@ -137,6 +140,7 @@ impl AppState {
             cpu_topology: self.cpu_topology.clone(),
             discord_stats: guard.discord_stats.clone(),
             resolved_theme,
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
             is_elevated: self.is_elevated,
             hotkey_ok: guard.hotkey_ok,
             startup_synced: guard.startup_synced,
@@ -247,6 +251,7 @@ pub fn shutdown_application_cleanly(app: &AppHandle) {
     let state = app.state::<AppState>();
     state.monitor.stop();
     state.monitor.restore_all();
+    state.hud_toast.shutdown_now();
     state.tray.shutdown_now();
     if let Ok(mut guard) = state._single_instance.lock() {
         *guard = None;
