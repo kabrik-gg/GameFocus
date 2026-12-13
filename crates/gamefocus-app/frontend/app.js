@@ -2,6 +2,14 @@
   const tauri = window.__TAURI__ || null;
   const mockApi = window.__GAMEFOCUS_MOCK__ || null;
 
+  window.addEventListener(
+    "contextmenu",
+    (e) => {
+      e.preventDefault();
+    },
+    true
+  );
+
   async function invokeCmd(cmd, args = {}) {
     if (tauri?.core?.invoke) {
       return await tauri.core.invoke(cmd, args);
