@@ -270,6 +270,7 @@ fn main() {
             commands::open_release_url,
             commands::test_hud_toast,
             commands::run_system_diagnostics,
+            commands::apply_diagnostic_action,
             commands::add_rules_batch,
             commands::reset_defaults,
             commands::open_config_folder,

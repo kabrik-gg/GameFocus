@@ -67,6 +67,154 @@
     Manual: "Вручную",
   };
 
+  const SETTING_TIPS = {
+    ThemePreference: "Светлая, тёмная или автоматическая тема под оформление Windows.",
+    StartWithWindows: "Автозапуск GameFocus через Планировщик Windows при входе в систему.",
+    StartMinimizedToTray: "Запускает программу сразу в системный трей без открытия окна.",
+    ShowNotifications: "Всплывающие уведомления Windows при старте и завершении игры.",
+    ShowHudToast: "Компактная плашка в углу экрана на пару секунд. Фокус окна игры не перехватывается.",
+    EnableDoNotDisturbInGame: "Скрывает сторонние уведомления Windows во время игры и возвращает их после выхода.",
+    UnthrottleForegroundApp: "Мгновенно снимает ограничения, если переключиться на приложение по Alt+Tab.",
+    SkipAudioPlayingProcesses: "Не ограничивает и не замораживает программы, где сейчас играет звук или открыт микрофон.",
+    GlobalHotkeyEnabled: "Включает или отключает ручной игровой режим с клавиатуры из любого окна.",
+    MinimizeToTrayOnClose: "Закрытие окна выгружает WebView2 в трей и оставляет в памяти около 7–10 МБ вместо ~200 МБ.",
+    MinimizeToTrayOnMinimize: "Сворачивание окна выгружает интерфейс в трей, освобождая ОЗУ браузерного движка.",
+    AutoUnloadUiInGame: "Выгружает окно интерфейса в трей, если оно неактивно дольше 20 секунд во время игры.",
+    LowRamWebviewMode: "Отключает GPU-процесс и лишние фоновые службы WebView2 для экономии ~100 МБ ОЗУ.",
+    PollIntervalMs: "Как часто проверяется список процессов. Меньше интервал — быстрее реакция, больше — ниже нагрузка.",
+    RestoreDelaySeconds: "Пауза перед снятием ограничений после закрытия игры, чтобы не дёргаться при перезапуске.",
+    RequireVisibleGameWindow: "Игровой режим включается только при видимом окне игры, игнорируя фоновые лаунчеры.",
+    SuggestFullscreenGames: "Предлагает добавить неизвестную полноэкранную программу в список игр.",
+    DiscoverGameBarGames: "Распознаёт игры, запущенные через Xbox / Microsoft Game Bar.",
+    AutoActivateOnD3dFullscreen: "Автоматически включает игровой режим для любой полноэкранной Direct3D-игры.",
+    UseDiscordGameDatabase: "Использует локальный кэш игр Discord для распознавания сотен игр без ручного добавления.",
+    BoostActiveGamePriority: "Повышает приоритет процесса запущенной игры, чтобы система отдавала ей CPU в первую очередь.",
+    RestrictBackgroundCpuAffinity: "Переносит фоновые задачи на E-ядра или соседний CCD (CPU Sets). Игру и античиты не трогает.",
+    LowerBackgroundIoPriority: "Снижает приоритет чтения и записи диска для фона, уменьшая подгрузки и статтеры в игре.",
+    LowerBackgroundMemoryPriority: "Понижает приоритет памяти фона (Very Low): при нехватке ОЗУ Windows сначала выгрузит фон.",
+    SmartTrimEnabled: "Сбрасывает лишний кэш ОЗУ у ограниченных фоновых процессов, освобождая физическую память.",
+    SmartTrimMemoryThresholdPercent: "Уровень загрузки ОЗУ ПК, выше которого запускается очистка памяти фоновых программ.",
+    SmartTrimOnGameStart: "Сразу освобождает память фона в момент старта игры, включая замороженные процессы.",
+    WorkToGameFreezeEnabled: "Ставит браузеры, IDE и их дочерние процессы на паузу во время игры. По Alt+Tab мгновенно оживают.",
+    FreezeHighVramBackgroundInGame: "Замораживает фоновые окна с высоким расходом видеопамяти (VRAM), освобождая её для игры.",
+    VramFreezeThresholdMb: "Объём видеопамяти (МБ), с которого фоновое окно попадает под заморозку.",
+    ThrottleSession0BackgroundInGame: "Аккуратно снижает приоритет некритичных служб Windows без их остановки и заморозки.",
+    PurgeStandbyMemoryEnabled: "Очищает застоявшийся кэш Standby RAM и объединяет дубликаты страниц при нехватке свободной памяти.",
+    StandbyPurgeThresholdMb: "Порог свободной ОЗУ, ниже которого автоматически запускается очистка Standby RAM.",
+    ProBalanceEnabled: "Автоматически придерживает фоновый процесс вне игр, если он сильно грузит CPU и мешает работе.",
+    ProBalanceCpuThresholdPercent: "Порог загрузки процессора одним фоновым процессом для срабатывания ProBalance.",
+    PauseLiveWallpapersInGame: "Ставит Wallpaper Engine и Lively Wallpaper на паузу при запуске игры и включает обратно после выхода.",
+    HighTimerResolutionInGame: "Переводит системный таймер Windows в 0.5 мс для стабильного frame-time во время игры.",
+    PreferHighPerfGpuForGames: "Прописывает в Windows принудительный запуск найденных игр на дискретной видеокарте (dGPU).",
+    SwitchPowerPlanInGame: "Переключает схему электропитания Windows на производительную на время игры.",
+    GamePowerPlanGuid: "Схема питания Windows, которая активируется автоматически при старте игры.",
+    PauseBackgroundUpdatersInGame: "Приостанавливает фоновые апдейтеры браузеров, Office, Adobe и облачных дисков на время игры.",
+    UseRelaxedProfileOnBattery: "При работе ноутбука от батареи включает щадящий профиль экономии заряда вместо агрессивного разгона.",
+    BatteryDisableHighTimer: "Не переключает системный таймер в 0.5 мс при питании от батареи, экономя заряд.",
+    BatteryAutoSwitchPowerPlan: "Автоматически выбирает отдельную схему электропитания, когда ноутбук отключён от розетки.",
+    BatteryPowerPlanGuid: "Схема электропитания, которая применяется при игре от аккумулятора.",
+    BatteryDefaultAction: "Насколько сильно ограничивать фоновые процессы при игре от аккумулятора.",
+    MaximizeDisplayRefreshRateInGame: "На время игры выставляет максимальную герцовку основного монитора и возвращает прежнюю после выхода.",
+    DisableSecondaryMonitorsInGame: "Временно отключает дополнительные мониторы во время игры и восстанавливает расширенный экран после.",
+    PauseWindowsUpdateInGame: "Приостанавливает службы Windows Update и Delivery Optimization, чтобы закачки не мешали игре.",
+    PauseWindowsSearchInGame: "Временно ставит на паузу службу индексации Windows Search, убирая лишние обращения к диску.",
+    DeferDefenderScanInGame: "Откладывает плановую проверку Защитника Windows, пока запущена игра.",
+    PrioritizeGameNetworkDscp: "Размечает сетевые пакеты игры тегом DSCP 46, давая им приоритет в очереди маршрутизатора.",
+    ThrottleBackgroundNetworkInGame: "Урезает скорость фонового интернет-трафика выбранных процессов через Windows QoS.",
+    NetworkThrottleLimitKbps: "Максимальная скорость скачивания/отдачи (КБ/с) для ограниченных фоновых программ.",
+    PingSpikeGuardEnabled: "Через лёгкий ETW отлавливает фоновую загрузку во время игры и прижимает её, чтобы не рос пинг.",
+    PingSpikeThresholdKbps: "Скорость сети фона и время задержки, после которых Ping-Spike Guard ограничивает процесс.",
+    StutterBlameEnabled: "Фиксирует просадки кадров (ETW) и определяет, какой фоновый процесс вызвал фриз по CPU, диску или сети.",
+    StutterBlameAutoThrottle: "Автоматически прижимает процесс-рецидивист (Stutter Guard), если он вызвал несколько фризов подряд.",
+    StutterBlameAutoThreshold: "Сколько фризов за 60 секунд должен вызвать процесс до авто-ограничения и какая мера применится.",
+    TorrentControlEnabled: "На время игры снижает скорость или ставит на паузу раздачи в qBittorrent / Transmission / uTorrent.",
+    TorrentWebUi: "Адрес, логин и пароль от локального WebUI торрент-клиента для автоуправления.",
+    preset_laptop: "Щадящий профиль для ноутбука: EcoQoS, защита батареи, без агрессивной заморозки.",
+    preset_balanced: "Рекомендуемый баланс: приоритет игре, тихий фон, SmartTrim, защита от скачков пинга и фризов.",
+    preset_max_fps: "Максимум ресурсов игре: Idle-фон, Work Freeze, заморозка VRAM, пауза служб и производительное питание.",
+    test_hud: "Показывает пример игрового HUD-уведомления в правом верхнем углу экрана.",
+    purge_standby: "Разово очищает неактивный Standby-кэш Windows и объединяет дубликаты страниц ОЗУ.",
+    cfg_export: "Сохраняет все настройки, правила и профили в один JSON-файл.",
+    cfg_import: "Загружает полную конфигурацию GameFocus из ранее сохранённого JSON-файла.",
+    prof_export: "Сохраняет только правила процессов и профили игр (без логинов и локальных путей).",
+    prof_import: "Загружает правила и игровые профили из JSON, не трогая личные настройки ПК.",
+    cfg_folder: "Открывает папку с config.json и историей игровых сессий в Проводнике.",
+    check_updates: "Проверяет наличие новой версии в GitHub Releases вручную (без фоновых запросов).",
+    cfg_reset: "Возвращает все параметры GameFocus к заводским значениям по умолчанию.",
+    pm_mode: "Базовый характер профиля для этой игры: Обычный, Комфорт (мягче) или Турнирный (максимум ресурсов).",
+    pm_default_action: "Какое ограничение применять к обычным фоновым программам, пока запущена именно эта игра.",
+  };
+
+  function tipAttr(key) {
+    const tip = SETTING_TIPS[key];
+    return tip ? `data-tip="${esc(tip)}"` : "";
+  }
+
+  function initTooltips() {
+    const tipEl = document.getElementById("gf-tooltip");
+    if (!tipEl) return;
+    let activeTarget = null;
+    let showTimer = null;
+
+    const hideTip = () => {
+      clearTimeout(showTimer);
+      showTimer = null;
+      activeTarget = null;
+      tipEl.classList.add("hidden");
+    };
+
+    const placeTip = (target) => {
+      const rect = target.getBoundingClientRect();
+      tipEl.classList.remove("hidden");
+      const tw = tipEl.offsetWidth || 260;
+      const th = tipEl.offsetHeight || 40;
+      let left = rect.left + 16;
+      if (left + tw > window.innerWidth - 12) {
+        left = window.innerWidth - tw - 12;
+      }
+      left = Math.max(12, left);
+      let top = rect.bottom + 6;
+      if (top + th > window.innerHeight - 12) {
+        top = rect.top - th - 6;
+      }
+      top = Math.max(12, top);
+      tipEl.style.left = `${Math.round(left)}px`;
+      tipEl.style.top = `${Math.round(top)}px`;
+    };
+
+    document.addEventListener("mouseover", (e) => {
+      const target = e.target?.closest?.("[data-tip]");
+      if (!target) {
+        hideTip();
+        return;
+      }
+      if (target === activeTarget) return;
+      hideTip();
+      activeTarget = target;
+      const text = target.getAttribute("data-tip");
+      if (!text) return;
+      showTimer = setTimeout(() => {
+        if (!activeTarget || !document.contains(activeTarget)) return;
+        tipEl.textContent = text;
+        placeTip(activeTarget);
+      }, 180);
+    });
+
+    document.addEventListener("mouseout", (e) => {
+      if (!activeTarget) return;
+      const rel = e.relatedTarget;
+      if (rel && activeTarget.contains(rel)) return;
+      if (e.target === activeTarget || activeTarget.contains(e.target)) {
+        hideTip();
+      }
+    });
+
+    window.addEventListener("scroll", hideTip, true);
+    window.addEventListener("mousedown", hideTip, true);
+    window.addEventListener("keydown", hideTip, true);
+    window.addEventListener("blur", hideTip);
+  }
+
   const state = {
     tab: "overview",
     bootstrap: null,
@@ -86,7 +234,8 @@
     hotkeyHint: "",
     toastTimer: null,
     editingProfileGameId: null,
-    settingsTab: "general", // general | diagnostics
+    settingsTab: "general", // general | cpu_ram | system | network | diagnostics
+    settingsAdvOpen: {},
     diagnostics: null,
     diagnosticsLoading: false,
     updateCheck: null,
@@ -1601,6 +1750,37 @@
     });
   }
 
+  const SETTINGS_TABS = [
+    ["general", "Общие"],
+    ["cpu_ram", "CPU и RAM"],
+    ["system", "Система и экран"],
+    ["network", "Сеть и ETW"],
+    ["diagnostics", "Диагностика ПК"],
+  ];
+
+  function renderSettingsSubnavHtml(activeTab, rightHtml) {
+    return `
+      <div class="settings-subnav">
+        <div class="settings-subnav-tabs">
+          ${SETTINGS_TABS.map(
+            ([id, label]) =>
+              `<button class="pill-switch ${activeTab === id ? "active" : ""}" data-set-tab="${id}">${label}</button>`
+          ).join("")}
+        </div>
+        ${rightHtml || ""}
+      </div>
+    `;
+  }
+
+  function wireSettingsSubnav(ws) {
+    ws.querySelectorAll("[data-set-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.settingsTab = btn.getAttribute("data-set-tab") || "general";
+        renderCurrentTab();
+      });
+    });
+  }
+
   function renderDiagnosticsSubtab(ws) {
     if (!state.diagnostics && !state.diagnosticsLoading) {
       state.diagnosticsLoading = true;
@@ -1622,18 +1802,15 @@
       st === "ok" ? ["OK", "ok"] : st === "warn" ? ["Внимание", "s0"] : ["Инфо", "ram"];
 
     ws.innerHTML = `
-      <div class="card" style="padding:10px 16px;">
-        <div class="scope-row">
-          <div style="display:flex; gap:8px; align-items:center;">
-            <button class="pill-switch" id="btn-set-tab-general">Настройки</button>
-            <button class="pill-switch active" id="btn-set-tab-diag">Диагностика ПК</button>
-            <span style="font-size:12px; color:var(--text-muted); margin-left:8px;">
-              Только чтение — параметры Windows не изменяются
-            </span>
-          </div>
+      ${renderSettingsSubnavHtml(
+        "diagnostics",
+        `
+        <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+          <span style="font-size:12px; color:var(--text-muted);">Параметры Windows меняются только по нажатию кнопки</span>
           <button class="btn-sm" id="btn-diag-rerun">${state.diagnosticsLoading ? "Проверка..." : "Проверить заново"}</button>
         </div>
-      </div>
+      `
+      )}
       ${
         state.diagnosticsLoading && !items.length
           ? `<div class="empty-state">Чтение системных параметров Windows...</div>`
@@ -1642,6 +1819,8 @@
           ${items
             .map((item) => {
               const [lbl, cls] = statusLabel(item.status);
+              const acts = item.actions || [];
+              const needsReboot = acts.some((a) => a.requires_reboot);
               return `
                 <div class="diag-card">
                   <div class="diag-card-head">
@@ -1650,6 +1829,23 @@
                   </div>
                   <div class="diag-val">${esc(item.current_value)}</div>
                   <div class="diag-rec">${esc(item.recommendation)}</div>
+                  ${
+                    acts.length
+                      ? `
+                    <div class="diag-card-foot">
+                      <span class="diag-reboot-hint">${needsReboot ? "Нужна перезагрузка ПК" : ""}</span>
+                      <div class="diag-card-actions">
+                        ${acts
+                          .map(
+                            (a) =>
+                              `<button class="btn-sm" data-diag-action="${esc(a.action_id)}" data-diag-enable="${a.enable ? "1" : "0"}">${esc(a.label)}</button>`
+                          )
+                          .join("")}
+                      </div>
+                    </div>
+                  `
+                      : ""
+                  }
                 </div>
               `;
             })
@@ -1659,10 +1855,7 @@
       }
     `;
 
-    document.getElementById("btn-set-tab-general").addEventListener("click", () => {
-      state.settingsTab = "general";
-      renderCurrentTab();
-    });
+    wireSettingsSubnav(ws);
     document.getElementById("btn-diag-rerun").addEventListener("click", async () => {
       state.diagnosticsLoading = true;
       renderCurrentTab();
@@ -1675,6 +1868,25 @@
         }
       }
     });
+    ws.querySelectorAll("[data-diag-action]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const actionId = btn.getAttribute("data-diag-action");
+        const enable = btn.getAttribute("data-diag-enable") === "1";
+        btn.disabled = true;
+        try {
+          const res = await invokeCmd("apply_diagnostic_action", { actionId, enable });
+          if (res.items) state.diagnostics = res.items;
+          if (res.config && state.bootstrap) state.bootstrap.config = res.config;
+          if (res.message) showToast(res.message, res.requires_reboot ? 4500 : 3000);
+          if (state.tab === "settings" && state.settingsTab === "diagnostics") {
+            renderCurrentTab();
+          }
+        } catch (err) {
+          showToast(err?.message || String(err));
+          btn.disabled = false;
+        }
+      });
+    });
   }
 
   function renderSettings(ws) {
@@ -1685,12 +1897,37 @@
 
     const b = state.bootstrap;
     const cfg = b.config;
+    const snap = b.snapshot || {};
     const plans = b.power_plans || [];
     const topo = b.cpu_topology || {};
     const dstats = b.discord_stats || {};
+    const hasBattery = Boolean(snap.has_battery);
 
-    const chk = (key, label) =>
-      `<label class="check-label"><input type="checkbox" data-cfg-bool="${key}" ${cfg[key] ? "checked" : ""} /><span>${esc(label)}</span></label>`;
+    const toggleRow = (key, title, hint = "", extraRight = "") => `
+      <div class="toggle-row" ${tipAttr(key)}>
+        <div class="toggle-meta">
+          <span class="toggle-title">${esc(title)}</span>
+          ${hint ? `<span class="toggle-hint">${esc(hint)}</span>` : ""}
+        </div>
+        <div class="toggle-right">
+          ${extraRight}
+          <label class="toggle-switch">
+            <input type="checkbox" data-cfg-bool="${key}" ${cfg[key] ? "checked" : ""} />
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+      </div>
+    `;
+
+    const advBox = (id, title, bodyHtml, defaultOpen = false) => {
+      const isOpen = id in state.settingsAdvOpen ? state.settingsAdvOpen[id] : defaultOpen;
+      return `
+        <details class="advanced-box" data-adv-id="${id}" ${isOpen ? "open" : ""}>
+          <summary class="advanced-summary">${esc(title)}</summary>
+          <div class="advanced-body">${bodyHtml}</div>
+        </details>
+      `;
+    };
 
     const upd = state.updateCheck;
     const updateBannerHtml = upd
@@ -1713,21 +1950,25 @@
         `
       : "";
 
-    ws.innerHTML = `
-      <div class="card" style="padding:10px 16px;">
-        <div class="scope-row">
-          <div style="display:flex; gap:8px; align-items:center;">
-            <button class="pill-switch active" id="btn-set-tab-general">Настройки</button>
-            <button class="pill-switch" id="btn-set-tab-diag">Диагностика ПК</button>
-          </div>
-          <span class="mono" style="color:var(--text-muted);">GameFocus v${esc(b.app_version || "1.0.0")}</span>
-        </div>
-      </div>
+    let bodyHtml = "";
 
-      <div class="settings-grid">
+    if (state.settingsTab === "general") {
+      bodyHtml = `
+        <div class="preset-bar">
+          <div>
+            <div class="toggle-title" style="font-weight:600;">Быстрый пресет настроек</div>
+            <div class="toggle-hint">Применяет оптимальный баланс агрессивности одним нажатием</div>
+          </div>
+          <div class="preset-buttons">
+            <button class="btn" data-set-preset="laptop" ${tipAttr("preset_laptop")}>Ноутбук</button>
+            <button class="btn" data-set-preset="balanced" ${tipAttr("preset_balanced")}>Баланс</button>
+            <button class="btn accent" data-set-preset="max_fps" ${tipAttr("preset_max_fps")}>Максимум FPS</button>
+          </div>
+        </div>
+
         <div class="settings-card">
-          <div class="settings-card-title">Интерфейс, автозапуск и окна</div>
-          <div class="setting-row">
+          <div class="settings-card-title">Основные параметры</div>
+          <div class="setting-row" ${tipAttr("ThemePreference")}>
             <span>Тема оформления</span>
             <select class="select-box" data-cfg-val="ThemePreference">
               <option value="System" ${cfg.ThemePreference === "System" ? "selected" : ""}>Системная</option>
@@ -1735,340 +1976,611 @@
               <option value="Light" ${cfg.ThemePreference === "Light" ? "selected" : ""}>Светлая</option>
             </select>
           </div>
-          ${chk("StartWithWindows", "Запускать вместе с Windows (Планировщик)")}
-          ${chk("StartMinimizedToTray", "Запускать свёрнутым в трей")}
-          ${chk("MinimizeToTrayOnClose", "При закрытии сворачивать в трей и выгружать WebView2")}
-          ${chk("MinimizeToTrayOnMinimize", "При сворачивании (_) выгружать WebView2 в трей (−200 МБ ОЗУ)")}
-          ${chk("AutoUnloadUiInGame", "Автовыгрузка окна в трей через 20 с в игре (если не в фокусе)")}
-          ${chk("LowRamWebviewMode", "Облегчённый WebView2 (без GPU-процесса, действует при новом открытии окна)")}
-          ${chk("ShowNotifications", "Показывать уведомления о смене режима")}
-          <div class="setting-row">
-            ${chk("ShowHudToast", "Компактный HUD-тост в игре (без перехвата фокуса)")}
-            <button class="btn-sm" id="btn-test-hud">Тест HUD</button>
-          </div>
-          ${chk("EnableDoNotDisturbInGame", "Включать «Не беспокоить» во время игры")}
-          <div style="font-size:11.5px; color:var(--text-muted);">
-            Права: ${b.is_elevated ? "Администратор (полный доступ)" : "Пользователь"} · Планировщик: ${b.startup_synced ? "ОК" : "требует прав"}
-          </div>
+          ${toggleRow("StartWithWindows", "Запускать вместе с Windows (Планировщик)")}
+          ${toggleRow("StartMinimizedToTray", "Запускать свёрнутым в трей")}
+          ${toggleRow("ShowNotifications", "Системные уведомления о смене режима")}
+          ${toggleRow(
+            "ShowHudToast",
+            "Компактный HUD-тост в игре",
+            "Лёгкое уведомление без перехвата фокуса окна",
+            cfg.ShowHudToast ? `<button type="button" class="btn-sm" id="btn-test-hud" ${tipAttr("test_hud")}>Тест HUD</button>` : ""
+          )}
+          ${toggleRow("EnableDoNotDisturbInGame", "Режим «Не беспокоить» во время игры")}
+          ${toggleRow("UnthrottleForegroundApp", "Снимать ограничения с активного окна (Alt+Tab)")}
+          ${toggleRow("SkipAudioPlayingProcesses", "Защищать процессы со звуком и микрофоном (WASAPI)")}
+          ${toggleRow(
+            "GlobalHotkeyEnabled",
+            "Глобальная горячая клавиша ручного режима",
+            "",
+            cfg.GlobalHotkeyEnabled
+              ? `<button type="button" class="btn-sm" id="btn-hotkey-rec">${state.isRecordingHotkey ? "Нажмите клавиши..." : esc(cfg.GlobalHotkeyPreset || "Ctrl+Alt+G")}</button>
+                 <button type="button" class="btn-sm" id="btn-hotkey-reset">Сброс</button>`
+              : ""
+          )}
+          ${state.hotkeyHint ? `<div style="font-size:11.5px; color:var(--warning);">${esc(state.hotkeyHint)}</div>` : ""}
         </div>
+
+        ${advBox(
+          "gen_adv",
+          "Дополнительно: окна WebView2, интервалы и обнаружение игр",
+          `
+            ${toggleRow("MinimizeToTrayOnClose", "При закрытии сворачивать в трей и выгружать WebView2")}
+            ${toggleRow("MinimizeToTrayOnMinimize", "При сворачивании (_) выгружать WebView2 в трей (−200 МБ ОЗУ)")}
+            ${toggleRow("AutoUnloadUiInGame", "Автовыгрузка окна в трей через 20 с в игре")}
+            ${toggleRow("LowRamWebviewMode", "Облегчённый WebView2 (без GPU-процесса, действует при открытии окна)")}
+            <div class="setting-row" ${tipAttr("PollIntervalMs")}>
+              <span>Интервал проверки процессов</span>
+              <select class="select-box" data-cfg-num="PollIntervalMs">
+                ${[500, 1000, 2000, 3000, 5000]
+                  .map(
+                    (v) =>
+                      `<option value="${v}" ${cfg.PollIntervalMs === v ? "selected" : ""}>${v >= 1000 ? `${v / 1000} с` : `${v} мс`}</option>`
+                  )
+                  .join("")}
+              </select>
+            </div>
+            <div class="setting-row" ${tipAttr("RestoreDelaySeconds")}>
+              <span>Задержка восстановления после выхода</span>
+              <select class="select-box" data-cfg-num="RestoreDelaySeconds">
+                ${[0, 2, 5, 10, 15, 30]
+                  .map(
+                    (v) =>
+                      `<option value="${v}" ${cfg.RestoreDelaySeconds === v ? "selected" : ""}>${v} с</option>`
+                  )
+                  .join("")}
+              </select>
+            </div>
+            ${toggleRow("RequireVisibleGameWindow", "Требовать видимое окно игры")}
+            ${toggleRow("SuggestFullscreenGames", "Предлагать полноэкранные игры")}
+            ${toggleRow("DiscoverGameBarGames", "Отслеживать игры Xbox / Game Bar")}
+            ${toggleRow("AutoActivateOnD3dFullscreen", "Авторежим при полноэкранном D3D")}
+            ${toggleRow(
+              "UseDiscordGameDatabase",
+              `База игр Discord (${dstats.game_count || 0})`,
+              "",
+              cfg.UseDiscordGameDatabase
+                ? `<button type="button" class="btn-sm" id="btn-refresh-discord">Обновить БД</button>`
+                : ""
+            )}
+            <div style="font-size:11.5px; color:var(--text-muted); padding-top:4px;">
+              Права: ${b.is_elevated ? "Администратор (полный доступ)" : "Пользователь"} · Планировщик: ${b.startup_synced ? "ОК" : "требует прав"}
+            </div>
+          `
+        )}
 
         <div class="settings-card">
-          <div class="settings-card-title">Мониторинг и обнаружение игр</div>
-          <div class="setting-row">
-            <span>Интервал проверки процессов</span>
-            <select class="select-box" data-cfg-num="PollIntervalMs">
-              ${[500, 1000, 2000, 3000, 5000]
-                .map(
-                  (v) =>
-                    `<option value="${v}" ${cfg.PollIntervalMs === v ? "selected" : ""}>${v >= 1000 ? `${v / 1000} с` : `${v} мс`}</option>`
-                )
-                .join("")}
-            </select>
-          </div>
-          <div class="setting-row">
-            <span>Задержка восстановления после выхода</span>
-            <select class="select-box" data-cfg-num="RestoreDelaySeconds">
-              ${[0, 2, 5, 10, 15, 30]
-                .map(
-                  (v) =>
-                    `<option value="${v}" ${cfg.RestoreDelaySeconds === v ? "selected" : ""}>${v} с</option>`
-                )
-                .join("")}
-            </select>
-          </div>
-          <div class="setting-row">
-            <label class="check-label"><input type="checkbox" data-cfg-bool="GlobalHotkeyEnabled" ${cfg.GlobalHotkeyEnabled ? "checked" : ""} /><span>Глобальная клавиша</span></label>
-            <div style="display:flex; gap:6px; align-items:center;">
-              <button class="btn-sm" id="btn-hotkey-rec">${state.isRecordingHotkey ? "Нажмите клавиши..." : esc(cfg.GlobalHotkeyPreset || "Ctrl+Alt+G")}</button>
-              <button class="btn-sm" id="btn-hotkey-reset">Сброс</button>
+          <div class="settings-card-title">Резервные копии и обновления</div>
+          <div class="scope-row">
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <button class="btn" id="btn-cfg-export" ${tipAttr("cfg_export")}>Экспорт настроек...</button>
+              <button class="btn" id="btn-cfg-import" ${tipAttr("cfg_import")}>Импорт настроек...</button>
+              <button class="btn" id="btn-prof-export" ${tipAttr("prof_export")}>Экспорт профилей...</button>
+              <button class="btn" id="btn-prof-import" ${tipAttr("prof_import")}>Импорт профилей...</button>
+              <button class="btn" id="btn-cfg-folder" ${tipAttr("cfg_folder")}>Папка конфига</button>
+              <button class="btn" id="btn-check-updates" ${tipAttr("check_updates")}>${state.updateChecking ? "Проверка..." : "Проверить обновления"}</button>
             </div>
+            <button class="btn-danger" id="btn-cfg-reset" ${tipAttr("cfg_reset")}>Сбросить всё</button>
           </div>
-          ${state.hotkeyHint ? `<div style="font-size:11.5px; color:var(--warning);">${esc(state.hotkeyHint)}</div>` : ""}
-          ${chk("UnthrottleForegroundApp", "Снимать ограничения с активного окна (Alt-Tab)")}
-          ${chk("SkipAudioPlayingProcesses", "Защищать процессы со звуком и микрофоном (WASAPI: Discord, музыка, OBS, браузер)")}
-          ${chk("RequireVisibleGameWindow", "Требовать видимое окно игры")}
-          ${chk("SuggestFullscreenGames", "Предлагать полноэкранные игры")}
-          ${chk("DiscoverGameBarGames", "Отслеживать игры Xbox / Game Bar")}
-          ${chk("AutoActivateOnD3dFullscreen", "Авторежим при полноэкранном D3D")}
-          <div class="setting-row">
-            ${chk("UseDiscordGameDatabase", `База игр Discord (${dstats.game_count || 0})`)}
-            <button class="btn-sm" id="btn-refresh-discord">Обновить БД</button>
-          </div>
+          ${updateBannerHtml}
         </div>
-
+      `;
+    } else if (state.settingsTab === "cpu_ram") {
+      bodyHtml = `
         <div class="settings-card">
           <div class="settings-card-title">Процессор и память (CPU / RAM / VRAM)</div>
           <div class="setting-row">
             <span>Топология CPU</span>
             <span class="mono" style="color:var(--text-secondary);">${esc(topo.topology_summary || "авто")}</span>
           </div>
-          ${chk("BoostActiveGamePriority", "Повышать приоритет активной игры")}
-          ${chk("RestrictBackgroundCpuAffinity", "Изолировать фоновые процессы через CPU Sets (фоновые ядра / CCD)")}
-          <div style="font-size:11.5px; color:var(--text-muted); margin-top:-4px;">
-            SetProcessDefaultCpuSets применяется только к фоновым процессам и не затрагивает игры и античиты.
-          </div>
-          ${chk("LowerBackgroundIoPriority", "Снижать дисковый I/O приоритет фона")}
-          ${chk("LowerBackgroundMemoryPriority", "Снижать приоритет памяти (Memory Priority: Very Low)")}
-          ${chk("ThrottleSession0BackgroundInGame", "Ограничивать безопасные службы (Session 0: без заморозки)")}
-          <div class="setting-row">
-            ${chk("SmartTrimEnabled", "SmartTrim при загрузке RAM от")}
-            <select class="select-box" data-cfg-num="SmartTrimMemoryThresholdPercent">
-              ${[0, 40, 50, 60, 70, 75, 80, 85, 90]
-                .map(
-                  (v) =>
-                    `<option value="${v}" ${cfg.SmartTrimMemoryThresholdPercent === v ? "selected" : ""}>${v === 0 ? "Всегда" : `${v}%`}</option>`
-                )
-                .join("")}
-            </select>
-          </div>
-          ${chk("SmartTrimOnGameStart", "Очищать RAM сразу при входе в игру (вкл. замороженные)")}
-          ${chk("WorkToGameFreezeEnabled", "Work-to-Game Freeze: замораживать дерево процессов (браузеры, IDE, дочерние воркеры) + SmartTrim (Alt+Tab < 50 мс)")}
-          <div class="setting-row">
-            ${chk("FreezeHighVramBackgroundInGame", "Замораживать фон с высоким VRAM от (Alt+Tab < 50 мс)")}
-            <select class="select-box" data-cfg-num="VramFreezeThresholdMb">
-              ${[100, 150, 250, 400]
-                .map(
-                  (v) =>
-                    `<option value="${v}" ${cfg.VramFreezeThresholdMb === v ? "selected" : ""}>${v} МБ</option>`
-                )
-                .join("")}
-            </select>
-          </div>
-          <div class="setting-row">
-            <label class="check-label"><input type="checkbox" data-cfg-bool="PurgeStandbyMemoryEnabled" ${cfg.PurgeStandbyMemoryEnabled ? "checked" : ""} /><span>Standby RAM (Low-Priority + объединение) ниже</span></label>
-            <div style="display:flex; gap:6px; align-items:center;">
-              <select class="select-box" data-cfg-num="StandbyPurgeThresholdMb">
-                ${[1024, 1536, 2048, 3072, 4096]
-                  .map(
-                    (v) =>
-                      `<option value="${v}" ${cfg.StandbyPurgeThresholdMb === v ? "selected" : ""}>${v} МБ</option>`
-                  )
-                  .join("")}
-              </select>
-              <button class="btn-sm" id="btn-purge-standby">Очистить</button>
+          ${toggleRow("BoostActiveGamePriority", "Повышать приоритет активной игры")}
+          ${toggleRow(
+            "RestrictBackgroundCpuAffinity",
+            "Изолировать фоновые процессы через CPU Sets",
+            "SetProcessDefaultCpuSets затрагивает только фон (игры и античиты не трогает)"
+          )}
+          ${toggleRow("LowerBackgroundIoPriority", "Снижать дисковый I/O приоритет фона")}
+          ${toggleRow("LowerBackgroundMemoryPriority", "Снижать приоритет памяти (Memory Priority: Very Low)")}
+          ${toggleRow("SmartTrimEnabled", "Очистка памяти фоновых процессов (SmartTrim)")}
+          ${
+            cfg.SmartTrimEnabled
+              ? `
+            <div class="sub-setting">
+              <div class="setting-row" ${tipAttr("SmartTrimMemoryThresholdPercent")}>
+                <span>Порог загрузки ОЗУ для очистки</span>
+                <select class="select-box" data-cfg-num="SmartTrimMemoryThresholdPercent">
+                  ${[0, 40, 50, 60, 70, 75, 80, 85, 90]
+                    .map(
+                      (v) =>
+                        `<option value="${v}" ${cfg.SmartTrimMemoryThresholdPercent === v ? "selected" : ""}>${v === 0 ? "Всегда" : `${v}%`}</option>`
+                    )
+                    .join("")}
+                </select>
+              </div>
+              ${toggleRow("SmartTrimOnGameStart", "Очищать RAM сразу при входе в игру (вкл. замороженные)")}
             </div>
-          </div>
-          <div class="setting-row">
-            <label class="check-label"><input type="checkbox" data-cfg-bool="ProBalanceEnabled" ${cfg.ProBalanceEnabled ? "checked" : ""} /><span>ProBalance (вне игр)</span></label>
-            <div style="display:flex; gap:6px;">
-              <select class="select-box" data-cfg-num="ProBalanceCpuThresholdPercent">
-                ${[10, 15, 20, 30, 40, 50]
-                  .map(
-                    (v) =>
-                      `<option value="${v}" ${cfg.ProBalanceCpuThresholdPercent === v ? "selected" : ""}>CPU ≥ ${v}%</option>`
-                  )
-                  .join("")}
-              </select>
-              <select class="select-box" data-cfg-num="ProBalanceTriggerSeconds">
-                ${[1, 2, 3, 5, 10]
-                  .map(
-                    (v) =>
-                      `<option value="${v}" ${cfg.ProBalanceTriggerSeconds === v ? "selected" : ""}>${v} с</option>`
-                  )
-                  .join("")}
-              </select>
+          `
+              : ""
+          }
+          ${toggleRow(
+            "WorkToGameFreezeEnabled",
+            "Work-to-Game Freeze (заморозка дерева процессов)",
+            "Замораживает браузеры, IDE и дочерние воркеры с разморозкой < 50 мс по Alt+Tab"
+          )}
+          ${toggleRow("FreezeHighVramBackgroundInGame", "Замораживать фон с высоким VRAM / GPU")}
+          ${
+            cfg.FreezeHighVramBackgroundInGame
+              ? `
+            <div class="sub-setting">
+              <div class="setting-row" ${tipAttr("VramFreezeThresholdMb")}>
+                <span>Порог VRAM для заморозки (Alt+Tab &lt; 50 мс)</span>
+                <select class="select-box" data-cfg-num="VramFreezeThresholdMb">
+                  ${[100, 150, 250, 400]
+                    .map(
+                      (v) =>
+                        `<option value="${v}" ${cfg.VramFreezeThresholdMb === v ? "selected" : ""}>${v} МБ</option>`
+                    )
+                    .join("")}
+                </select>
+              </div>
             </div>
-          </div>
+          `
+              : ""
+          }
         </div>
 
+        ${advBox(
+          "cpu_adv",
+          "Экспертные параметры: Session 0, Standby RAM и ProBalance",
+          `
+            ${toggleRow("ThrottleSession0BackgroundInGame", "Ограничивать безопасные системные службы (Session 0 без заморозки)")}
+            ${toggleRow(
+              "PurgeStandbyMemoryEnabled",
+              "Автоочистка Standby RAM",
+              "",
+              `<button type="button" class="btn-sm" id="btn-purge-standby" ${tipAttr("purge_standby")}>Очистить сейчас</button>`
+            )}
+            ${
+              cfg.PurgeStandbyMemoryEnabled
+                ? `
+              <div class="sub-setting">
+                <div class="setting-row" ${tipAttr("StandbyPurgeThresholdMb")}>
+                  <span>Очищать Low-Priority + объединять ниже порога</span>
+                  <select class="select-box" data-cfg-num="StandbyPurgeThresholdMb">
+                    ${[1024, 1536, 2048, 3072, 4096]
+                      .map(
+                        (v) =>
+                          `<option value="${v}" ${cfg.StandbyPurgeThresholdMb === v ? "selected" : ""}>${v} МБ</option>`
+                      )
+                      .join("")}
+                  </select>
+                </div>
+              </div>
+            `
+                : ""
+            }
+            ${toggleRow("ProBalanceEnabled", "ProBalance (сдерживание всплесков CPU вне игр)")}
+            ${
+              cfg.ProBalanceEnabled
+                ? `
+              <div class="sub-setting">
+                <div class="setting-row" ${tipAttr("ProBalanceCpuThresholdPercent")}>
+                  <span>Порог и длительность срабатывания</span>
+                  <div style="display:flex; gap:6px;">
+                    <select class="select-box" data-cfg-num="ProBalanceCpuThresholdPercent">
+                      ${[10, 15, 20, 30, 40, 50]
+                        .map(
+                          (v) =>
+                            `<option value="${v}" ${cfg.ProBalanceCpuThresholdPercent === v ? "selected" : ""}>CPU ≥ ${v}%</option>`
+                        )
+                        .join("")}
+                    </select>
+                    <select class="select-box" data-cfg-num="ProBalanceTriggerSeconds">
+                      ${[1, 2, 3, 5, 10]
+                        .map(
+                          (v) =>
+                            `<option value="${v}" ${cfg.ProBalanceTriggerSeconds === v ? "selected" : ""}>${v} с</option>`
+                        )
+                        .join("")}
+                    </select>
+                  </div>
+                </div>
+              </div>
+            `
+                : ""
+            }
+          `
+        )}
+      `;
+    } else if (state.settingsTab === "system") {
+      bodyHtml = `
         <div class="settings-card">
-          <div class="settings-card-title">Система, экран, ноутбук и сеть</div>
-          ${chk("PauseLiveWallpapersInGame", "Ставить живые обои на паузу (Wallpaper Engine / Lively)")}
-          ${chk("MaximizeDisplayRefreshRateInGame", "Максимум герцовки основного монитора в игре (с откатом)")}
-          ${chk("DisableSecondaryMonitorsInGame", "Отключать доп. мониторы в игре (только основной, с откатом)")}
-          ${chk("HighTimerResolutionInGame", "Высокое разрешение системного таймера (0.5 ms)")}
-          ${chk("PreferHighPerfGpuForGames", "Предпочитать dGPU для найденных игр")}
-          <div class="setting-row">
-            ${chk("SwitchPowerPlanInGame", "Схема питания в игре")}
-            <select class="select-box" id="cfg-power-plan" style="max-width:215px;">
-              ${plans
-                .map(
-                  (p) =>
-                    `<option value="${esc(p.guid_string)}" ${(cfg.GamePowerPlanGuid || "").toLowerCase() === p.guid_string.toLowerCase() ? "selected" : ""}>${esc(p.name)}</option>`
-                )
-                .join("")}
-            </select>
-          </div>
-          ${chk("UseRelaxedProfileOnBattery", "Мягкий профиль для ноутбука при питании от батареи")}
-          ${chk("BatteryDisableHighTimer", "Отключать 0.5 мс таймер при работе от батареи")}
-          <div class="setting-row">
-            ${chk("BatteryAutoSwitchPowerPlan", "Схема от батареи")}
-            <select class="select-box" id="cfg-battery-plan" style="max-width:215px;">
-              ${plans
-                .map(
-                  (p) =>
-                    `<option value="${esc(p.guid_string)}" ${(cfg.BatteryPowerPlanGuid || "").toLowerCase() === p.guid_string.toLowerCase() ? "selected" : ""}>${esc(p.name)}</option>`
-                )
-                .join("")}
-            </select>
-          </div>
-          <div class="setting-row">
-            <span>Действие для фона от батареи</span>
-            <select class="select-box" data-cfg-val="BatteryDefaultAction">
-              <option value="EcoQoSOnly" ${cfg.BatteryDefaultAction === "EcoQoSOnly" ? "selected" : ""}>Только EcoQoS</option>
-              <option value="BelowNormal" ${cfg.BatteryDefaultAction === "BelowNormal" ? "selected" : ""}>Ниже обычного + EcoQoS</option>
-              <option value="Idle" ${cfg.BatteryDefaultAction === "Idle" ? "selected" : ""}>Низкий (Idle) + EcoQoS</option>
-            </select>
-          </div>
-          ${chk("PauseWindowsUpdateInGame", "Приостанавливать Windows Update и Delivery Optimization")}
-          ${chk("PauseWindowsSearchInGame", "Приостанавливать индексацию Windows Search (WSearch)")}
-          ${chk("PauseBackgroundUpdatersInGame", "Агрессивно приостанавливать фоновые апдейтеры (браузеры, Office, Adobe, облака)")}
-          ${chk("DeferDefenderScanInGame", "Откладывать плановую проверку Защитника Windows")}
-          ${chk("PrioritizeGameNetworkDscp", "Приоритет сетевого трафика игры (DSCP 46)")}
-          <div class="setting-row">
-            ${chk("ThrottleBackgroundNetworkInGame", "Лимит скорости сети фона (КБ/с)")}
-            <select class="select-box" data-cfg-num="NetworkThrottleLimitKbps">
-              ${[128, 256, 512, 1024, 2048, 5120]
-                .map(
-                  (v) =>
-                    `<option value="${v}" ${cfg.NetworkThrottleLimitKbps === v ? "selected" : ""}>${v} КБ/с</option>`
-                )
-                .join("")}
-            </select>
-          </div>
-          <div class="setting-row">
-            ${chk("PingSpikeGuardEnabled", "Live Ping-Spike Guard (ETW в игре)")}
-            <div style="display:flex; gap:6px;">
-              <select class="select-box" data-cfg-num="PingSpikeThresholdKbps">
-                ${[256, 512, 1024, 2048, 5120]
-                  .map(
-                    (v) =>
-                      `<option value="${v}" ${cfg.PingSpikeThresholdKbps === v ? "selected" : ""}>≥ ${v} КБ/с</option>`
-                  )
-                  .join("")}
-              </select>
-              <select class="select-box" data-cfg-num="PingSpikeTriggerSeconds">
-                ${[1, 2, 3, 5, 10]
-                  .map(
-                    (v) =>
-                      `<option value="${v}" ${cfg.PingSpikeTriggerSeconds === v ? "selected" : ""}>${v} с</option>`
-                  )
-                  .join("")}
-              </select>
+          <div class="settings-card-title">Живые обои, таймер и питание</div>
+          ${toggleRow("PauseLiveWallpapersInGame", "Ставить живые обои на паузу (Wallpaper Engine / Lively)")}
+          ${toggleRow("HighTimerResolutionInGame", "Высокое разрешение системного таймера (0.5 ms)")}
+          ${toggleRow("PreferHighPerfGpuForGames", "Предпочитать дискретную видеокарту (dGPU) для игр")}
+          ${toggleRow("SwitchPowerPlanInGame", "Переключать схему электропитания во время игры")}
+          ${
+            cfg.SwitchPowerPlanInGame
+              ? `
+            <div class="sub-setting">
+              <div class="setting-row" ${tipAttr("GamePowerPlanGuid")}>
+                <span>Целевая схема питания</span>
+                <select class="select-box" id="cfg-power-plan" style="max-width:240px;">
+                  ${plans
+                    .map(
+                      (p) =>
+                        `<option value="${esc(p.guid_string)}" ${(cfg.GamePowerPlanGuid || "").toLowerCase() === p.guid_string.toLowerCase() ? "selected" : ""}>${esc(p.name)}</option>`
+                    )
+                    .join("")}
+                </select>
+              </div>
             </div>
-          </div>
-          ${chk("StutterBlameEnabled", "Live Stutter Blame Engine (ETW-детектор виновников фризов)")}
-          <div class="setting-row">
-            ${chk("StutterBlameAutoThrottle", "Авто-реакция на рецидивистов")}
-            <div style="display:flex; gap:6px;">
-              <select class="select-box" data-cfg-num="StutterBlameAutoThreshold">
-                ${[2, 3, 5]
-                  .map(
-                    (v) =>
-                      `<option value="${v}" ${cfg.StutterBlameAutoThreshold === v ? "selected" : ""}>${v} фриза/60с</option>`
-                  )
-                  .join("")}
-              </select>
-              <select class="select-box" data-cfg-val="StutterBlameAutoAction">
-                <option value="Idle" ${cfg.StutterBlameAutoAction === "Idle" ? "selected" : ""}>Idle</option>
-                <option value="Suspend" ${cfg.StutterBlameAutoAction === "Suspend" ? "selected" : ""}>Заморозить</option>
-              </select>
-            </div>
-          </div>
-          <div class="setting-row">
-            ${chk("TorrentControlEnabled", "Ограничивать торрент-клиент")}
-            <div style="display:flex; gap:6px;">
-              <select class="select-box" data-cfg-val="TorrentClientType">
-                <option value="qBittorrent" ${cfg.TorrentClientType === "qBittorrent" ? "selected" : ""}>qBittorrent</option>
-                <option value="Transmission" ${cfg.TorrentClientType === "Transmission" ? "selected" : ""}>Transmission</option>
-              </select>
-              <select class="select-box" data-cfg-val="TorrentActionMode">
-                <option value="AltSpeed" ${cfg.TorrentActionMode === "AltSpeed" ? "selected" : ""}>Alt-Speed</option>
-                <option value="PauseAll" ${cfg.TorrentActionMode === "PauseAll" ? "selected" : ""}>Пауза</option>
-              </select>
-            </div>
-          </div>
-          <div style="display:grid; grid-template-columns:1.3fr 0.7fr 0.7fr auto; gap:6px;">
-            <input type="text" class="input-sm" style="width:100%;" id="cfg-torrent-url" value="${esc(cfg.TorrentWebUiUrl || "")}" placeholder="http://127.0.0.1:8080" />
-            <input type="text" class="input-sm" style="width:100%;" id="cfg-torrent-user" value="${esc(cfg.TorrentUsername || "")}" placeholder="Логин" />
-            <input type="password" class="input-sm" style="width:100%;" id="cfg-torrent-pass" value="${esc(cfg.TorrentPassword || "")}" placeholder="Пароль" />
-            <button class="btn-sm" id="btn-test-torrent">Проверить</button>
-          </div>
+          `
+              : ""
+          }
+          ${toggleRow("PauseBackgroundUpdatersInGame", "Агрессивно приостанавливать фоновые апдейтеры")}
         </div>
-      </div>
 
-      <div class="card" style="padding:12px 18px;">
-        <div class="scope-row">
-          <div style="display:flex; gap:8px; flex-wrap:wrap;">
-            <button class="btn" id="btn-cfg-export">Экспорт настроек...</button>
-            <button class="btn" id="btn-cfg-import">Импорт настроек...</button>
-            <button class="btn" id="btn-prof-export">Экспорт профилей...</button>
-            <button class="btn" id="btn-prof-import">Импорт профилей...</button>
-            <button class="btn" id="btn-cfg-folder">Открыть папку конфига</button>
-            <button class="btn" id="btn-check-updates">${state.updateChecking ? "Проверка..." : "Проверить обновления"}</button>
+        ${
+          hasBattery
+            ? `
+          <div class="settings-card">
+            <div class="settings-card-title">Профиль ноутбука (питание от батареи)</div>
+            ${toggleRow("UseRelaxedProfileOnBattery", "Мягкий профиль при питании от батареи")}
+            ${toggleRow("BatteryDisableHighTimer", "Отключать 0.5 мс таймер от батареи")}
+            ${toggleRow("BatteryAutoSwitchPowerPlan", "Своя схема питания от батареи")}
+            ${
+              cfg.BatteryAutoSwitchPowerPlan
+                ? `
+              <div class="sub-setting">
+                <div class="setting-row" ${tipAttr("BatteryPowerPlanGuid")}>
+                  <span>Схема при работе от батареи</span>
+                  <select class="select-box" id="cfg-battery-plan" style="max-width:240px;">
+                    ${plans
+                      .map(
+                        (p) =>
+                          `<option value="${esc(p.guid_string)}" ${(cfg.BatteryPowerPlanGuid || "").toLowerCase() === p.guid_string.toLowerCase() ? "selected" : ""}>${esc(p.name)}</option>`
+                      )
+                      .join("")}
+                  </select>
+                </div>
+              </div>
+            `
+                : ""
+            }
+            <div class="setting-row" ${tipAttr("BatteryDefaultAction")}>
+              <span>Действие для фона от батареи</span>
+              <select class="select-box" data-cfg-val="BatteryDefaultAction">
+                <option value="EcoQoSOnly" ${cfg.BatteryDefaultAction === "EcoQoSOnly" ? "selected" : ""}>Только EcoQoS</option>
+                <option value="BelowNormal" ${cfg.BatteryDefaultAction === "BelowNormal" ? "selected" : ""}>Ниже обычного + EcoQoS</option>
+                <option value="Idle" ${cfg.BatteryDefaultAction === "Idle" ? "selected" : ""}>Низкий (Idle) + EcoQoS</option>
+              </select>
+            </div>
           </div>
-          <button class="btn-danger" id="btn-cfg-reset">Сбросить настройки по умолчанию</button>
+        `
+            : ""
+        }
+
+        ${advBox(
+          "sys_adv",
+          "Экспертные параметры: экран, обновления и службы Windows",
+          `
+            ${toggleRow("MaximizeDisplayRefreshRateInGame", "Максимум герцовки основного монитора в игре (с откатом)")}
+            ${toggleRow("DisableSecondaryMonitorsInGame", "Отключать доп. мониторы в игре (только основной, с откатом)")}
+            ${toggleRow("PauseWindowsUpdateInGame", "Приостанавливать Windows Update и Delivery Optimization")}
+            ${toggleRow("PauseWindowsSearchInGame", "Приостанавливать индексацию Windows Search (WSearch)")}
+            ${toggleRow("DeferDefenderScanInGame", "Откладывать плановую проверку Защитника Windows")}
+          `
+        )}
+      `;
+    } else if (state.settingsTab === "network") {
+      bodyHtml = `
+        <div class="settings-card">
+          <div class="settings-card-title">Сеть и ETW-контроль статтеров</div>
+          ${toggleRow("PrioritizeGameNetworkDscp", "Приоритет сетевого трафика игры (DSCP 46)")}
+          ${toggleRow("ThrottleBackgroundNetworkInGame", "Лимит скорости сети для фоновых процессов")}
+          ${
+            cfg.ThrottleBackgroundNetworkInGame
+              ? `
+            <div class="sub-setting">
+              <div class="setting-row" ${tipAttr("NetworkThrottleLimitKbps")}>
+                <span>Ограничение скорости фона</span>
+                <select class="select-box" data-cfg-num="NetworkThrottleLimitKbps">
+                  ${[128, 256, 512, 1024, 2048, 5120]
+                    .map(
+                      (v) =>
+                        `<option value="${v}" ${cfg.NetworkThrottleLimitKbps === v ? "selected" : ""}>${v} КБ/с</option>`
+                    )
+                    .join("")}
+                </select>
+              </div>
+            </div>
+          `
+              : ""
+          }
+          ${toggleRow(
+            "PingSpikeGuardEnabled",
+            "Live Ping-Spike Guard (ETW)",
+            "Прижимает фоновую загрузку во время игры без лишнего опроса сети"
+          )}
+          ${
+            cfg.PingSpikeGuardEnabled
+              ? `
+            <div class="sub-setting">
+              <div class="setting-row" ${tipAttr("PingSpikeThresholdKbps")}>
+                <span>Порог и задержка перехвата загрузки</span>
+                <div style="display:flex; gap:6px;">
+                  <select class="select-box" data-cfg-num="PingSpikeThresholdKbps">
+                    ${[256, 512, 1024, 2048, 5120]
+                      .map(
+                        (v) =>
+                          `<option value="${v}" ${cfg.PingSpikeThresholdKbps === v ? "selected" : ""}>≥ ${v} КБ/с</option>`
+                      )
+                      .join("")}
+                  </select>
+                  <select class="select-box" data-cfg-num="PingSpikeTriggerSeconds">
+                    ${[1, 2, 3, 5, 10]
+                      .map(
+                        (v) =>
+                          `<option value="${v}" ${cfg.PingSpikeTriggerSeconds === v ? "selected" : ""}>${v} с</option>`
+                      )
+                      .join("")}
+                  </select>
+                </div>
+              </div>
+            </div>
+          `
+              : ""
+          }
+          ${toggleRow("StutterBlameEnabled", "Live Stutter Blame Engine (ETW-детектор виновников фризов)")}
+          ${
+            cfg.StutterBlameEnabled
+              ? `
+            <div class="sub-setting">
+              ${toggleRow("StutterBlameAutoThrottle", "Авто-реакция на рецидивистов (Stutter Guard)")}
+              ${
+                cfg.StutterBlameAutoThrottle
+                  ? `
+                <div class="setting-row" ${tipAttr("StutterBlameAutoThreshold")}>
+                  <span>Срабатывание и мера</span>
+                  <div style="display:flex; gap:6px;">
+                    <select class="select-box" data-cfg-num="StutterBlameAutoThreshold">
+                      ${[2, 3, 5]
+                        .map(
+                          (v) =>
+                            `<option value="${v}" ${cfg.StutterBlameAutoThreshold === v ? "selected" : ""}>${v} фриза/60с</option>`
+                        )
+                        .join("")}
+                    </select>
+                    <select class="select-box" data-cfg-val="StutterBlameAutoAction">
+                      <option value="Idle" ${cfg.StutterBlameAutoAction === "Idle" ? "selected" : ""}>Idle</option>
+                      <option value="Suspend" ${cfg.StutterBlameAutoAction === "Suspend" ? "selected" : ""}>Заморозить</option>
+                    </select>
+                  </div>
+                </div>
+              `
+                  : ""
+              }
+            </div>
+          `
+              : ""
+          }
         </div>
-        ${updateBannerHtml}
-      </div>
+
+        ${advBox(
+          "net_torrent",
+          "Торрент-клиент (qBittorrent / Transmission / uTorrent)",
+          `
+            ${toggleRow("TorrentControlEnabled", "Автоматически ограничивать торрент-клиент во время игры")}
+            ${
+              cfg.TorrentControlEnabled
+                ? `
+              <div class="sub-setting">
+                <div class="setting-row" ${tipAttr("TorrentControlEnabled")}>
+                  <span>Клиент и режим</span>
+                  <div style="display:flex; gap:6px;">
+                    <select class="select-box" data-cfg-val="TorrentClientType">
+                      <option value="qBittorrent" ${cfg.TorrentClientType === "qBittorrent" ? "selected" : ""}>qBittorrent</option>
+                      <option value="Transmission" ${cfg.TorrentClientType === "Transmission" ? "selected" : ""}>Transmission</option>
+                      <option value="uTorrent" ${cfg.TorrentClientType === "uTorrent" ? "selected" : ""}>uTorrent</option>
+                    </select>
+                    <select class="select-box" data-cfg-val="TorrentActionMode">
+                      <option value="AltSpeed" ${cfg.TorrentActionMode === "AltSpeed" ? "selected" : ""}>Alt-Speed</option>
+                      <option value="PauseAll" ${cfg.TorrentActionMode === "PauseAll" ? "selected" : ""}>Пауза</option>
+                    </select>
+                  </div>
+                </div>
+                <div style="display:grid; grid-template-columns:1.3fr 0.7fr 0.7fr auto; gap:6px;" ${tipAttr("TorrentWebUi")}>
+                  <input type="text" class="input-sm" style="width:100%;" id="cfg-torrent-url" value="${esc(cfg.TorrentWebUiUrl || "")}" placeholder="http://127.0.0.1:8080" />
+                  <input type="text" class="input-sm" style="width:100%;" id="cfg-torrent-user" value="${esc(cfg.TorrentUsername || "")}" placeholder="Логин" />
+                  <input type="password" class="input-sm" style="width:100%;" id="cfg-torrent-pass" value="${esc(cfg.TorrentPassword || "")}" placeholder="Пароль" />
+                  <button type="button" class="btn-sm" id="btn-test-torrent">Проверить</button>
+                </div>
+              </div>
+            `
+                : ""
+            }
+          `,
+          Boolean(cfg.TorrentControlEnabled)
+        )}
+      `;
+    }
+
+    ws.innerHTML = `
+      ${renderSettingsSubnavHtml(
+        state.settingsTab,
+        `<span class="mono" style="color:var(--text-muted);">GameFocus v${esc(b.app_version || "1.0.0")}</span>`
+      )}
+      <div class="settings-stack">${bodyHtml}</div>
     `;
 
-    document.getElementById("btn-set-tab-diag").addEventListener("click", () => {
-      state.settingsTab = "diagnostics";
-      renderCurrentTab();
+    wireSettingsSubnav(ws);
+    ws.querySelectorAll("details[data-adv-id]").forEach((det) => {
+      det.addEventListener("toggle", () => {
+        state.settingsAdvOpen[det.getAttribute("data-adv-id")] = det.open;
+      });
     });
 
-    const saveConfig = async (reEvaluate = true) => {
+    const saveConfig = async (reEvaluate = true, rerenderAfter = false) => {
+      const prevScroll = ws.scrollTop;
       const payload = await invokeCmd("update_config", { config: cfg, reEvaluate });
       b.config = payload.config;
       b.hotkey_ok = payload.hotkey_ok;
       b.startup_synced = payload.startup_synced;
       applyTheme(payload.resolved_theme);
+      if (rerenderAfter && state.tab === "settings") {
+        renderCurrentTab();
+        ws.scrollTop = prevScroll;
+      }
     };
+
+    ws.querySelectorAll("[data-set-preset]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const kind = btn.getAttribute("data-set-preset");
+        const pickPerfPlan = () =>
+          (
+            plans.find((p) => (p.guid_string || "").toLowerCase().startsWith("e9a42b02")) ||
+            plans.find((p) => (p.guid_string || "").toLowerCase().startsWith("8c5e7fda"))
+          )?.guid_string;
+
+        if (kind === "laptop") {
+          Object.assign(cfg, {
+            DefaultAction: "EcoQoSOnly",
+            BoostActiveGamePriority: false,
+            RestrictBackgroundCpuAffinity: false,
+            HighTimerResolutionInGame: false,
+            LowerBackgroundIoPriority: true,
+            LowerBackgroundMemoryPriority: true,
+            SmartTrimEnabled: true,
+            SmartTrimMemoryThresholdPercent: 60,
+            SmartTrimOnGameStart: true,
+            WorkToGameFreezeEnabled: false,
+            FreezeHighVramBackgroundInGame: false,
+            PurgeStandbyMemoryEnabled: false,
+            PauseLiveWallpapersInGame: true,
+            UseRelaxedProfileOnBattery: true,
+            BatteryDisableHighTimer: true,
+            PingSpikeGuardEnabled: true,
+            StutterBlameEnabled: true,
+            StutterBlameAutoThrottle: true,
+            StutterBlameAutoAction: "Idle",
+          });
+          showToast("Применён пресет «Ноутбук»");
+        } else if (kind === "balanced") {
+          Object.assign(cfg, {
+            DefaultAction: "BelowNormal",
+            BoostActiveGamePriority: true,
+            RestrictBackgroundCpuAffinity: true,
+            HighTimerResolutionInGame: true,
+            LowerBackgroundIoPriority: true,
+            LowerBackgroundMemoryPriority: true,
+            SmartTrimEnabled: true,
+            SmartTrimMemoryThresholdPercent: 60,
+            SmartTrimOnGameStart: true,
+            WorkToGameFreezeEnabled: false,
+            FreezeHighVramBackgroundInGame: false,
+            PurgeStandbyMemoryEnabled: false,
+            PauseLiveWallpapersInGame: true,
+            PauseBackgroundUpdatersInGame: true,
+            PingSpikeGuardEnabled: true,
+            StutterBlameEnabled: true,
+            StutterBlameAutoThrottle: true,
+            StutterBlameAutoAction: "Idle",
+          });
+          showToast("Применён пресет «Баланс»");
+        } else if (kind === "max_fps") {
+          const perfGuid = pickPerfPlan();
+          Object.assign(cfg, {
+            DefaultAction: "Idle",
+            BoostActiveGamePriority: true,
+            RestrictBackgroundCpuAffinity: true,
+            HighTimerResolutionInGame: true,
+            LowerBackgroundIoPriority: true,
+            LowerBackgroundMemoryPriority: true,
+            ThrottleSession0BackgroundInGame: true,
+            SmartTrimEnabled: true,
+            SmartTrimMemoryThresholdPercent: 0,
+            SmartTrimOnGameStart: true,
+            WorkToGameFreezeEnabled: true,
+            FreezeHighVramBackgroundInGame: true,
+            PurgeStandbyMemoryEnabled: true,
+            PauseLiveWallpapersInGame: true,
+            PauseWindowsUpdateInGame: true,
+            PauseWindowsSearchInGame: true,
+            PauseBackgroundUpdatersInGame: true,
+            PrioritizeGameNetworkDscp: true,
+            PingSpikeGuardEnabled: true,
+            StutterBlameEnabled: true,
+            StutterBlameAutoThrottle: true,
+            StutterBlameAutoAction: "Suspend",
+            SwitchPowerPlanInGame: Boolean(perfGuid),
+          });
+          if (perfGuid) cfg.GamePowerPlanGuid = perfGuid;
+          showToast("Применён пресет «Максимум FPS»");
+        }
+        await saveConfig(true, true);
+      });
+    });
 
     ws.querySelectorAll("[data-cfg-bool]").forEach((cb) => {
       cb.addEventListener("change", () => {
         cfg[cb.getAttribute("data-cfg-bool")] = cb.checked;
-        saveConfig(true);
+        saveConfig(true, true);
       });
     });
     ws.querySelectorAll("[data-cfg-num]").forEach((sel) => {
       sel.addEventListener("change", () => {
         cfg[sel.getAttribute("data-cfg-num")] = Number(sel.value);
-        saveConfig(true);
+        saveConfig(true, false);
       });
     });
     ws.querySelectorAll("[data-cfg-val]").forEach((sel) => {
       sel.addEventListener("change", async () => {
         cfg[sel.getAttribute("data-cfg-val")] = sel.value;
-        await saveConfig(true);
+        await saveConfig(true, false);
       });
     });
 
-    document.getElementById("cfg-power-plan").addEventListener("change", (e) => {
+    document.getElementById("cfg-power-plan")?.addEventListener("change", (e) => {
       cfg.GamePowerPlanGuid = e.target.value;
-      saveConfig(true);
+      saveConfig(true, false);
     });
-    document.getElementById("cfg-battery-plan").addEventListener("change", (e) => {
+    document.getElementById("cfg-battery-plan")?.addEventListener("change", (e) => {
       cfg.BatteryPowerPlanGuid = e.target.value;
-      saveConfig(true);
+      saveConfig(true, false);
     });
-    document.getElementById("cfg-torrent-url").addEventListener("change", (e) => {
+    document.getElementById("cfg-torrent-url")?.addEventListener("change", (e) => {
       cfg.TorrentWebUiUrl = e.target.value.trim();
-      saveConfig(false);
+      saveConfig(false, false);
     });
-    document.getElementById("cfg-torrent-user").addEventListener("change", (e) => {
+    document.getElementById("cfg-torrent-user")?.addEventListener("change", (e) => {
       cfg.TorrentUsername = e.target.value;
-      saveConfig(false);
+      saveConfig(false, false);
     });
-    document.getElementById("cfg-torrent-pass").addEventListener("change", (e) => {
+    document.getElementById("cfg-torrent-pass")?.addEventListener("change", (e) => {
       cfg.TorrentPassword = e.target.value;
-      saveConfig(false);
+      saveConfig(false, false);
     });
 
-    document.getElementById("btn-test-hud").addEventListener("click", async () => {
+    document.getElementById("btn-test-hud")?.addEventListener("click", async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
       const res = await invokeCmd("test_hud_toast");
       showToast(res.message);
     });
-    document.getElementById("btn-purge-standby").addEventListener("click", async () => {
+    document.getElementById("btn-purge-standby")?.addEventListener("click", async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
       const res = await invokeCmd("purge_standby_now");
       showToast(res.message);
     });
-    document.getElementById("btn-test-torrent").addEventListener("click", async () => {
+    document.getElementById("btn-test-torrent")?.addEventListener("click", async () => {
       const res = await invokeCmd("test_torrent_connection");
       showToast(res.message);
     });
-    document.getElementById("btn-refresh-discord").addEventListener("click", async () => {
+    document.getElementById("btn-refresh-discord")?.addEventListener("click", async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
       showToast("Загрузка базы игр Discord...");
       const res = await invokeCmd("refresh_discord_db");
       if (res.discord_stats) b.discord_stats = res.discord_stats;
@@ -2076,27 +2588,30 @@
       renderCurrentTab();
     });
 
-    document.getElementById("btn-hotkey-rec").addEventListener("click", () => {
+    document.getElementById("btn-hotkey-rec")?.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
       state.isRecordingHotkey = !state.isRecordingHotkey;
       state.hotkeyHint = state.isRecordingHotkey
         ? "Нажмите комбинацию клавиш (Esc для отмены)"
         : "";
       renderCurrentTab();
     });
-    document.getElementById("btn-hotkey-reset").addEventListener("click", async () => {
+    document.getElementById("btn-hotkey-reset")?.addEventListener("click", async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
       state.isRecordingHotkey = false;
       state.hotkeyHint = "";
       cfg.GlobalHotkeyPreset = "Ctrl+Alt+G";
       cfg.GlobalHotkeyEnabled = true;
-      await saveConfig(false);
-      renderCurrentTab();
+      await saveConfig(false, true);
     });
 
-    document.getElementById("btn-cfg-export").addEventListener("click", async () => {
+    document.getElementById("btn-cfg-export")?.addEventListener("click", async () => {
       const res = await invokeCmd("export_config_dialog");
       if (res.message) showToast(res.message);
     });
-    document.getElementById("btn-cfg-import").addEventListener("click", async () => {
+    document.getElementById("btn-cfg-import")?.addEventListener("click", async () => {
       const res = await invokeCmd("import_config_dialog");
       if (res.config) {
         state.bootstrap = await invokeCmd("get_bootstrap_state");
@@ -2105,11 +2620,11 @@
       }
       if (res.message) showToast(res.message);
     });
-    document.getElementById("btn-prof-export").addEventListener("click", async () => {
+    document.getElementById("btn-prof-export")?.addEventListener("click", async () => {
       const res = await invokeCmd("export_profiles_dialog");
       if (res.message) showToast(res.message);
     });
-    document.getElementById("btn-prof-import").addEventListener("click", async () => {
+    document.getElementById("btn-prof-import")?.addEventListener("click", async () => {
       const res = await invokeCmd("import_profiles_dialog");
       if (res.config) {
         b.config = res.config;
@@ -2117,10 +2632,10 @@
       }
       if (res.message) showToast(res.message);
     });
-    document.getElementById("btn-cfg-folder").addEventListener("click", () => {
+    document.getElementById("btn-cfg-folder")?.addEventListener("click", () => {
       invokeCmd("open_config_folder");
     });
-    document.getElementById("btn-check-updates").addEventListener("click", async () => {
+    document.getElementById("btn-check-updates")?.addEventListener("click", async () => {
       if (state.updateChecking) return;
       state.updateChecking = true;
       renderCurrentTab();
@@ -2138,7 +2653,7 @@
         await invokeCmd("open_release_url", { url: state.updateCheck.release_url });
       }
     });
-    document.getElementById("btn-cfg-reset").addEventListener("click", async () => {
+    document.getElementById("btn-cfg-reset")?.addEventListener("click", async () => {
       state.bootstrap = await invokeCmd("reset_defaults");
       applyTheme(state.bootstrap.resolved_theme);
       showToast("Настройки сброшены по умолчанию");
@@ -2237,7 +2752,7 @@
 
     document.getElementById("profile-modal-body").innerHTML = `
       <div class="profile-form-grid">
-        <div class="profile-row">
+        <div class="profile-row" ${tipAttr("pm_mode")}>
           <span>Режим профиля</span>
           <select class="select-box" id="pm-mode">
             <option value="Default" ${(ov.Mode || "Default") === "Default" ? "selected" : ""}>Обычный</option>
@@ -2245,7 +2760,7 @@
             <option value="Competitive" ${ov.Mode === "Competitive" ? "selected" : ""}>Турнирный</option>
           </select>
         </div>
-        <div class="profile-row">
+        <div class="profile-row" ${tipAttr("pm_default_action")}>
           <span>Действие для фона по умолчанию</span>
           <select class="select-box" id="pm-default-action">
             <option value="">По умолчанию (${esc(ACTION_LABELS[cfg.DefaultAction] || cfg.DefaultAction)})</option>
@@ -2257,19 +2772,19 @@
               .join("")}
           </select>
         </div>
-        <div class="profile-row">
+        <div class="profile-row" ${tipAttr("RestrictBackgroundCpuAffinity")}>
           <span>Изолировать фон через CPU Sets (${esc(topoSummary)})</span>
           ${triSelectHtml("pm-cpu-sets", ov.IsolateBackgroundCpuSets, cfg.RestrictBackgroundCpuAffinity)}
         </div>
-        <div class="profile-row">
+        <div class="profile-row" ${tipAttr("BoostActiveGamePriority")}>
           <span>Повышать приоритет процесса игры</span>
           ${triSelectHtml("pm-boost-prio", ov.BoostGamePriority, cfg.BoostActiveGamePriority)}
         </div>
-        <div class="profile-row">
+        <div class="profile-row" ${tipAttr("SwitchPowerPlanInGame")}>
           <span>Переключать схему питания в игре</span>
           ${triSelectHtml("pm-power-plan-en", ov.SwitchPowerPlan, cfg.SwitchPowerPlanInGame)}
         </div>
-        <div class="profile-row">
+        <div class="profile-row" ${tipAttr("GamePowerPlanGuid")}>
           <span>Схема питания для этой игры</span>
           <select class="select-box" id="pm-power-plan-guid">
             <option value="">По умолчанию (из общих настроек)</option>
@@ -2281,31 +2796,31 @@
               .join("")}
           </select>
         </div>
-        <div class="profile-row">
+        <div class="profile-row" ${tipAttr("HighTimerResolutionInGame")}>
           <span>Системный таймер 0.5 мс</span>
           ${triSelectHtml("pm-timer", ov.HighTimerResolution, cfg.HighTimerResolutionInGame)}
         </div>
-        <div class="profile-row">
+        <div class="profile-row" ${tipAttr("SmartTrimEnabled")}>
           <span>SmartTrim фоновой RAM</span>
           ${triSelectHtml("pm-smart-trim", ov.SmartTrimEnabled, cfg.SmartTrimEnabled)}
         </div>
-        <div class="profile-row">
+        <div class="profile-row" ${tipAttr("LowerBackgroundIoPriority")}>
           <span>Снижать дисковый I/O приоритет фона</span>
           ${triSelectHtml("pm-io-prio", ov.LowerBackgroundIoPriority, cfg.LowerBackgroundIoPriority)}
         </div>
-        <div class="profile-row">
+        <div class="profile-row" ${tipAttr("LowerBackgroundMemoryPriority")}>
           <span>Снижать Memory Priority фона</span>
           ${triSelectHtml("pm-mem-prio", ov.LowerBackgroundMemoryPriority, cfg.LowerBackgroundMemoryPriority)}
         </div>
-        <div class="profile-row">
+        <div class="profile-row" ${tipAttr("PrioritizeGameNetworkDscp")}>
           <span>Приоритет сети игры (DSCP 46)</span>
           ${triSelectHtml("pm-dscp", ov.PrioritizeGameNetworkDscp, cfg.PrioritizeGameNetworkDscp)}
         </div>
-        <div class="profile-row">
+        <div class="profile-row" ${tipAttr("ThrottleBackgroundNetworkInGame")}>
           <span>Ограничение скорости сети фона (QoS)</span>
           ${triSelectHtml("pm-net-throttle", ov.ThrottleBackgroundNetwork, cfg.ThrottleBackgroundNetworkInGame)}
         </div>
-        <div class="profile-row">
+        <div class="profile-row" ${tipAttr("NetworkThrottleLimitKbps")}>
           <span>Лимит скорости фона (КБ/с)</span>
           <select class="select-box" id="pm-net-kbps">
             <option value="">По умолчанию (${cfg.NetworkThrottleLimitKbps || 512} КБ/с)</option>
@@ -2317,43 +2832,43 @@
               .join("")}
           </select>
         </div>
-        <div class="profile-row">
+        <div class="profile-row" ${tipAttr("EnableDoNotDisturbInGame")}>
           <span>Режим «Не беспокоить» (DND)</span>
           ${triSelectHtml("pm-dnd", ov.EnableDoNotDisturb, cfg.EnableDoNotDisturbInGame)}
         </div>
-        <div class="profile-row">
+        <div class="profile-row" ${tipAttr("PauseWindowsUpdateInGame")}>
           <span>Пауза Windows Update</span>
           ${triSelectHtml("pm-wu", ov.PauseWindowsUpdate, cfg.PauseWindowsUpdateInGame)}
         </div>
-        <div class="profile-row">
+        <div class="profile-row" ${tipAttr("PauseWindowsSearchInGame")}>
           <span>Пауза Windows Search</span>
           ${triSelectHtml("pm-wsearch", ov.PauseWindowsSearch, cfg.PauseWindowsSearchInGame)}
         </div>
-        <div class="profile-row">
+        <div class="profile-row" ${tipAttr("WorkToGameFreezeEnabled")}>
           <span>Work-to-Game Freeze (браузеры / IDE / Electron)</span>
           ${triSelectHtml("pm-work-freeze", ov.WorkToGameFreeze, cfg.WorkToGameFreezeEnabled)}
         </div>
-        <div class="profile-row">
+        <div class="profile-row" ${tipAttr("PauseBackgroundUpdatersInGame")}>
           <span>Пауза фоновых апдейтеров</span>
           ${triSelectHtml("pm-updaters", ov.PauseBackgroundUpdaters, cfg.PauseBackgroundUpdatersInGame)}
         </div>
-        <div class="profile-row">
+        <div class="profile-row" ${tipAttr("PingSpikeGuardEnabled")}>
           <span>Live Ping-Spike Guard (ETW)</span>
           ${triSelectHtml("pm-ping-guard", ov.PingSpikeGuard, cfg.PingSpikeGuardEnabled)}
         </div>
-        <div class="profile-row">
+        <div class="profile-row" ${tipAttr("StutterBlameEnabled")}>
           <span>Live Stutter Blame Engine (ETW)</span>
           ${triSelectHtml("pm-stutter-blame", ov.StutterBlame, cfg.StutterBlameEnabled)}
         </div>
-        <div class="profile-row">
+        <div class="profile-row" ${tipAttr("StutterBlameAutoThrottle")}>
           <span>Авто-реакция Stutter Blame</span>
           ${triSelectHtml("pm-stutter-auto", ov.StutterBlameAutoThrottle, cfg.StutterBlameAutoThrottle)}
         </div>
-        <div class="profile-row">
+        <div class="profile-row" ${tipAttr("PauseLiveWallpapersInGame")}>
           <span>Пауза живых обоев в игре</span>
           ${triSelectHtml("pm-wallpapers", ov.PauseLiveWallpapers, cfg.PauseLiveWallpapersInGame)}
         </div>
-        <div class="profile-row">
+        <div class="profile-row" ${tipAttr("FreezeHighVramBackgroundInGame")}>
           <span>Заморозка фона с высоким VRAM</span>
           ${triSelectHtml("pm-vram-freeze", ov.FreezeHighVramBackground, cfg.FreezeHighVramBackgroundInGame)}
         </div>
@@ -2454,6 +2969,7 @@
   }
 
   async function init() {
+    initTooltips();
     // Nav clicks
     document.querySelectorAll("#rail-nav .rail-btn").forEach((btn) => {
       btn.addEventListener("click", () => {

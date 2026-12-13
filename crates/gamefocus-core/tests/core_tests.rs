@@ -3225,3 +3225,148 @@ fn test_system_diagnostics_returns_core_checks() {
     assert!(items.iter().any(|i| i.id == "timer_resolution"));
     assert!(items.iter().any(|i| i.id == "usb_pcie_pm"));
 }
+
+#[test]
+fn test_system_diagnostics_actions_and_unknown_action_safety() {
+    let pps = PowerPlanService;
+    let items_enabled = SystemDiagnosticsService.run_all_with_timer_flag(&pps, true);
+    let items_disabled = SystemDiagnosticsService.run_all_with_timer_flag(&pps, false);
+
+    for id in [
+        "game_mode",
+        "hags",
+        "vbs_hvci",
+        "mpo",
+        "game_dvr",
+        "power_plan",
+        "timer_resolution",
+    ] {
+        let item = items_enabled.iter().find(|i| i.id == id).unwrap();
+        assert!(!item.actions.is_empty(), "expected action button for {}", id);
+    }
+
+    let t_on = items_enabled
+        .iter()
+        .find(|i| i.id == "timer_resolution")
+        .unwrap();
+    let t_off = items_disabled
+        .iter()
+        .find(|i| i.id == "timer_resolution")
+        .unwrap();
+    assert!(!t_on.actions[0].enable);
+    assert!(t_off.actions[0].enable);
+
+    let usb_item = items_enabled.iter().find(|i| i.id == "usb_pcie_pm").unwrap();
+    assert!(usb_item
+        .actions
+        .iter()
+        .any(|a| a.action_id == "usb_suspend" || a.action_id == "pcie_aspm")
+        || usb_item.current_value == "Не определено");
+
+    let bad = SystemDiagnosticsService.apply_action("unknown_id", false, &pps);
+    assert!(!bad.ok);
+}
+
+#[test]
+fn test_torrent_control_utorrent_mock_server() {
+    use gamefocus_core::services::torrent::{normalize_utorrent_base, parse_utorrent_token};
+
+    assert_eq!(
+        normalize_utorrent_base("http://127.0.0.1:8080/gui/"),
+        "http://127.0.0.1:8080"
+    );
+    assert_eq!(
+        parse_utorrent_token("<html><body><div id='token' style='display:none;'>TOK123</div></body></html>")
+            .as_deref(),
+        Some("TOK123")
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let dl_rate = Arc::new(Mutex::new(0i64));
+    let paused = Arc::new(Mutex::new(false));
+    let dl_srv = Arc::clone(&dl_rate);
+    let paused_srv = Arc::clone(&paused);
+
+    thread::spawn(move || {
+        for stream in listener.incoming().take(12) {
+            let Ok(mut s) = stream else { break };
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 2048];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let first_line = req.lines().next().unwrap_or("");
+
+            let (extra_hdr, body) = if first_line.contains("/gui/token.html") {
+                (
+                    "Set-Cookie: GUID=abc123; path=/\r\n",
+                    "<html><div id='token'>TOK99</div></html>".to_string(),
+                )
+            } else if first_line.contains("action=getsettings") {
+                let cur = *dl_srv.lock().unwrap();
+                (
+                    "",
+                    format!(
+                        r#"{{"build":46096,"settings":[["max_dl_rate",0,"{}"],["max_ul_rate",0,"0"]]}}"#,
+                        cur
+                    ),
+                )
+            } else if first_line.contains("action=setsetting") {
+                if let Some(after) = first_line.split("s=max_dl_rate&v=").nth(1) {
+                    if let Some(val_str) = after.split('&').next() {
+                        if let Ok(v) = val_str.parse::<i64>() {
+                            *dl_srv.lock().unwrap() = v;
+                        }
+                    }
+                }
+                ("", r#"{"build":46096}"#.to_string())
+            } else if first_line.contains("list=1") {
+                ("", r#"{"torrents":[["HASH1",137,"Sample"]]}"#.to_string())
+            } else if first_line.contains("action=pause&hash=HASH1") {
+                *paused_srv.lock().unwrap() = true;
+                ("", r#"{"build":46096}"#.to_string())
+            } else if first_line.contains("action=unpause&hash=HASH1") {
+                *paused_srv.lock().unwrap() = false;
+                ("", r#"{"build":46096}"#.to_string())
+            } else {
+                ("", "{}".to_string())
+            };
+
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                extra_hdr,
+                body.len(),
+                body
+            );
+            let _ = s.write_all(resp.as_bytes());
+            let _ = s.flush();
+            let _ = s.shutdown(std::net::Shutdown::Write);
+        }
+    });
+
+    let mut tc = TorrentControlService::default();
+    let mut cfg = AppConfig::create_default();
+    cfg.torrent_control_enabled = true;
+    cfg.torrent_client_type = "uTorrent".into();
+    cfg.torrent_web_ui_url = format!("http://127.0.0.1:{}/gui", port);
+    cfg.torrent_username = "admin".into();
+    cfg.network_throttle_limit_kbps = 256;
+
+    let (ok, msg) = tc.test_connection(&cfg);
+    assert!(ok, "{}", msg);
+    assert!(msg.contains("46096"));
+
+    // AltSpeed mode
+    cfg.torrent_action_mode = "AltSpeed".into();
+    assert!(tc.engage(&cfg));
+    assert_eq!(*dl_rate.lock().unwrap(), 256);
+    tc.restore(&cfg);
+    assert_eq!(*dl_rate.lock().unwrap(), 0);
+
+    // PauseAll mode
+    cfg.torrent_action_mode = "PauseAll".into();
+    assert!(tc.engage(&cfg));
+    assert!(*paused.lock().unwrap());
+    tc.restore(&cfg);
+    assert!(!*paused.lock().unwrap());
+}

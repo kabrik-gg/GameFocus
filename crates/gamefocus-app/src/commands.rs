@@ -891,10 +891,63 @@ pub fn test_hud_toast(state: State<'_, AppState>) -> ActionFeedback {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct DiagnosticToggleResponse {
+    pub ok: bool,
+    pub message: String,
+    pub requires_reboot: bool,
+    pub items: Vec<DiagnosticCheckItem>,
+    pub config: Option<AppConfig>,
+}
+
 #[tauri::command]
-pub fn run_system_diagnostics() -> Vec<DiagnosticCheckItem> {
+pub fn run_system_diagnostics(state: State<'_, AppState>) -> Vec<DiagnosticCheckItem> {
+    let high_timer = state.inner.lock().unwrap().config.high_timer_resolution_in_game;
     let pps = PowerPlanService;
-    SystemDiagnosticsService.run_all(&pps)
+    SystemDiagnosticsService.run_all_with_timer_flag(&pps, high_timer)
+}
+
+#[tauri::command]
+pub fn apply_diagnostic_action(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    action_id: String,
+    enable: bool,
+) -> Result<DiagnosticToggleResponse, String> {
+    let pps = PowerPlanService;
+    if action_id == "timer_resolution" {
+        let mut cfg = state.inner.lock().unwrap().config.clone();
+        cfg.high_timer_resolution_in_game = enable;
+        let (saved, _, _, _) = persist_and_apply_config(&app, &state, cfg, true)?;
+        let msg = if enable {
+            "Автопереключение системного таймера 0.5 мс в играх включено".to_string()
+        } else {
+            "Автопереключение системного таймера 0.5 мс в играх выключено".to_string()
+        };
+        state.monitor.log_external_message(&msg);
+        let items = SystemDiagnosticsService.run_all_with_timer_flag(&pps, enable);
+        return Ok(DiagnosticToggleResponse {
+            ok: true,
+            message: msg,
+            requires_reboot: false,
+            items,
+            config: Some(saved),
+        });
+    }
+
+    let outcome = SystemDiagnosticsService.apply_action(&action_id, enable, &pps);
+    if !outcome.message.is_empty() {
+        state.monitor.log_external_message(&outcome.message);
+    }
+    let high_timer = state.inner.lock().unwrap().config.high_timer_resolution_in_game;
+    let items = SystemDiagnosticsService.run_all_with_timer_flag(&pps, high_timer);
+    Ok(DiagnosticToggleResponse {
+        ok: outcome.ok,
+        message: outcome.message,
+        requires_reboot: outcome.requires_reboot,
+        items,
+        config: None,
+    })
 }
 
 #[tauri::command]

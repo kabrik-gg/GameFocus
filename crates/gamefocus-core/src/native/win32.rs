@@ -286,6 +286,15 @@ struct PowrprofApi {
             *mut u32,
         ) -> u32,
     >,
+    power_write_ac_value_index: Option<
+        unsafe extern "system" fn(
+            *mut c_void,
+            *const GuidRaw,
+            *const GuidRaw,
+            *const GuidRaw,
+            u32,
+        ) -> u32,
+    >,
 }
 
 fn powrprof() -> &'static PowrprofApi {
@@ -299,6 +308,7 @@ fn powrprof() -> &'static PowrprofApi {
             power_enumerate: load_proc(hmod, b"PowerEnumerate\0"),
             power_read_friendly_name: load_proc(hmod, b"PowerReadFriendlyName\0"),
             power_read_ac_value_index: load_proc(hmod, b"PowerReadACValueIndex\0"),
+            power_write_ac_value_index: load_proc(hmod, b"PowerWriteACValueIndex\0"),
         }
     })
 }
@@ -781,6 +791,18 @@ pub unsafe fn power_read_ac_value_index(
     } else {
         None
     }
+}
+
+pub unsafe fn power_write_ac_value_index(
+    scheme: &GuidRaw,
+    subgroup: &GuidRaw,
+    setting: &GuidRaw,
+    value: u32,
+) -> bool {
+    let Some(f) = powrprof().power_write_ac_value_index else {
+        return false;
+    };
+    f(std::ptr::null_mut(), scheme, subgroup, setting, value) == 0
 }
 
 // Registry helpers

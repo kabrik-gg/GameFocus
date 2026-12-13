@@ -11,6 +11,7 @@ pub struct TorrentControlService {
     paused_hashes: Vec<String>,
     transmission_paused_ids: Vec<i64>,
     transmission_session_id: Option<String>,
+    utorrent_original_rates: Option<(i64, i64)>,
 }
 
 impl TorrentControlService {
@@ -18,6 +19,7 @@ impl TorrentControlService {
         self.toggled_alt_speed
             || !self.paused_hashes.is_empty()
             || !self.transmission_paused_ids.is_empty()
+            || self.utorrent_original_rates.is_some()
     }
 
     pub fn test_connection(&mut self, config: &AppConfig) -> (bool, String) {
@@ -35,6 +37,8 @@ impl TorrentControlService {
             } else {
                 (false, "Transmission не отвечает".to_string())
             }
+        } else if config.torrent_client_type.eq_ignore_ascii_case("uTorrent") {
+            Self::test_utorrent(&agent, &base_url, config)
         } else {
             if !Self::login_qbittorrent(&agent, &base_url, config) {
                 return (false, "Ошибка входа в qBittorrent".to_string());
@@ -64,6 +68,8 @@ impl TorrentControlService {
 
         if config.torrent_client_type.eq_ignore_ascii_case("Transmission") {
             self.engage_transmission(&agent, &base_url, config)
+        } else if config.torrent_client_type.eq_ignore_ascii_case("uTorrent") {
+            self.engage_utorrent(&agent, &base_url, config)
         } else {
             self.engage_qbittorrent(&agent, &base_url, config)
         }
@@ -74,6 +80,7 @@ impl TorrentControlService {
             self.toggled_alt_speed = false;
             self.paused_hashes.clear();
             self.transmission_paused_ids.clear();
+            self.utorrent_original_rates = None;
             return;
         }
 
@@ -82,6 +89,8 @@ impl TorrentControlService {
 
         if config.torrent_client_type.eq_ignore_ascii_case("Transmission") {
             self.restore_transmission(&agent, &base_url, config);
+        } else if config.torrent_client_type.eq_ignore_ascii_case("uTorrent") {
+            self.restore_utorrent(&agent, &base_url, config);
         } else {
             self.restore_qbittorrent(&agent, &base_url, config);
         }
@@ -89,6 +98,7 @@ impl TorrentControlService {
         self.toggled_alt_speed = false;
         self.paused_hashes.clear();
         self.transmission_paused_ids.clear();
+        self.utorrent_original_rates = None;
     }
 
     fn engage_qbittorrent(
@@ -338,28 +348,267 @@ impl TorrentControlService {
                     req = req.set("X-Transmission-Session-Id", sid);
                 }
             }
-            if !config.torrent_username.is_empty() || !config.torrent_password.is_empty() {
-                let creds =
-                    STANDARD.encode(format!("{}:{}", config.torrent_username, config.torrent_password));
-                req = req.set("Authorization", &format!("Basic {}", creds));
+        if !config.torrent_username.is_empty() || !config.torrent_password.is_empty() {
+            req = apply_basic_auth(req, config);
+        }
+
+        match req.send_string(json_body) {
+            Ok(resp) => {
+                return resp.into_string().ok();
+            }
+            Err(ureq::Error::Status(409, resp)) => {
+                if let Some(sid) = resp.header("X-Transmission-Session-Id") {
+                    self.transmission_session_id = Some(sid.to_string());
+                    continue;
+                }
+                return None;
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+    fn test_utorrent(agent: &ureq::Agent, base_url: &str, config: &AppConfig) -> (bool, String) {
+        let root = normalize_utorrent_base(base_url);
+        let Some(token) = Self::fetch_utorrent_token(agent, &root, config) else {
+            return (false, "uTorrent WebUI не отвечает или неверный логин/пароль".to_string());
+        };
+        let url = format!("{}/gui/?token={}&action=getsettings", root, token);
+        let req = apply_basic_auth(agent.get(&url), config);
+        match req.call() {
+            Ok(resp) => {
+                let status = resp.status();
+                if !(200..300).contains(&status) {
+                    return (false, format!("uTorrent вернул HTTP {}", status));
+                }
+                let body = resp.into_string().unwrap_or_default();
+                let build = serde_json::from_str::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|v| v.get("build").and_then(|b| b.as_i64()));
+                match build {
+                    Some(b) => (true, format!("Подключено к uTorrent (сборка {})", b)),
+                    None => (true, "Связь с uTorrent WebUI установлена".to_string()),
+                }
+            }
+            Err(ureq::Error::Status(code, _)) => (false, format!("uTorrent вернул HTTP {}", code)),
+            Err(e) => (false, format!("Ошибка: {}", e)),
+        }
+    }
+
+    fn fetch_utorrent_token(
+        agent: &ureq::Agent,
+        root: &str,
+        config: &AppConfig,
+    ) -> Option<String> {
+        let url = format!("{}/gui/token.html", root);
+        let req = apply_basic_auth(agent.get(&url), config);
+        let resp = req.call().ok()?;
+        if !(200..300).contains(&resp.status()) {
+            return None;
+        }
+        let html = resp.into_string().ok()?;
+        parse_utorrent_token(&html)
+    }
+
+    fn engage_utorrent(
+        &mut self,
+        agent: &ureq::Agent,
+        base_url: &str,
+        config: &AppConfig,
+    ) -> bool {
+        let root = normalize_utorrent_base(base_url);
+        let Some(token) = Self::fetch_utorrent_token(agent, &root, config) else {
+            return false;
+        };
+
+        if config.torrent_action_mode.eq_ignore_ascii_case("PauseAll") {
+            let list_url = format!("{}/gui/?token={}&list=1", root, token);
+            let Ok(resp) = apply_basic_auth(agent.get(&list_url), config).call() else {
+                return false;
+            };
+            let Ok(body) = resp.into_string() else {
+                return false;
+            };
+            let Ok(doc) = serde_json::from_str::<serde_json::Value>(&body) else {
+                return false;
+            };
+            let Some(torrents) = doc.get("torrents").and_then(|t| t.as_array()) else {
+                return false;
+            };
+
+            let mut hashes = Vec::new();
+            for item in torrents {
+                let Some(arr) = item.as_array() else {
+                    continue;
+                };
+                let hash = arr.first().and_then(|v| v.as_str()).unwrap_or("");
+                let status = arr.get(1).and_then(|v| v.as_i64()).unwrap_or(0);
+                // Bit 1 = Started, Bit 32 = Paused
+                if !hash.is_empty() && (status & 1) != 0 && (status & 32) == 0 {
+                    hashes.push(hash.to_string());
+                }
             }
 
-            match req.send_string(json_body) {
-                Ok(resp) => {
-                    return resp.into_string().ok();
-                }
-                Err(ureq::Error::Status(409, resp)) => {
-                    if let Some(sid) = resp.header("X-Transmission-Session-Id") {
-                        self.transmission_session_id = Some(sid.to_string());
-                        continue;
-                    }
-                    return None;
-                }
-                Err(_) => return None,
+            if hashes.is_empty() {
+                return false;
             }
+
+            if Self::send_utorrent_hashes(agent, &root, &token, "pause", &hashes, config) {
+                self.paused_hashes = hashes;
+                return true;
+            }
+            false
+        } else {
+            let get_url = format!("{}/gui/?token={}&action=getsettings", root, token);
+            let Ok(resp) = apply_basic_auth(agent.get(&get_url), config).call() else {
+                return false;
+            };
+            let Ok(body) = resp.into_string() else {
+                return false;
+            };
+            let Ok(doc) = serde_json::from_str::<serde_json::Value>(&body) else {
+                return false;
+            };
+            let (orig_dl, orig_ul) = parse_utorrent_rates(&doc).unwrap_or((0, 0));
+
+            let mut target_dl = (config.network_throttle_limit_kbps.clamp(16, 512)) as i64;
+            if orig_dl > 0 && orig_dl < target_dl {
+                target_dl = orig_dl;
+            }
+            let mut target_ul = (target_dl / 2).max(16);
+            if orig_ul > 0 && orig_ul < target_ul {
+                target_ul = orig_ul;
+            }
+
+            if orig_dl == target_dl && orig_ul == target_ul {
+                return false;
+            }
+
+            if Self::set_utorrent_rates(agent, &root, &token, target_dl, target_ul, config) {
+                self.utorrent_original_rates = Some((orig_dl, orig_ul));
+                self.toggled_alt_speed = true;
+                return true;
+            }
+            false
         }
-        None
     }
+
+    fn restore_utorrent(&self, agent: &ureq::Agent, base_url: &str, config: &AppConfig) {
+        let root = normalize_utorrent_base(base_url);
+        let Some(token) = Self::fetch_utorrent_token(agent, &root, config) else {
+            return;
+        };
+
+        if let Some((orig_dl, orig_ul)) = self.utorrent_original_rates {
+            let _ = Self::set_utorrent_rates(agent, &root, &token, orig_dl, orig_ul, config);
+        }
+
+        if !self.paused_hashes.is_empty() {
+            let _ = Self::send_utorrent_hashes(
+                agent,
+                &root,
+                &token,
+                "unpause",
+                &self.paused_hashes,
+                config,
+            );
+        }
+    }
+
+    fn set_utorrent_rates(
+        agent: &ureq::Agent,
+        root: &str,
+        token: &str,
+        dl_rate: i64,
+        ul_rate: i64,
+        config: &AppConfig,
+    ) -> bool {
+        let url = format!(
+            "{}/gui/?token={}&action=setsetting&s=max_dl_rate&v={}&s=max_ul_rate&v={}",
+            root, token, dl_rate, ul_rate
+        );
+        apply_basic_auth(agent.get(&url), config)
+            .call()
+            .is_ok_and(|r| (200..300).contains(&r.status()))
+    }
+
+    fn send_utorrent_hashes(
+        agent: &ureq::Agent,
+        root: &str,
+        token: &str,
+        action: &str,
+        hashes: &[String],
+        config: &AppConfig,
+    ) -> bool {
+        let mut url = format!("{}/gui/?token={}&action={}", root, token, action);
+        for h in hashes {
+            url.push_str("&hash=");
+            url.push_str(h);
+        }
+        apply_basic_auth(agent.get(&url), config)
+            .call()
+            .is_ok_and(|r| (200..300).contains(&r.status()))
+    }
+}
+
+fn apply_basic_auth(req: ureq::Request, config: &AppConfig) -> ureq::Request {
+    if config.torrent_username.is_empty() && config.torrent_password.is_empty() {
+        return req;
+    }
+    let creds = STANDARD.encode(format!(
+        "{}:{}",
+        config.torrent_username, config.torrent_password
+    ));
+    req.set("Authorization", &format!("Basic {}", creds))
+}
+
+pub fn normalize_utorrent_base(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.to_ascii_lowercase().ends_with("/gui") {
+        trimmed[..trimmed.len() - 4].trim_end_matches('/').to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn parse_utorrent_token(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let idx = lower
+        .find("id='token'")
+        .or_else(|| lower.find("id=\"token\""))?;
+    let after_attr = &html[idx..];
+    let gt_rel = after_attr.find('>')?;
+    let content = &after_attr[gt_rel + 1..];
+    let end_rel = content.find('<')?;
+    let token = content[..end_rel].trim();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token.to_string())
+    }
+}
+
+fn parse_utorrent_rates(doc: &serde_json::Value) -> Option<(i64, i64)> {
+    let settings = doc.get("settings")?.as_array()?;
+    let mut dl = None;
+    let mut ul = None;
+    for entry in settings {
+        let Some(arr) = entry.as_array() else {
+            continue;
+        };
+        let key = arr.first().and_then(|v| v.as_str()).unwrap_or("");
+        let raw_val = arr.get(2).and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+        });
+        if key == "max_dl_rate" {
+            dl = raw_val;
+        } else if key == "max_ul_rate" {
+            ul = raw_val;
+        }
+    }
+    Some((dl.unwrap_or(0), ul.unwrap_or(0)))
 }
 
 fn create_agent() -> ureq::Agent {
