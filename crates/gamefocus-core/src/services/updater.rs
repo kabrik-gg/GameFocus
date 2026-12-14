@@ -7,6 +7,21 @@ use crate::native::win32::winhttp_get_https;
 pub const GITHUB_API_HOST: &str = "api.github.com";
 pub const GITHUB_LATEST_RELEASE_PATH: &str = "/repos/kabrik-gg/GameFocus/releases/latest";
 pub const ALLOWED_RELEASE_URL_PREFIX: &str = "https://github.com/kabrik-gg/GameFocus/";
+pub const ALLOWED_RELEASE_RELEASES_PREFIX: &str = "https://github.com/kabrik-gg/GameFocus/releases/";
+
+pub fn is_safe_release_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with(ALLOWED_RELEASE_RELEASES_PREFIX) || trimmed.contains("..") {
+        return false;
+    }
+    trimmed.chars().all(|c| {
+        c.is_ascii_alphanumeric()
+            || matches!(
+                c,
+                '/' | ':' | '.' | '-' | '_' | '~' | '%' | '+' | '?' | '=' | '&' | '#'
+            )
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct UpdateCheckResult {
@@ -36,14 +51,18 @@ struct GitHubAssetJson {
     browser_download_url: String,
 }
 
-fn parse_semver_tuple(raw: &str) -> (u64, u64, u64) {
-    let clean = raw
+fn parse_semver_parts(raw: &str) -> ((u64, u64, u64), Option<String>) {
+    let without_build = raw
         .trim()
         .trim_start_matches(['v', 'V'])
-        .split(['-', '+'])
+        .split('+')
         .next()
         .unwrap_or("");
-    let mut parts = clean.split('.');
+    let (core, pre) = match without_build.split_once('-') {
+        Some((c, p)) => (c, Some(p.trim().to_string()).filter(|s| !s.is_empty())),
+        None => (without_build, None),
+    };
+    let mut parts = core.split('.');
     let major = parts
         .next()
         .and_then(|s| s.parse::<u64>().ok())
@@ -56,11 +75,40 @@ fn parse_semver_tuple(raw: &str) -> (u64, u64, u64) {
         .next()
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
-    (major, minor, patch)
+    ((major, minor, patch), pre)
+}
+
+fn compare_prerelease(a: &str, b: &str) -> Ordering {
+    let a_ids: Vec<&str> = a.split('.').collect();
+    let b_ids: Vec<&str> = b.split('.').collect();
+    for (ia, ib) in a_ids.iter().zip(b_ids.iter()) {
+        let na = ia.parse::<u64>();
+        let nb = ib.parse::<u64>();
+        let ord = match (na, nb) {
+            (Ok(x), Ok(y)) => x.cmp(&y),
+            (Ok(_), Err(_)) => Ordering::Less,
+            (Err(_), Ok(_)) => Ordering::Greater,
+            (Err(_), Err(_)) => ia.cmp(ib),
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a_ids.len().cmp(&b_ids.len())
 }
 
 pub fn compare_semver(current: &str, latest: &str) -> Ordering {
-    parse_semver_tuple(current).cmp(&parse_semver_tuple(latest))
+    let (c_core, c_pre) = parse_semver_parts(current);
+    let (l_core, l_pre) = parse_semver_parts(latest);
+    match c_core.cmp(&l_core) {
+        Ordering::Equal => match (c_pre.as_deref(), l_pre.as_deref()) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Greater,
+            (Some(_), None) => Ordering::Less,
+            (Some(a), Some(b)) => compare_prerelease(a, b),
+        },
+        other => other,
+    }
 }
 
 pub fn parse_github_release_json(
@@ -73,8 +121,8 @@ pub fn parse_github_release_json(
     if latest_version.is_empty() {
         return Err("В ответе GitHub отсутствует версия релиза".to_string());
     }
-    let release_url = if parsed.html_url.starts_with(ALLOWED_RELEASE_URL_PREFIX) {
-        parsed.html_url
+    let release_url = if is_safe_release_url(&parsed.html_url) {
+        parsed.html_url.trim().to_string()
     } else {
         format!("{}releases/latest", ALLOWED_RELEASE_URL_PREFIX)
     };
@@ -85,9 +133,9 @@ pub fn parse_github_release_json(
             let lower = a.name.to_lowercase();
             lower.starts_with("gamefocus_setup")
                 && lower.ends_with(".exe")
-                && a.browser_download_url.starts_with(ALLOWED_RELEASE_URL_PREFIX)
+                && is_safe_release_url(&a.browser_download_url)
         })
-        .map(|a| a.browser_download_url);
+        .map(|a| a.browser_download_url.trim().to_string());
 
     let update_available = compare_semver(current_version, &latest_version) == Ordering::Less;
 

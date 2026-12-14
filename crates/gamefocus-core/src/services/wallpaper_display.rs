@@ -1,18 +1,23 @@
-use std::os::windows::process::CommandExt;
-use std::path::Path;
-use std::process::Command;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
 
 use windows_sys::Win32::Graphics::Gdi::{
-    ChangeDisplaySettingsExW, EnumDisplaySettingsW, CDS_TEST, DEVMODEW, DISP_CHANGE_SUCCESSFUL,
-    DM_DISPLAYFREQUENCY, ENUM_CURRENT_SETTINGS,
+    ChangeDisplaySettingsExW, EnumDisplaySettingsW, CDS_FULLSCREEN, CDS_TEST, DEVMODEW,
+    DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY, ENUM_CURRENT_SETTINGS,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CMONITORS};
 
-use crate::native::win32::{set_display_config, CREATE_NO_WINDOW};
+use crate::native::win32::{
+    query_current_display_topology, set_display_config, spawn_unelevated_hidden,
+};
 use crate::services::process_controller::RunningProcessSnapshot;
 
 const SDC_TOPOLOGY_INTERNAL: u32 = 0x0000_0001;
+const SDC_TOPOLOGY_CLONE: u32 = 0x0000_0002;
 const SDC_TOPOLOGY_EXTEND: u32 = 0x0000_0004;
+const SDC_TOPOLOGY_EXTERNAL: u32 = 0x0000_0008;
+const SDC_TOPOLOGY_SUPPLIED: u32 =
+    SDC_TOPOLOGY_INTERNAL | SDC_TOPOLOGY_CLONE | SDC_TOPOLOGY_EXTEND | SDC_TOPOLOGY_EXTERNAL;
 const SDC_APPLY: u32 = 0x0000_0080;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -32,6 +37,7 @@ pub struct DisplayApplyResult {
     pub original_hz: Option<u32>,
     pub applied_hz: Option<u32>,
     pub secondary_disabled: bool,
+    pub original_topology: Option<u32>,
 }
 
 impl DisplayApplyResult {
@@ -46,6 +52,63 @@ pub struct DisplayModeCandidate {
     pub height: u32,
     pub bits_per_pel: u32,
     pub frequency_hz: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WallpaperAppKind {
+    WallpaperEngine,
+    Lively,
+}
+
+fn is_allowed_wallpaper_filename(file_name: &str, kind: WallpaperAppKind) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    match kind {
+        WallpaperAppKind::WallpaperEngine => {
+            matches!(lower.as_str(), "wallpaper64.exe" | "wallpaper32.exe")
+        }
+        WallpaperAppKind::Lively => {
+            matches!(lower.as_str(), "livelycu.exe" | "lively.exe" | "lively.wpf.exe")
+        }
+    }
+}
+
+pub fn is_allowed_wallpaper_exe_path(raw: &str, kind: WallpaperAppKind) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return false;
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return false;
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return false;
+    }
+    let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    is_allowed_wallpaper_filename(file_name, kind)
+}
+
+pub fn validate_wallpaper_cli_exe(raw: &str, kind: WallpaperAppKind) -> Option<PathBuf> {
+    if !is_allowed_wallpaper_exe_path(raw, kind) {
+        return None;
+    }
+    let path = Path::new(raw.trim());
+    if !path.is_file() {
+        return None;
+    }
+    let canonical = fs::canonicalize(path).ok()?;
+    let canon_name = canonical.file_name()?.to_str()?;
+    if !is_allowed_wallpaper_filename(canon_name, kind) {
+        return None;
+    }
+    if let Ok(temp_canon) = fs::canonicalize(std::env::temp_dir()) {
+        if canonical.starts_with(&temp_canon) {
+            return None;
+        }
+    }
+    Some(canonical)
 }
 
 pub fn find_wallpaper_cli_targets(running: &[RunningProcessSnapshot]) -> WallpaperPauseState {
@@ -63,17 +126,27 @@ pub fn find_wallpaper_cli_targets(running: &[RunningProcessSnapshot]) -> Wallpap
             if norm == "ui32" {
                 let path = Path::new(exe);
                 if let Some(dir) = path.parent() {
-                    let wp64 = dir.join("wallpaper64.exe");
-                    let wp32 = dir.join("wallpaper32.exe");
-                    if wp64.exists() {
-                        result.wallpaper_engine_exe = Some(wp64.to_string_lossy().into_owned());
-                    } else if wp32.exists() {
-                        result.wallpaper_engine_exe = Some(wp32.to_string_lossy().into_owned());
-                    } else {
-                        result.wallpaper_engine_exe = Some(exe.to_string());
+                    let candidates = [
+                        dir.join("wallpaper64.exe"),
+                        dir.join("wallpaper32.exe"),
+                        dir.parent()
+                            .map(|up| up.join("wallpaper64.exe"))
+                            .unwrap_or_default(),
+                        dir.parent()
+                            .map(|up| up.join("wallpaper32.exe"))
+                            .unwrap_or_default(),
+                    ];
+                    for cand in candidates {
+                        if !cand.as_os_str().is_empty() && cand.is_file() {
+                            let s = cand.to_string_lossy().into_owned();
+                            if is_allowed_wallpaper_exe_path(&s, WallpaperAppKind::WallpaperEngine) {
+                                result.wallpaper_engine_exe = Some(s);
+                                break;
+                            }
+                        }
                     }
                 }
-            } else {
+            } else if is_allowed_wallpaper_exe_path(exe, WallpaperAppKind::WallpaperEngine) {
                 result.wallpaper_engine_exe = Some(exe.to_string());
             }
         }
@@ -82,12 +155,15 @@ pub fn find_wallpaper_cli_targets(running: &[RunningProcessSnapshot]) -> Wallpap
             let path = Path::new(exe);
             if let Some(dir) = path.parent() {
                 let cu = dir.join("Livelycu.exe");
-                if cu.exists() {
-                    result.lively_exe = Some(cu.to_string_lossy().into_owned());
-                } else {
+                if cu.is_file() {
+                    let s = cu.to_string_lossy().into_owned();
+                    if is_allowed_wallpaper_exe_path(&s, WallpaperAppKind::Lively) {
+                        result.lively_exe = Some(s);
+                    }
+                } else if is_allowed_wallpaper_exe_path(exe, WallpaperAppKind::Lively) {
                     result.lively_exe = Some(exe.to_string());
                 }
-            } else {
+            } else if is_allowed_wallpaper_exe_path(exe, WallpaperAppKind::Lively) {
                 result.lively_exe = Some(exe.to_string());
             }
         }
@@ -113,12 +189,11 @@ pub fn select_max_refresh_rate(
     Some(best)
 }
 
-fn spawn_hidden(exe: &str, args: &[&str]) -> bool {
-    Command::new(exe)
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .is_ok()
+fn spawn_wallpaper_cli(raw_exe: &str, kind: WallpaperAppKind, args: &[&str]) -> bool {
+    let Some(validated) = validate_wallpaper_cli_exe(raw_exe, kind) else {
+        return false;
+    };
+    spawn_unelevated_hidden(&validated, args)
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -130,12 +205,12 @@ impl WallpaperDisplayService {
         let mut applied = WallpaperPauseState::default();
 
         if let Some(ref we) = detected.wallpaper_engine_exe {
-            if spawn_hidden(we, &["-control", "pause"]) {
+            if spawn_wallpaper_cli(we, WallpaperAppKind::WallpaperEngine, &["-control", "pause"]) {
                 applied.wallpaper_engine_exe = Some(we.clone());
             }
         }
         if let Some(ref lively) = detected.lively_exe {
-            if spawn_hidden(lively, &["app", "--pause", "true"]) {
+            if spawn_wallpaper_cli(lively, WallpaperAppKind::Lively, &["app", "--pause", "true"]) {
                 applied.lively_exe = Some(lively.clone());
             }
         }
@@ -144,10 +219,10 @@ impl WallpaperDisplayService {
 
     pub fn resume_live_wallpapers(&self, state: &WallpaperPauseState) {
         if let Some(ref we) = state.wallpaper_engine_exe {
-            let _ = spawn_hidden(we, &["-control", "play"]);
+            let _ = spawn_wallpaper_cli(we, WallpaperAppKind::WallpaperEngine, &["-control", "play"]);
         }
         if let Some(ref lively) = state.lively_exe {
-            let _ = spawn_hidden(lively, &["app", "--pause", "false"]);
+            let _ = spawn_wallpaper_cli(lively, WallpaperAppKind::Lively, &["app", "--pause", "false"]);
         }
     }
 
@@ -162,6 +237,7 @@ impl WallpaperDisplayService {
             unsafe {
                 let monitors = GetSystemMetrics(SM_CMONITORS);
                 if monitors > 1 {
+                    let orig_topo = query_current_display_topology();
                     if let Some(0) = set_display_config(
                         0,
                         std::ptr::null(),
@@ -170,6 +246,7 @@ impl WallpaperDisplayService {
                         SDC_TOPOLOGY_INTERNAL | SDC_APPLY,
                     ) {
                         res.secondary_disabled = true;
+                        res.original_topology = orig_topo;
                     }
                 }
             }
@@ -222,7 +299,7 @@ impl WallpaperDisplayService {
                                 std::ptr::null(),
                                 &target_dm,
                                 std::ptr::null_mut(),
-                                0,
+                                CDS_FULLSCREEN,
                                 std::ptr::null(),
                             );
                             if apply == DISP_CHANGE_SUCCESSFUL {
@@ -239,35 +316,54 @@ impl WallpaperDisplayService {
     }
 
     pub fn restore_display_settings(&self, original_hz: Option<u32>, secondary_disabled: bool) {
+        self.restore_display_settings_with_topology(original_hz, secondary_disabled, None);
+    }
+
+    pub fn restore_display_settings_with_topology(
+        &self,
+        original_hz: Option<u32>,
+        secondary_disabled: bool,
+        original_topology: Option<u32>,
+    ) {
         if secondary_disabled {
+            let topo = original_topology
+                .map(|t| t & SDC_TOPOLOGY_SUPPLIED)
+                .filter(|&t| t != 0)
+                .unwrap_or(SDC_TOPOLOGY_EXTEND);
             unsafe {
                 let _ = set_display_config(
                     0,
                     std::ptr::null(),
                     0,
                     std::ptr::null(),
-                    SDC_TOPOLOGY_EXTEND | SDC_APPLY,
+                    topo | SDC_APPLY,
                 );
             }
         }
 
         if let Some(hz) = original_hz {
             unsafe {
+                let _ = ChangeDisplaySettingsExW(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                );
                 let mut cur_dm: DEVMODEW = std::mem::zeroed();
                 cur_dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
                 if EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut cur_dm) != 0
+                    && cur_dm.dmDisplayFrequency != hz
                 {
-                    if cur_dm.dmDisplayFrequency != hz {
-                        cur_dm.dmFields = DM_DISPLAYFREQUENCY;
-                        cur_dm.dmDisplayFrequency = hz;
-                        let _ = ChangeDisplaySettingsExW(
-                            std::ptr::null(),
-                            &cur_dm,
-                            std::ptr::null_mut(),
-                            0,
-                            std::ptr::null(),
-                        );
-                    }
+                    cur_dm.dmFields = DM_DISPLAYFREQUENCY;
+                    cur_dm.dmDisplayFrequency = hz;
+                    let _ = ChangeDisplaySettingsExW(
+                        std::ptr::null(),
+                        &cur_dm,
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null(),
+                    );
                 }
             }
         }

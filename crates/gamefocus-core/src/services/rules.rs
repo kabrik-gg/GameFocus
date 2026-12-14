@@ -222,13 +222,13 @@ impl RulesEngine {
                 return None;
             }
             if let Some(exe_path) = p.executable_path.as_deref() {
-                if !exe_path.trim().is_empty() && !active_game_dirs.is_empty() {
-                    if active_game_dirs
+                if !exe_path.trim().is_empty()
+                    && !active_game_dirs.is_empty()
+                    && active_game_dirs
                         .iter()
                         .any(|dir| Self::is_path_inside_directory(exe_path, dir))
-                    {
-                        return None;
-                    }
+                {
+                    return None;
                 }
             }
             let norm = AppRule::normalize_process_name(Some(&p.process_name));
@@ -280,6 +280,13 @@ impl RulesEngine {
                     break;
                 }
                 if let Some(parent_snap) = by_pid.get(&ppid) {
+                    if let (Some(p_start), Some(c_start)) =
+                        (parent_snap.start_time_utc, cur.start_time_utc)
+                    {
+                        if p_start > c_start {
+                            break;
+                        }
+                    }
                     let p_norm = AppRule::normalize_process_name(Some(&parent_snap.process_name));
                     if excluded_children.contains(p_norm.as_str()) {
                         break;
@@ -482,12 +489,11 @@ impl RulesEngine {
         let is_audio_protected = config.skip_audio_playing_processes
             && (proc_snap.is_playing_audio || active_audio_names.contains(&normalized_name));
 
-        if is_audio_protected {
-            if matched_rule.is_none()
-                || matched_rule.is_some_and(|r| r.action == ThrottleAction::Ignore)
-            {
-                return ignore();
-            }
+        if is_audio_protected
+            && (matched_rule.is_none()
+                || matched_rule.is_some_and(|r| r.action == ThrottleAction::Ignore))
+        {
+            return ignore();
         }
 
         if let Some(rule) = matched_rule {
@@ -613,7 +619,11 @@ impl RulesEngine {
         if file_path.trim().is_empty() || directory_path.trim().is_empty() {
             return false;
         }
-        let dir_norm = directory_path.trim_end_matches(['\\', '/']);
+        let dir_slash = directory_path.replace('/', "\\");
+        let dir_norm = dir_slash.trim_end_matches('\\');
+        if dir_norm.is_empty() {
+            return false;
+        }
         let prefix = format!("{}\\", dir_norm.to_lowercase());
         let file_lower = file_path.replace('/', "\\").to_lowercase();
         file_lower.starts_with(&prefix)

@@ -237,16 +237,46 @@ unsafe fn collect_flow_active_pids(
     true
 }
 
+struct ThreadComInit(bool);
+
+impl ThreadComInit {
+    fn ensure() -> bool {
+        thread_local! {
+            static COM_INIT: ThreadComInit = unsafe {
+                let hr = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+                ThreadComInit(hr == S_OK || hr == S_FALSE)
+            };
+        }
+        COM_INIT.with(|init| {
+            if init.0 {
+                true
+            } else {
+                unsafe {
+                    let hr = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+                    hr == S_OK || hr == S_FALSE || hr == RPC_E_CHANGED_MODE
+                }
+            }
+        })
+    }
+}
+
+impl Drop for ThreadComInit {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
 pub fn get_active_audio_sessions() -> ActiveAudioSnapshot {
     let mut snapshot = ActiveAudioSnapshot::default();
+    if !ThreadComInit::ensure() {
+        return snapshot;
+    }
 
     unsafe {
-        let hr_init = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
-        let should_uninit = hr_init == S_OK || hr_init == S_FALSE;
-        if !should_uninit && hr_init != RPC_E_CHANGED_MODE {
-            return snapshot;
-        }
-
         let mut enumerator: *mut c_void = std::ptr::null_mut();
         let hr = CoCreateInstance(
             &CLSID_MM_DEVICE_ENUMERATOR,
@@ -256,9 +286,6 @@ pub fn get_active_audio_sessions() -> ActiveAudioSnapshot {
             &mut enumerator,
         );
         if hr != 0 || enumerator.is_null() {
-            if should_uninit {
-                CoUninitialize();
-            }
             return snapshot;
         }
 
@@ -283,10 +310,6 @@ pub fn get_active_audio_sessions() -> ActiveAudioSnapshot {
         let _ = collect_flow_active_pids(enumerator, E_CAPTURE, false, &mut snapshot.capture_pids);
 
         release(enumerator);
-
-        if should_uninit {
-            CoUninitialize();
-        }
     }
 
     snapshot

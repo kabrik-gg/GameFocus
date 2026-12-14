@@ -1,18 +1,27 @@
 use std::ffi::c_void;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_SUCCESS, FALSE, FILETIME, HANDLE, HMODULE,
+    CloseHandle, LocalFree, ERROR_SUCCESS, FALSE, FILETIME, HANDLE, HMODULE, INVALID_HANDLE_VALUE,
 };
-use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::System::LibraryLoader::{
+    GetModuleHandleW, GetProcAddress, LoadLibraryExW,
+};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
     RegSetValueExW, HKEY, KEY_READ, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
+
+pub const LOAD_LIBRARY_SEARCH_APPLICATION_DIR: u32 = 0x0000_0200;
+pub const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 
 pub const PROCESS_TERMINATE: u32 = 0x0001;
 pub const PROCESS_SET_QUOTA: u32 = 0x0100;
@@ -150,7 +159,7 @@ pub fn from_wide_slice(slice: &[u16]) -> String {
 }
 
 pub fn filetime_to_utc(ft: FILETIME) -> Option<DateTime<Utc>> {
-    let ticks = ((ft.dwHighDateTime as i64) << 32) | (ft.dwLowDateTime as u32 as i64);
+    let ticks = ((ft.dwHighDateTime as i64) << 32) | (ft.dwLowDateTime as i64);
     if ticks <= 0 {
         return None;
     }
@@ -163,7 +172,7 @@ pub fn filetime_to_utc(ft: FILETIME) -> Option<DateTime<Utc>> {
 }
 
 pub fn filetime_to_ms(ft: FILETIME) -> f64 {
-    let ticks = ((ft.dwHighDateTime as i64) << 32) | (ft.dwLowDateTime as u32 as i64);
+    let ticks = ((ft.dwHighDateTime as i64) << 32) | (ft.dwLowDateTime as i64);
     if ticks > 0 {
         (ticks as f64) / 10_000.0
     } else {
@@ -297,11 +306,43 @@ struct PowrprofApi {
     >,
 }
 
+/// Loads a Windows system DLL strictly from System32 to prevent DLL search-order hijacking.
+pub unsafe fn load_system_dll(name: &str) -> HMODULE {
+    let wide = to_wide_null(name);
+    LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32)
+}
+
+/// Restricts default DLL search directories to the application directory and System32.
+pub fn harden_process_dll_search_order() {
+    unsafe {
+        let k32_name = to_wide_null("kernel32.dll");
+        let hmod = GetModuleHandleW(k32_name.as_ptr());
+        if let Some(set_dirs) =
+            load_proc::<unsafe extern "system" fn(u32) -> i32>(hmod, b"SetDefaultDllDirectories\0")
+        {
+            let _ = set_dirs(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        }
+    }
+}
+
+/// Returns an absolute path inside `%SystemRoot%\System32`.
+pub fn system32_executable(rel_path: &str) -> String {
+    let sys_root = std::env::var("SystemRoot")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| r"C:\Windows".to_string());
+    PathBuf::from(sys_root)
+        .join("System32")
+        .join(rel_path)
+        .to_string_lossy()
+        .into_owned()
+}
+
 fn powrprof() -> &'static PowrprofApi {
     static API: OnceLock<PowrprofApi> = OnceLock::new();
     API.get_or_init(|| unsafe {
-        let name = to_wide_null("powrprof.dll");
-        let hmod = LoadLibraryW(name.as_ptr());
+        let hmod = load_system_dll("powrprof.dll");
         PowrprofApi {
             power_get_active_scheme: load_proc(hmod, b"PowerGetActiveScheme\0"),
             power_set_active_scheme: load_proc(hmod, b"PowerSetActiveScheme\0"),
@@ -320,8 +361,7 @@ struct Shell32ExtraApi {
 fn shell32_extra() -> &'static Shell32ExtraApi {
     static API: OnceLock<Shell32ExtraApi> = OnceLock::new();
     API.get_or_init(|| unsafe {
-        let name = to_wide_null("shell32.dll");
-        let hmod = LoadLibraryW(name.as_ptr());
+        let hmod = load_system_dll("shell32.dll");
         Shell32ExtraApi {
             sh_query_user_notification_state: load_proc(hmod, b"SHQueryUserNotificationState\0"),
         }
@@ -359,8 +399,7 @@ struct WinHttpApi {
 fn winhttp() -> &'static WinHttpApi {
     static API: OnceLock<WinHttpApi> = OnceLock::new();
     API.get_or_init(|| unsafe {
-        let name = to_wide_null("winhttp.dll");
-        let hmod = LoadLibraryW(name.as_ptr());
+        let hmod = load_system_dll("winhttp.dll");
         WinHttpApi {
             open: load_proc(hmod, b"WinHttpOpen\0"),
             set_timeouts: load_proc(hmod, b"WinHttpSetTimeouts\0"),
@@ -384,8 +423,7 @@ struct AdvapiExtraApi {
 fn advapi_extra() -> &'static AdvapiExtraApi {
     static API: OnceLock<AdvapiExtraApi> = OnceLock::new();
     API.get_or_init(|| unsafe {
-        let name = to_wide_null("advapi32.dll");
-        let hmod = LoadLibraryW(name.as_ptr());
+        let hmod = load_system_dll("advapi32.dll");
         AdvapiExtraApi {
             reg_notify_change_key_value: load_proc(hmod, b"RegNotifyChangeKeyValue\0"),
         }
@@ -399,19 +437,63 @@ struct User32ExtraApi {
     set_display_config: Option<
         unsafe extern "system" fn(u32, *const c_void, u32, *const c_void, u32) -> i32,
     >,
+    get_display_config_buffer_sizes:
+        Option<unsafe extern "system" fn(u32, *mut u32, *mut u32) -> i32>,
+    query_display_config: Option<
+        unsafe extern "system" fn(
+            u32,
+            *mut u32,
+            *mut c_void,
+            *mut u32,
+            *mut c_void,
+            *mut u32,
+        ) -> i32,
+    >,
 }
 
 fn user32_extra() -> &'static User32ExtraApi {
     static API: OnceLock<User32ExtraApi> = OnceLock::new();
     API.get_or_init(|| unsafe {
-        let name = to_wide_null("user32.dll");
-        let hmod = LoadLibraryW(name.as_ptr());
+        let hmod = load_system_dll("user32.dll");
         User32ExtraApi {
             set_win_event_hook: load_proc(hmod, b"SetWinEventHook\0"),
             unhook_win_event: load_proc(hmod, b"UnhookWinEvent\0"),
             set_display_config: load_proc(hmod, b"SetDisplayConfig\0"),
+            get_display_config_buffer_sizes: load_proc(hmod, b"GetDisplayConfigBufferSizes\0"),
+            query_display_config: load_proc(hmod, b"QueryDisplayConfig\0"),
         }
     })
+}
+
+pub unsafe fn query_current_display_topology() -> Option<u32> {
+    const QDC_DATABASE_CURRENT: u32 = 0x0000_0004;
+    const PATH_INFO_BYTES: usize = 72;
+    const MODE_INFO_BYTES: usize = 64;
+    let api = user32_extra();
+    let get_sizes = api.get_display_config_buffer_sizes?;
+    let query = api.query_display_config?;
+
+    let mut num_paths = 0u32;
+    let mut num_modes = 0u32;
+    if get_sizes(QDC_DATABASE_CURRENT, &mut num_paths, &mut num_modes) != 0 {
+        return None;
+    }
+    let mut path_buf = vec![0u64; (num_paths as usize * PATH_INFO_BYTES).div_ceil(8).max(1)];
+    let mut mode_buf = vec![0u64; (num_modes as usize * MODE_INFO_BYTES).div_ceil(8).max(1)];
+    let mut topology_id = 0u32;
+    let status = query(
+        QDC_DATABASE_CURRENT,
+        &mut num_paths,
+        path_buf.as_mut_ptr() as *mut c_void,
+        &mut num_modes,
+        mode_buf.as_mut_ptr() as *mut c_void,
+        &mut topology_id,
+    );
+    if status == 0 {
+        Some(topology_id)
+    } else {
+        None
+    }
 }
 
 pub unsafe fn set_display_config(
@@ -739,6 +821,7 @@ pub unsafe fn power_enumerate_scheme(index: u32) -> Option<GuidRaw> {
     }
 }
 
+#[allow(clippy::chunks_exact_to_as_chunks)]
 pub unsafe fn power_read_friendly_name(guid: &GuidRaw) -> Option<String> {
     let f = powrprof().power_read_friendly_name?;
     let mut size: u32 = 0;
@@ -806,6 +889,7 @@ pub unsafe fn power_write_ac_value_index(
 }
 
 // Registry helpers
+#[allow(clippy::not_unsafe_ptr_arg_deref, clippy::chunks_exact_to_as_chunks)]
 pub fn reg_read_string(root: HKEY, subkey: &str, value_name: &str) -> Option<String> {
     unsafe {
         let sub_w = to_wide_null(subkey);
@@ -849,6 +933,7 @@ pub fn reg_read_string(root: HKEY, subkey: &str, value_name: &str) -> Option<Str
     }
 }
 
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub fn reg_read_dword(root: HKEY, subkey: &str, value_name: &str) -> Option<u32> {
     unsafe {
         let sub_w = to_wide_null(subkey);
@@ -877,6 +962,7 @@ pub fn reg_read_dword(root: HKEY, subkey: &str, value_name: &str) -> Option<u32>
     }
 }
 
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub fn reg_write_string(root: HKEY, subkey: &str, value_name: &str, value: &str) -> bool {
     unsafe {
         let sub_w = to_wide_null(subkey);
@@ -911,6 +997,7 @@ pub fn reg_write_string(root: HKEY, subkey: &str, value_name: &str, value: &str)
     }
 }
 
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub fn reg_write_dword(root: HKEY, subkey: &str, value_name: &str, value: u32) -> bool {
     unsafe {
         let sub_w = to_wide_null(subkey);
@@ -943,6 +1030,7 @@ pub fn reg_write_dword(root: HKEY, subkey: &str, value_name: &str, value: u32) -
     }
 }
 
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub fn reg_delete_value(root: HKEY, subkey: &str, value_name: &str) -> bool {
     unsafe {
         let sub_w = to_wide_null(subkey);
@@ -957,6 +1045,7 @@ pub fn reg_delete_value(root: HKEY, subkey: &str, value_name: &str) -> bool {
     }
 }
 
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub fn reg_enum_subkeys(root: HKEY, subkey: &str) -> Vec<String> {
     unsafe {
         let sub_w = to_wide_null(subkey);
@@ -1010,49 +1099,141 @@ pub unsafe fn reg_notify_change_key_value(
 }
 
 pub fn run_hidden_command(program: &str, args: &[&str], timeout_ms: u64) -> (bool, String) {
+    run_hidden_command_with_env(program, args, &[], timeout_ms)
+}
+
+fn read_pipe_bounded<R: std::io::Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        const MAX_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
+        let Some(mut reader) = pipe else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if out.len() < MAX_CAPTURE_BYTES {
+                        let take = n.min(MAX_CAPTURE_BYTES - out.len());
+                        out.extend_from_slice(&buf[..take]);
+                    }
+                }
+            }
+        }
+        out
+    })
+}
+
+pub fn run_hidden_command_with_env(
+    program: &str,
+    args: &[&str],
+    env_vars: &[(&str, &str)],
+    timeout_ms: u64,
+) -> (bool, String) {
     use std::os::windows::process::CommandExt;
-    let Ok(mut child) = Command::new(program)
-        .args(args)
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .creation_flags(CREATE_NO_WINDOW)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    else {
+        .stderr(Stdio::piped());
+    for &(k, v) in env_vars {
+        cmd.env(k, v);
+    }
+
+    let Ok(mut child) = cmd.spawn() else {
         return (false, String::new());
     };
 
+    // Drain stdout and stderr concurrently so >4 KB output never deadlocks on pipe buffers.
+    let stdout_thread = read_pipe_bounded(child.stdout.take());
+    let stderr_thread = read_pipe_bounded(child.stderr.take());
+
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut success = false;
+    let mut timed_out = false;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let mut out = Vec::new();
-                if let Some(mut stdout) = child.stdout.take() {
-                    let _ = std::io::Read::read_to_end(&mut stdout, &mut out);
-                }
-                let text = decode_console_output(&out);
-                return (status.success(), text);
+                success = status.success();
+                break;
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return (false, String::new());
+                    timed_out = true;
+                    break;
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                std::thread::sleep(Duration::from_millis(20));
             }
-            Err(_) => return (false, String::new()),
+            Err(_) => {
+                timed_out = true;
+                break;
+            }
         }
     }
+
+    let out = stdout_thread.join().unwrap_or_default();
+    let _ = stderr_thread.join();
+    if timed_out {
+        return (false, String::new());
+    }
+    (success, decode_console_output(&out))
 }
 
-fn decode_console_output(bytes: &[u8]) -> String {
+#[allow(clippy::chunks_exact_to_as_chunks, clippy::manual_is_multiple_of)]
+pub fn decode_console_output(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return String::new();
     }
-    if let Ok(s) = std::str::from_utf8(bytes) {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let u16s: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&u16s);
+    }
+    if bytes.len() >= 4 && bytes.len() % 2 == 0 && bytes[1] == 0 && bytes[3] == 0 {
+        let u16s: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&u16s);
+    }
+    let utf8_slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    if let Ok(s) = std::str::from_utf8(utf8_slice) {
         return s.to_string();
     }
+    if let Some(oem_str) = decode_oem_codepage(bytes) {
+        return oem_str;
+    }
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn decode_oem_codepage(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    unsafe {
+        let k32 = to_wide_null("kernel32.dll");
+        let hmod = GetModuleHandleW(k32.as_ptr());
+        let get_oem_cp: unsafe extern "system" fn() -> u32 = load_proc(hmod, b"GetOEMCP\0")?;
+        let mb_to_wc: unsafe extern "system" fn(u32, u32, *const u8, i32, *mut u16, i32) -> i32 =
+            load_proc(hmod, b"MultiByteToWideChar\0")?;
+        let cp = get_oem_cp();
+        let src_len = i32::try_from(bytes.len()).ok()?;
+        let needed = mb_to_wc(cp, 0, bytes.as_ptr(), src_len, std::ptr::null_mut(), 0);
+        if needed <= 0 {
+            return None;
+        }
+        let mut wide = vec![0u16; needed as usize];
+        let written = mb_to_wc(cp, 0, bytes.as_ptr(), src_len, wide.as_mut_ptr(), needed);
+        if written <= 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&wide[..written as usize]))
+    }
 }
 
 pub fn query_user_notification_state() -> Option<i32> {
@@ -1246,4 +1427,640 @@ pub fn bool_to_win32(b: bool) -> i32 {
     } else {
         FALSE
     }
+}
+
+pub fn random_hex_128() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let mut bytes = [0u8; 16];
+    let ok = unsafe {
+        let bcrypt = load_system_dll("bcrypt.dll");
+        if let Some(gen_random) = load_proc::<
+            unsafe extern "system" fn(*mut c_void, *mut u8, u32, u32) -> i32,
+        >(bcrypt, b"BCryptGenRandom\0")
+        {
+            const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+            gen_random(
+                std::ptr::null_mut(),
+                bytes.as_mut_ptr(),
+                bytes.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            ) == 0
+        } else {
+            false
+        }
+    };
+    if !ok {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id() as u64;
+        bytes[..8].copy_from_slice(&(nanos ^ (pid << 32)).to_le_bytes());
+        bytes[8..].copy_from_slice(&(seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)).to_le_bytes());
+    }
+    let mut hex = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{:02x}", b);
+    }
+    hex
+}
+
+fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '\n', '\x0b', '"']) {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            out.push(ch);
+            backslashes = 0;
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+pub fn build_windows_cmdline(exe: &Path, args: &[&str]) -> String {
+    let mut parts = Vec::with_capacity(1 + args.len());
+    parts.push(quote_windows_arg(&exe.to_string_lossy()));
+    for &a in args {
+        parts.push(quote_windows_arg(a));
+    }
+    parts.join(" ")
+}
+
+fn is_current_process_elevated_raw() -> bool {
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let _guard = ScopedHandle(token);
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut ret_len: u32 = 0;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            &mut elevation as *mut TOKEN_ELEVATION as *mut _,
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        );
+        ok != 0 && elevation.TokenIsElevated != 0
+    }
+}
+
+#[repr(C)]
+struct StartupInfoW {
+    cb: u32,
+    lp_reserved: *mut u16,
+    lp_desktop: *mut u16,
+    lp_title: *mut u16,
+    dw_x: u32,
+    dw_y: u32,
+    dw_x_size: u32,
+    dw_y_size: u32,
+    dw_x_count_chars: u32,
+    dw_y_count_chars: u32,
+    dw_fill_attribute: u32,
+    dw_flags: u32,
+    w_show_window: u16,
+    cb_reserved2: u16,
+    lp_reserved2: *mut u8,
+    h_std_input: HANDLE,
+    h_std_output: HANDLE,
+    h_std_error: HANDLE,
+}
+
+#[repr(C)]
+struct ProcessInformation {
+    h_process: HANDLE,
+    h_thread: HANDLE,
+    dw_process_id: u32,
+    dw_thread_id: u32,
+}
+
+/// Spawns a hidden child process at medium integrity using the shell token when elevated.
+/// Never falls back to an elevated spawn if de-elevation fails.
+pub fn spawn_unelevated_hidden(exe: &Path, args: &[&str]) -> bool {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::Security::{TOKEN_DUPLICATE, TOKEN_QUERY};
+    use windows_sys::Win32::System::Threading::{OpenProcess, OpenProcessToken};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+    if !is_current_process_elevated_raw() {
+        return Command::new(exe)
+            .args(args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .is_ok();
+    }
+
+    unsafe {
+        let user32 = load_system_dll("user32.dll");
+        let advapi32 = load_system_dll("advapi32.dll");
+        let Some(get_shell_window) =
+            load_proc::<unsafe extern "system" fn() -> windows_sys::Win32::Foundation::HWND>(
+                user32,
+                b"GetShellWindow\0",
+            )
+        else {
+            return false;
+        };
+        let Some(duplicate_token_ex) = load_proc::<
+            unsafe extern "system" fn(
+                HANDLE,
+                u32,
+                *const c_void,
+                i32,
+                i32,
+                *mut HANDLE,
+            ) -> i32,
+        >(advapi32, b"DuplicateTokenEx\0")
+        else {
+            return false;
+        };
+        let Some(create_process_with_token_w) = load_proc::<
+            unsafe extern "system" fn(
+                HANDLE,
+                u32,
+                *const u16,
+                *mut u16,
+                u32,
+                *const c_void,
+                *const u16,
+                *const StartupInfoW,
+                *mut ProcessInformation,
+            ) -> i32,
+        >(advapi32, b"CreateProcessWithTokenW\0")
+        else {
+            return false;
+        };
+
+        let shell_hwnd = get_shell_window();
+        if shell_hwnd.is_null() {
+            return false;
+        }
+        let mut shell_pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(shell_hwnd, &mut shell_pid);
+        if shell_pid <= 4 {
+            return false;
+        }
+
+        const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
+        let mut shell_proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, shell_pid);
+        if shell_proc.is_null() {
+            shell_proc = OpenProcess(PROCESS_QUERY_INFORMATION, 0, shell_pid);
+        }
+        if shell_proc.is_null() {
+            return false;
+        }
+        let _proc_guard = ScopedHandle(shell_proc);
+
+        let mut shell_token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(shell_proc, TOKEN_DUPLICATE, &mut shell_token) == 0
+            || shell_token.is_null()
+        {
+            return false;
+        }
+        let _tok_guard = ScopedHandle(shell_token);
+
+        const TOKEN_ASSIGN_PRIMARY: u32 = 0x0001;
+        const TOKEN_ADJUST_DEFAULT: u32 = 0x0080;
+        const TOKEN_ADJUST_SESSIONID: u32 = 0x0100;
+        const SECURITY_IMPERSONATION: i32 = 2;
+        const TOKEN_PRIMARY: i32 = 1;
+        let desired_access = TOKEN_QUERY
+            | TOKEN_DUPLICATE
+            | TOKEN_ASSIGN_PRIMARY
+            | TOKEN_ADJUST_DEFAULT
+            | TOKEN_ADJUST_SESSIONID;
+
+        let mut primary_token: HANDLE = std::ptr::null_mut();
+        if duplicate_token_ex(
+            shell_token,
+            desired_access,
+            std::ptr::null(),
+            SECURITY_IMPERSONATION,
+            TOKEN_PRIMARY,
+            &mut primary_token,
+        ) == 0
+            || primary_token.is_null()
+        {
+            return false;
+        }
+        let _prim_guard = ScopedHandle(primary_token);
+
+        let exe_w = to_wide_null(&exe.to_string_lossy());
+        let mut cmdline_w = to_wide_null(&build_windows_cmdline(exe, args));
+        let workdir_w = exe.parent().map(|p| to_wide_null(&p.to_string_lossy()));
+        let si = StartupInfoW {
+            cb: std::mem::size_of::<StartupInfoW>() as u32,
+            lp_reserved: std::ptr::null_mut(),
+            lp_desktop: std::ptr::null_mut(),
+            lp_title: std::ptr::null_mut(),
+            dw_x: 0,
+            dw_y: 0,
+            dw_x_size: 0,
+            dw_y_size: 0,
+            dw_x_count_chars: 0,
+            dw_y_count_chars: 0,
+            dw_fill_attribute: 0,
+            dw_flags: 0,
+            w_show_window: 0,
+            cb_reserved2: 0,
+            lp_reserved2: std::ptr::null_mut(),
+            h_std_input: std::ptr::null_mut(),
+            h_std_output: std::ptr::null_mut(),
+            h_std_error: std::ptr::null_mut(),
+        };
+        let mut pi = ProcessInformation {
+            h_process: std::ptr::null_mut(),
+            h_thread: std::ptr::null_mut(),
+            dw_process_id: 0,
+            dw_thread_id: 0,
+        };
+
+        let ok = create_process_with_token_w(
+            primary_token,
+            0,
+            exe_w.as_ptr(),
+            cmdline_w.as_mut_ptr(),
+            CREATE_NO_WINDOW,
+            std::ptr::null(),
+            workdir_w
+                .as_ref()
+                .map_or(std::ptr::null(), |w| w.as_ptr()),
+            &si,
+            &mut pi,
+        );
+        if ok != 0 {
+            if !pi.h_thread.is_null() {
+                let _ = CloseHandle(pi.h_thread);
+            }
+            if !pi.h_process.is_null() {
+                let _ = CloseHandle(pi.h_process);
+            }
+            true
+        } else {
+            false
+        }
+    }
+}
+
+pub struct LockedAdminTempFile {
+    pub path: PathBuf,
+    handle: HANDLE,
+}
+
+impl Drop for LockedAdminTempFile {
+    fn drop(&mut self) {
+        if !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Creates a CSPRNG-named temp file with an Administrators+SYSTEM-only DACL (`CREATE_NEW`,
+/// `FILE_SHARE_READ`), preventing pre-planted symlinks or mid-flight swaps in `%TEMP%`.
+pub fn create_admin_only_temp_file(
+    dir: &Path,
+    prefix: &str,
+    ext: &str,
+    data: &[u8],
+) -> Option<LockedAdminTempFile> {
+    let advapi32 = unsafe { load_system_dll("advapi32.dll") };
+    let k32_name = to_wide_null("kernel32.dll");
+    let kernel32 = unsafe { GetModuleHandleW(k32_name.as_ptr()) };
+
+    let convert_sddl: unsafe extern "system" fn(*const u16, u32, *mut *mut c_void, *mut u32) -> i32 =
+        unsafe { load_proc(advapi32, b"ConvertStringSecurityDescriptorToSecurityDescriptorW\0") }?;
+    let create_file_w: unsafe extern "system" fn(
+        *const u16,
+        u32,
+        u32,
+        *const SECURITY_ATTRIBUTES,
+        u32,
+        u32,
+        HANDLE,
+    ) -> HANDLE = unsafe { load_proc(kernel32, b"CreateFileW\0") }?;
+    let write_file: unsafe extern "system" fn(HANDLE, *const u8, u32, *mut u32, *mut c_void) -> i32 =
+        unsafe { load_proc(kernel32, b"WriteFile\0") }?;
+    let flush_buffers: unsafe extern "system" fn(HANDLE) -> i32 =
+        unsafe { load_proc(kernel32, b"FlushFileBuffers\0") }?;
+
+    let sddl_w = to_wide_null("D:P(A;;GA;;;BA)(A;;GA;;;SY)");
+    let mut sd: *mut c_void = std::ptr::null_mut();
+    unsafe {
+        if convert_sddl(sddl_w.as_ptr(), 1, &mut sd, std::ptr::null_mut()) == 0 || sd.is_null() {
+            return None;
+        }
+    }
+
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd,
+        bInheritHandle: 0,
+    };
+
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const CREATE_NEW: u32 = 1;
+    const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x0000_0100;
+
+    let file_path = dir.join(format!("{}_{}.{}", prefix, random_hex_128(), ext));
+    let path_w = to_wide_null(&file_path.to_string_lossy());
+    let handle = unsafe {
+        let h = create_file_w(
+            path_w.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ,
+            &sa,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_TEMPORARY,
+            std::ptr::null_mut(),
+        );
+        LocalFree(sd as _);
+        h
+    };
+
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+
+    let locked = LockedAdminTempFile {
+        path: file_path,
+        handle,
+    };
+
+    let mut written_total = 0usize;
+    while written_total < data.len() {
+        let chunk = &data[written_total..];
+        let to_write = chunk.len().min(u32::MAX as usize) as u32;
+        let mut written: u32 = 0;
+        let ok = unsafe {
+            write_file(
+                locked.handle,
+                chunk.as_ptr(),
+                to_write,
+                &mut written,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || written == 0 {
+            drop(locked);
+            return None;
+        }
+        written_total += written as usize;
+    }
+
+    unsafe {
+        let _ = flush_buffers(locked.handle);
+    }
+    Some(locked)
+}
+
+/// Atomically writes `data` to `dest` via a unique temp file in the same directory and `MoveFileExW`.
+pub fn atomic_write_file(dest: &Path, data: &[u8]) -> Result<(), String> {
+    if let Some(dir) = dest.parent() {
+        if !dir.as_os_str().is_empty() {
+            fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+    }
+    let file_name = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let tmp = dest.with_file_name(format!(
+        "{}.{}.{}.tmp",
+        file_name,
+        std::process::id(),
+        random_hex_128()
+    ));
+    fs::write(&tmp, data).map_err(|e| e.to_string())?;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
+
+    let k32_name = to_wide_null("kernel32.dll");
+    let kernel32 = unsafe { GetModuleHandleW(k32_name.as_ptr()) };
+    let move_ok = unsafe {
+        if let Some(move_file_ex) = load_proc::<
+            unsafe extern "system" fn(*const u16, *const u16, u32) -> i32,
+        >(kernel32, b"MoveFileExW\0")
+        {
+            let tmp_w = to_wide_null(&tmp.to_string_lossy());
+            let dst_w = to_wide_null(&dest.to_string_lossy());
+            move_file_ex(
+                tmp_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            ) != 0
+        } else {
+            false
+        }
+    };
+
+    if move_ok {
+        Ok(())
+    } else {
+        let _ = fs::remove_file(&tmp);
+        Err(format!("Не удалось атомарно записать {}", dest.display()))
+    }
+}
+
+#[repr(C)]
+struct CryptIntegerBlob {
+    cb_data: u32,
+    pb_data: *mut u8,
+}
+
+const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x0000_0001;
+
+pub fn dpapi_protect_string(plaintext: &str) -> Option<String> {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+
+    let crypt32 = unsafe { load_system_dll("crypt32.dll") };
+    let protect_fn: unsafe extern "system" fn(
+        *const CryptIntegerBlob,
+        *const u16,
+        *const CryptIntegerBlob,
+        *mut c_void,
+        *const c_void,
+        u32,
+        *mut CryptIntegerBlob,
+    ) -> i32 = unsafe { load_proc(crypt32, b"CryptProtectData\0") }?;
+
+    let mut raw = plaintext.as_bytes().to_vec();
+    let in_blob = CryptIntegerBlob {
+        cb_data: u32::try_from(raw.len()).ok()?,
+        pb_data: raw.as_mut_ptr(),
+    };
+    let mut out_blob = CryptIntegerBlob {
+        cb_data: 0,
+        pb_data: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        protect_fn(
+            &in_blob,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+    if ok == 0 || out_blob.pb_data.is_null() {
+        return None;
+    }
+    let protected = unsafe {
+        let slice = std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize);
+        let b64 = STANDARD.encode(slice);
+        LocalFree(out_blob.pb_data as _);
+        b64
+    };
+    Some(format!("dpapi:{}", protected))
+}
+
+pub fn dpapi_unprotect_string(stored: &str) -> Option<String> {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+
+    let encoded = stored.strip_prefix("dpapi:")?;
+    let mut cipher = STANDARD.decode(encoded).ok()?;
+
+    let crypt32 = unsafe { load_system_dll("crypt32.dll") };
+    let unprotect_fn: unsafe extern "system" fn(
+        *const CryptIntegerBlob,
+        *mut *mut u16,
+        *const CryptIntegerBlob,
+        *mut c_void,
+        *const c_void,
+        u32,
+        *mut CryptIntegerBlob,
+    ) -> i32 = unsafe { load_proc(crypt32, b"CryptUnprotectData\0") }?;
+
+    let in_blob = CryptIntegerBlob {
+        cb_data: u32::try_from(cipher.len()).ok()?,
+        pb_data: cipher.as_mut_ptr(),
+    };
+    let mut out_blob = CryptIntegerBlob {
+        cb_data: 0,
+        pb_data: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        unprotect_fn(
+            &in_blob,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+    if ok == 0 || out_blob.pb_data.is_null() {
+        return None;
+    }
+    let plain = unsafe {
+        let slice = std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize);
+        let bytes = slice.to_vec();
+        LocalFree(out_blob.pb_data as _);
+        bytes
+    };
+    String::from_utf8(plain).ok()
+}
+
+pub fn has_other_running_process_named(exe_name: &str, self_pid: u32) -> bool {
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let _guard = ScopedHandle(snap);
+        let mut pe: PROCESSENTRY32W = std::mem::zeroed();
+        pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap, &mut pe) == 0 {
+            return false;
+        }
+        loop {
+            if pe.th32ProcessID != self_pid {
+                let len = pe
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(pe.szExeFile.len());
+                let name = String::from_utf16_lossy(&pe.szExeFile[..len]);
+                if name.eq_ignore_ascii_case(exe_name) {
+                    return true;
+                }
+            }
+            if Process32NextW(snap, &mut pe) == 0 {
+                break;
+            }
+        }
+    }
+    false
+}
+
+pub fn fixed_drive_letters() -> Vec<char> {
+    const DRIVE_FIXED: u32 = 3;
+    let kernel32 = unsafe { load_system_dll("kernel32.dll") };
+    if kernel32.is_null() {
+        return ('C'..='Z').collect();
+    }
+    let get_logical_drives: Option<unsafe extern "system" fn() -> u32> =
+        unsafe { load_proc(kernel32, b"GetLogicalDrives\0") };
+    let get_drive_type_w: Option<unsafe extern "system" fn(*const u16) -> u32> =
+        unsafe { load_proc(kernel32, b"GetDriveTypeW\0") };
+    let (Some(get_drives), Some(get_type)) = (get_logical_drives, get_drive_type_w) else {
+        return ('C'..='Z').collect();
+    };
+
+    let mask = unsafe { get_drives() };
+    let mut out = Vec::new();
+    for idx in 2u32..26u32 {
+        if (mask & (1u32 << idx)) == 0 {
+            continue;
+        }
+        let letter = (b'A' + idx as u8) as char;
+        let root_w = to_wide_null(&format!(r"{}:\", letter));
+        if unsafe { get_type(root_w.as_ptr()) } == DRIVE_FIXED {
+            out.push(letter);
+        }
+    }
+    out
 }

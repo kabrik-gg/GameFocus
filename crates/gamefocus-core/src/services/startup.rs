@@ -1,4 +1,3 @@
-use std::fs;
 use std::path::Path;
 
 use windows_sys::Win32::Foundation::HANDLE;
@@ -6,7 +5,10 @@ use windows_sys::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_EL
 use windows_sys::Win32::System::Registry::HKEY_CURRENT_USER;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-use crate::native::win32::{reg_delete_value, reg_read_string, run_hidden_command, ScopedHandle};
+use crate::native::win32::{
+    create_admin_only_temp_file, reg_delete_value, reg_read_string, run_hidden_command,
+    system32_executable, ScopedHandle,
+};
 
 const RUN_KEY_PATH: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
 const APP_VALUE_NAME: &str = "GameFocus";
@@ -102,11 +104,16 @@ impl StartupService {
 
     pub fn set_enabled(&self, enabled: bool, start_minimized: bool) -> bool {
         let _ = reg_delete_value(HKEY_CURRENT_USER, RUN_KEY_PATH, APP_VALUE_NAME);
+        let schtasks = system32_executable("schtasks.exe");
 
         if !enabled {
             let (ok, _) =
-                run_hidden_command("schtasks.exe", &["/Delete", "/TN", SCHEDULED_TASK_NAME, "/F"], 4000);
+                run_hidden_command(&schtasks, &["/Delete", "/TN", SCHEDULED_TASK_NAME, "/F"], 4000);
             return ok || !Self::query_scheduled_task_exists();
+        }
+
+        if !Self::is_current_process_elevated() {
+            return false;
         }
 
         let Ok(exe_path) = std::env::current_exe() else {
@@ -115,19 +122,21 @@ impl StartupService {
         let path_str = exe_path.to_string_lossy();
         let xml = Self::build_task_xml(&path_str, start_minimized);
 
-        let xml_path = std::env::temp_dir().join("GameFocus_startup_task.xml");
         let mut utf16_le = Vec::with_capacity(2 + xml.len() * 2);
         utf16_le.extend_from_slice(&[0xFF, 0xFE]); // UTF-16 LE BOM
         for unit in xml.encode_utf16() {
             utf16_le.extend_from_slice(&unit.to_le_bytes());
         }
-        if fs::write(&xml_path, utf16_le).is_err() {
-            return false;
-        }
 
-        let xml_arg = xml_path.to_string_lossy().into_owned();
+        let Some(locked_xml) =
+            create_admin_only_temp_file(&std::env::temp_dir(), "gf_task", "xml", &utf16_le)
+        else {
+            return false;
+        };
+
+        let xml_arg = locked_xml.path.to_string_lossy().into_owned();
         let (ok, _) = run_hidden_command(
-            "schtasks.exe",
+            &schtasks,
             &[
                 "/Create",
                 "/TN",
@@ -138,17 +147,18 @@ impl StartupService {
             ],
             5000,
         );
-        let _ = fs::remove_file(&xml_path);
+        drop(locked_xml);
         ok
     }
 
     pub fn ensure_synced(&self, enabled: bool, start_minimized: bool) -> bool {
         let _ = reg_delete_value(HKEY_CURRENT_USER, RUN_KEY_PATH, APP_VALUE_NAME);
+        let schtasks = system32_executable("schtasks.exe");
 
         if !enabled {
             if Self::query_scheduled_task_exists() {
                 let _ = run_hidden_command(
-                    "schtasks.exe",
+                    &schtasks,
                     &["/Delete", "/TN", SCHEDULED_TASK_NAME, "/F"],
                     4000,
                 );
@@ -167,7 +177,7 @@ impl StartupService {
         let escaped_lower = xml_escape(&exe_path.to_string_lossy()).to_lowercase();
 
         let (ok, raw_xml) = run_hidden_command(
-            "schtasks.exe",
+            &schtasks,
             &["/Query", "/TN", SCHEDULED_TASK_NAME, "/XML"],
             4000,
         );
@@ -189,8 +199,9 @@ impl StartupService {
     }
 
     fn query_scheduled_task_exists() -> bool {
+        let schtasks = system32_executable("schtasks.exe");
         let (ok, _) =
-            run_hidden_command("schtasks.exe", &["/Query", "/TN", SCHEDULED_TASK_NAME], 4000);
+            run_hidden_command(&schtasks, &["/Query", "/TN", SCHEDULED_TASK_NAME], 4000);
         ok
     }
 }

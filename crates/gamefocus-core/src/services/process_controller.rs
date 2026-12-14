@@ -227,6 +227,7 @@ impl Win32ProcessController {
         pids
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_suspend(
         pid: u32,
         known_original_priority: Option<u32>,
@@ -783,6 +784,7 @@ impl ProcessController for Win32ProcessController {
             if request.was_suspended {
                 access |= PROCESS_SUSPEND_RESUME;
             }
+            let mut has_set_info = true;
             let mut handle = OpenProcess(access, 0, request.pid);
             if handle.is_null() {
                 let mut fallback_access =
@@ -791,6 +793,14 @@ impl ProcessController for Win32ProcessController {
                     fallback_access |= PROCESS_SUSPEND_RESUME;
                 }
                 handle = OpenProcess(fallback_access, 0, request.pid);
+            }
+            if handle.is_null() && request.was_suspended {
+                handle = OpenProcess(
+                    PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION,
+                    0,
+                    request.pid,
+                );
+                has_set_info = false;
             }
             if handle.is_null() {
                 return false;
@@ -818,6 +828,10 @@ impl ProcessController for Win32ProcessController {
             } else {
                 true
             };
+
+            if !has_set_info {
+                return resumed;
+            }
 
             let restored_prio = request.original_priority_class == 0
                 || SetPriorityClass(handle, request.original_priority_class) != 0;

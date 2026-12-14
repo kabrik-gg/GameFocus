@@ -3,13 +3,19 @@ use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use windows_sys::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED};
+use windows_sys::Win32::System::Threading::OpenProcess;
 
+use crate::models::AppConfig;
+use crate::native::win32::{atomic_write_file, ScopedHandle, PROCESS_QUERY_LIMITED_INFORMATION};
 use crate::services::config::default_app_data_dir;
 use crate::services::defender::DefenderControlService;
 use crate::services::dnd::DoNotDisturbService;
 use crate::services::network_qos::NetworkQoSService;
 use crate::services::power_plan::PowerPlanService;
 use crate::services::process_controller::{ProcessController, RestoreProcessRequest};
+use crate::services::startup::StartupService;
+use crate::services::torrent::{TorrentControlService, TorrentRecoverySnapshot};
 use crate::services::wallpaper_display::{WallpaperDisplayService, WallpaperPauseState};
 use crate::services::windows_services::WindowsServicesControlService;
 
@@ -40,7 +46,22 @@ pub struct ActiveRecoveryState {
     pub paused_lively_exe: Option<String>,
     pub original_display_hz: Option<u32>,
     pub secondary_monitors_disabled: bool,
+    pub torrent_recovery: Option<TorrentRecoverySnapshot>,
     pub processes: Vec<ModifiedProcessRecoveryRecord>,
+}
+
+fn is_pid_potentially_alive(pid: u32) -> bool {
+    if pid <= 4 {
+        return false;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if !h.is_null() {
+            let _guard = ScopedHandle(h);
+            return true;
+        }
+        GetLastError() == ERROR_ACCESS_DENIED
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -57,17 +78,8 @@ impl RecoveryStateService {
     }
 
     pub fn save_state(&self, state: &ActiveRecoveryState) {
-        if let Some(dir) = self.state_file_path.parent() {
-            let _ = fs::create_dir_all(dir);
-        }
-        let temp = self.state_file_path.with_extension("json.tmp");
         if let Ok(json) = serde_json::to_string_pretty(state) {
-            if fs::write(&temp, json).is_ok() {
-                if self.state_file_path.exists() {
-                    let _ = fs::remove_file(&self.state_file_path);
-                }
-                let _ = fs::rename(&temp, &self.state_file_path);
-            }
+            let _ = atomic_write_file(&self.state_file_path, json.as_bytes());
         }
     }
 
@@ -109,11 +121,39 @@ impl RecoveryStateService {
         network_qos: Option<&mut NetworkQoSService>,
         wallpaper_display: Option<&WallpaperDisplayService>,
     ) -> usize {
+        self.recover_from_crash_full(
+            process_controller,
+            power_plan_service,
+            dnd_service,
+            services_control,
+            defender_control,
+            network_qos,
+            wallpaper_display,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn recover_from_crash_full(
+        &self,
+        process_controller: &dyn ProcessController,
+        power_plan_service: Option<&PowerPlanService>,
+        dnd_service: Option<&DoNotDisturbService>,
+        services_control: Option<&WindowsServicesControlService>,
+        defender_control: Option<&DefenderControlService>,
+        network_qos: Option<&mut NetworkQoSService>,
+        wallpaper_display: Option<&WallpaperDisplayService>,
+        torrent_control: Option<(&mut TorrentControlService, &AppConfig)>,
+    ) -> usize {
         if !self.state_file_path.exists() {
             return 0;
         }
 
+        let is_elevated = StartupService::is_current_process_elevated();
         let mut recovered = 0usize;
+        let mut remaining = ActiveRecoveryState::default();
+        let mut has_remaining = false;
+
         if let Ok(json) = fs::read_to_string(&self.state_file_path) {
             if let Ok(state) = serde_json::from_str::<ActiveRecoveryState>(&json) {
                 for proc_rec in state.processes {
@@ -125,11 +165,14 @@ impl RecoveryStateService {
                         original_io_priority: proc_rec.original_io_priority,
                         original_memory_priority: proc_rec.original_memory_priority,
                         restore_cpu_sets: proc_rec.cpu_sets_modified,
-                        original_cpu_set_ids: proc_rec.original_cpu_set_ids,
+                        original_cpu_set_ids: proc_rec.original_cpu_set_ids.clone(),
                         was_suspended: proc_rec.was_suspended,
                     };
                     if process_controller.restore_process(&req) {
                         recovered += 1;
+                    } else if !is_elevated && is_pid_potentially_alive(proc_rec.pid) {
+                        remaining.processes.push(proc_rec);
+                        has_remaining = true;
                     }
                 }
 
@@ -145,21 +188,36 @@ impl RecoveryStateService {
                     dnd.restore(Some(toast));
                 }
 
-                if let Some(sc) = services_control {
-                    if !state.stopped_services.is_empty() {
-                        sc.restore_services(&state.stopped_services);
+                if !state.stopped_services.is_empty() {
+                    if is_elevated {
+                        if let Some(sc) = services_control {
+                            sc.restore_services(&state.stopped_services);
+                        }
+                    } else {
+                        remaining.stopped_services = state.stopped_services;
+                        has_remaining = true;
                     }
                 }
 
-                if let Some(dc) = defender_control {
-                    if state.defender_scan_disabled {
-                        dc.restore_scheduled_scan(true);
+                if state.defender_scan_disabled {
+                    if is_elevated {
+                        if let Some(dc) = defender_control {
+                            dc.restore_scheduled_scan(true);
+                        }
+                    } else {
+                        remaining.defender_scan_disabled = true;
+                        has_remaining = true;
                     }
                 }
 
-                if let Some(nq) = network_qos {
-                    if state.network_qos_applied {
-                        nq.clear_policies();
+                if state.network_qos_applied {
+                    if is_elevated {
+                        if let Some(nq) = network_qos {
+                            nq.clear_policies();
+                        }
+                    } else {
+                        remaining.network_qos_applied = true;
+                        has_remaining = true;
                     }
                 }
 
@@ -178,10 +236,18 @@ impl RecoveryStateService {
                         );
                     }
                 }
+
+                if let (Some((tc, cfg)), Some(tr)) = (torrent_control, state.torrent_recovery) {
+                    tc.restore_from_snapshot(&tr, cfg);
+                }
             }
         }
 
-        self.clear_state();
+        if has_remaining {
+            self.save_state(&remaining);
+        } else {
+            self.clear_state();
+        }
         recovered
     }
 }

@@ -2,10 +2,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
+use gamefocus_core::native::win32::has_other_running_process_named;
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, OpenEventW, ReleaseMutex, SetEvent, WaitForMultipleObjects,
-    INFINITE,
+    CreateEventW, CreateMutexW, GetCurrentProcessId, OpenEventW, ReleaseMutex, SetEvent,
+    WaitForMultipleObjects, INFINITE,
 };
 
 const MUTEX_NAME: &str = "Local\\GameFocus_SingleInstance_Mutex";
@@ -46,19 +47,22 @@ impl SingleInstanceGuard {
     pub fn acquire_or_signal_existing() -> Option<Self> {
         unsafe {
             let mutex_w = to_wide_null(MUTEX_NAME);
-            let mutex = CreateMutexW(std::ptr::null(), 1, mutex_w.as_ptr());
+            let mut mutex = CreateMutexW(std::ptr::null(), 1, mutex_w.as_ptr());
             if mutex.is_null() {
                 return None;
             }
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 let _ = CloseHandle(mutex);
-                let ev_w = to_wide_null(SHOW_EVENT_NAME);
-                let ev = CreateEventW(std::ptr::null(), 0, 0, ev_w.as_ptr());
-                if !ev.is_null() {
-                    let _ = SetEvent(ev);
-                    let _ = CloseHandle(ev);
+                if has_other_running_process_named("GameFocus.exe", GetCurrentProcessId()) {
+                    let ev_w = to_wide_null(SHOW_EVENT_NAME);
+                    let ev = CreateEventW(std::ptr::null(), 0, 0, ev_w.as_ptr());
+                    if !ev.is_null() {
+                        let _ = SetEvent(ev);
+                        let _ = CloseHandle(ev);
+                    }
+                    return None;
                 }
-                return None;
+                mutex = std::ptr::null_mut();
             }
 
             let show_w = to_wide_null(SHOW_EVENT_NAME);

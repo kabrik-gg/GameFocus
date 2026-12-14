@@ -71,6 +71,7 @@ struct MockProcessController {
     mem_load: Mutex<i32>,
     fg_window: Mutex<Option<ForegroundWindowInfo>>,
     fg_pid: Mutex<Option<u32>>,
+    fail_resume: Mutex<HashSet<u32>>,
 }
 
 impl MockProcessController {
@@ -87,6 +88,7 @@ impl MockProcessController {
             mem_load: Mutex::new(50),
             fg_window: Mutex::new(None),
             fg_pid: Mutex::new(None),
+            fail_resume: Mutex::new(HashSet::new()),
         }
     }
 }
@@ -174,6 +176,9 @@ impl ProcessController for MockProcessController {
         12.5
     }
     fn resume_process_fast(&self, pid: u32) -> bool {
+        if self.fail_resume.lock().unwrap().contains(&pid) {
+            return false;
+        }
         self.suspended.lock().unwrap().remove(&pid);
         self.fast_resumed.lock().unwrap().push(pid);
         true
@@ -507,7 +512,7 @@ fn test_monitor_lifecycle_boost_suspend_trim_probalance_pause_battery_suggestion
     let _ = svc.run_single_tick(); // baseline CPU sample
 
     // Advance 2s with huge CPU usage (>50% across logical cores)
-    let cores = CpuTopologyService::default().detect().logical_processor_count.max(1) as f64;
+    let cores = CpuTopologyService.detect().logical_processor_count.max(1) as f64;
     *clock.lock().unwrap() += chrono::Duration::seconds(2);
     mock.processes.lock().unwrap()[0].cpu_total_time_ms = 2000.0 * cores * 0.6;
     let _ = svc.run_single_tick(); // triggers high-cpu start timestamp
@@ -1434,7 +1439,7 @@ fn test_session_offenders_recorded_in_stats() {
     ];
     let _ = monitor.run_single_tick();
 
-    let cores = CpuTopologyService::default().detect().logical_processor_count.max(1) as f64;
+    let cores = CpuTopologyService.detect().logical_processor_count.max(1) as f64;
     *clock.lock().unwrap() += chrono::Duration::seconds(3);
     mock.processes.lock().unwrap()[1].cpu_total_time_ms = 3000.0 * cores * 0.25;
     let _ = monitor.run_single_tick();
@@ -3369,4 +3374,985 @@ fn test_torrent_control_utorrent_mock_server() {
     assert!(*paused.lock().unwrap());
     tc.restore(&cfg);
     assert!(!*paused.lock().unwrap());
+}
+
+#[test]
+fn test_utf8_cyrillic_process_name_and_qos_targets_no_panic() {
+    assert_eq!(AppRule::normalize_process_name(Some("игра1.exe")), "игра1");
+    assert_eq!(AppRule::normalize_process_name(Some("игра1")), "игра1");
+    assert_eq!(AppRule::normalize_process_name(Some("я.exe")), "я");
+    assert_eq!(AppRule::normalize_process_name(Some("тест")), "тест");
+    assert_eq!(AppRule::normalize_process_name(Some("файл")), "файл");
+    assert_eq!(AppRule::normalize_process_name(Some("🚀.exe")), "🚀");
+    assert_eq!(
+        AppRule::normalize_process_name(Some(r"C:\Games\Тест\игра1.EXE")),
+        "игра1"
+    );
+
+    let targets = NetworkQoSService::normalize_exe_targets(
+        &[
+            "игра1".into(),
+            "игра1.exe".into(),
+            "тест".into(),
+            "bad';Calc.exe".into(),
+            "evil\n.exe".into(),
+            "sub/dir.exe".into(),
+            "good-app.exe".into(),
+        ],
+        15,
+    );
+    assert_eq!(
+        targets,
+        vec![
+            "игра1.exe".to_string(),
+            "тест.exe".to_string(),
+            "bad';Calc.exe".to_string(),
+            "good-app.exe".to_string(),
+        ]
+    );
+
+    use gamefocus_core::services::network_qos::policy_name_for_exe;
+    let p1 = policy_name_for_exe("GameFocus_Bg_", "игра1.exe");
+    let p2 = policy_name_for_exe("GameFocus_Bg_", "игра2.exe");
+    let p3 = policy_name_for_exe("GameFocus_Bg_", "my-app.exe");
+    let p4 = policy_name_for_exe("GameFocus_Bg_", "myapp.exe");
+    assert_ne!(p1, p2);
+    assert_ne!(p3, p4);
+}
+
+#[test]
+fn test_vram_freeze_stays_suspended_without_oscillation() {
+    use gamefocus_core::services::gpu_monitor::ProcessGpuUsage;
+
+    let mock = Arc::new(MockProcessController::new());
+    {
+        let mut procs = mock.processes.lock().unwrap();
+        procs.push(RunningProcessSnapshot {
+            pid: 100,
+            process_name: "game".into(),
+            executable_path: Some(r"C:\Games\Test\game.exe".into()),
+            session_id: 1,
+            has_visible_window: true,
+            ..Default::default()
+        });
+        procs.push(RunningProcessSnapshot {
+            pid: 201,
+            process_name: "heavyvram".into(),
+            executable_path: Some(r"C:\Apps\heavyvram.exe".into()),
+            session_id: 1,
+            has_visible_window: true,
+            ..Default::default()
+        });
+        procs.push(RunningProcessSnapshot {
+            pid: 202,
+            process_name: "gpurenderer".into(),
+            executable_path: Some(r"C:\Apps\gpurenderer.exe".into()),
+            session_id: 1,
+            has_visible_window: true,
+            ..Default::default()
+        });
+    }
+
+    let mut cfg = AppConfig::create_default();
+    cfg.freeze_high_vram_background_in_game = true;
+    cfg.vram_freeze_threshold_mb = 150;
+    cfg.manual_games.push(GameEntry {
+        id: "manual:vram".into(),
+        name: "Test Game".into(),
+        source: GameSource::Manual,
+        install_directory: Some(r"C:\Games\Test".into()),
+        executable_names: vec!["game".into()],
+        executable_path: Some(r"C:\Games\Test\game.exe".into()),
+        is_manual: true,
+        is_enabled: true,
+    });
+
+    let monitor = GameMonitorService::new(
+        mock.clone(),
+        cfg,
+        Vec::new(),
+        None,
+        MonitorDependencies::default(),
+    );
+
+    let mut gpu_map = HashMap::new();
+    gpu_map.insert(
+        201,
+        ProcessGpuUsage {
+            vram_mb: 220.0,
+            gpu_percent: 1.0,
+        },
+    );
+    gpu_map.insert(
+        202,
+        ProcessGpuUsage {
+            vram_mb: 60.0,
+            gpu_percent: 12.0,
+        },
+    );
+    monitor.inject_gpu_usage_for_test(gpu_map);
+
+    // Tick 1: both freeze
+    let snap1 = monitor.run_single_tick();
+    assert!(snap1.is_game_mode_active);
+    assert!(mock.suspended.lock().unwrap().contains(&201));
+    assert!(mock.suspended.lock().unwrap().contains(&202));
+    assert!(mock.restored.lock().unwrap().is_empty());
+
+    // Simulate gpu_percent dropping to 0.0 once suspended
+    let mut gpu_map_after = HashMap::new();
+    gpu_map_after.insert(
+        201,
+        ProcessGpuUsage {
+            vram_mb: 220.0,
+            gpu_percent: 0.0,
+        },
+    );
+    gpu_map_after.insert(
+        202,
+        ProcessGpuUsage {
+            vram_mb: 60.0,
+            gpu_percent: 0.0,
+        },
+    );
+    monitor.inject_gpu_usage_for_test(gpu_map_after);
+
+    // Tick 2 & Tick 3: both must remain suspended with zero unfreeze/re-freeze oscillation
+    let snap2 = monitor.run_single_tick();
+    let snap3 = monitor.run_single_tick();
+    assert_eq!(snap2.gpu_vram_frozen_count, 2);
+    assert_eq!(snap3.gpu_vram_frozen_count, 2);
+    assert!(mock.suspended.lock().unwrap().contains(&201));
+    assert!(mock.suspended.lock().unwrap().contains(&202));
+    assert!(mock.restored.lock().unwrap().is_empty());
+
+    // Alt+Tab unfreezes
+    let resumed = monitor.handle_foreground_change(201);
+    assert_eq!(resumed, 1);
+    assert!(mock.fast_resumed.lock().unwrap().contains(&201));
+}
+
+#[test]
+fn test_console_output_decoder_utf16_and_oem_and_defender_xml() {
+    use gamefocus_core::native::win32::decode_console_output;
+    use gamefocus_core::services::defender::is_task_xml_enabled;
+
+    let xml_str = r#"<?xml version="1.0" encoding="UTF-16"?><Task><Command>C:\Тест\GameFocus.exe</Command></Task>"#;
+    let mut utf16_bom = vec![0xFFu8, 0xFEu8];
+    for u in xml_str.encode_utf16() {
+        utf16_bom.extend_from_slice(&u.to_le_bytes());
+    }
+    let decoded_utf16 = decode_console_output(&utf16_bom);
+    assert!(decoded_utf16.contains(r"C:\Тест\GameFocus.exe"));
+
+    assert_eq!(decode_console_output("Привет".as_bytes()), "Привет");
+
+    let enabled_xml = r#"<Task><Triggers><TimeTrigger><Enabled>true</Enabled></TimeTrigger></Triggers><Settings><Enabled>true</Enabled></Settings></Task>"#;
+    let implicit_enabled_xml = r#"<Task><Settings><Hidden>false</Hidden></Settings></Task>"#;
+    let disabled_xml = r#"<Task><Triggers><TimeTrigger><Enabled>true</Enabled></TimeTrigger></Triggers><Settings><Enabled>false</Enabled></Settings></Task>"#;
+    assert!(is_task_xml_enabled(enabled_xml));
+    assert!(is_task_xml_enabled(implicit_enabled_xml));
+    assert!(!is_task_xml_enabled(disabled_xml));
+    assert!(!is_task_xml_enabled("<Task></Task>"));
+}
+
+#[test]
+fn test_wallpaper_cli_validation_rejects_ui32_and_untrusted_paths() {
+    use gamefocus_core::services::wallpaper_display::{
+        is_allowed_wallpaper_exe_path, validate_wallpaper_cli_exe, WallpaperAppKind,
+    };
+
+    let running_ui32_only = vec![RunningProcessSnapshot {
+        pid: 300,
+        process_name: "ui32".into(),
+        executable_path: Some(r"C:\NonExistentDir\bin\ui32.exe".into()),
+        ..Default::default()
+    }];
+    let targets = find_wallpaper_cli_targets(&running_ui32_only);
+    assert!(targets.wallpaper_engine_exe.is_none());
+
+    assert!(is_allowed_wallpaper_exe_path(
+        r"D:\Steam\wallpaper_engine\wallpaper64.exe",
+        WallpaperAppKind::WallpaperEngine
+    ));
+    assert!(!is_allowed_wallpaper_exe_path(
+        r"C:\Windows\System32\cmd.exe",
+        WallpaperAppKind::WallpaperEngine
+    ));
+    assert!(!is_allowed_wallpaper_exe_path(
+        r"\\evil-server\share\wallpaper64.exe",
+        WallpaperAppKind::WallpaperEngine
+    ));
+    assert!(!is_allowed_wallpaper_exe_path(
+        r"D:\Steam\..\wallpaper64.exe",
+        WallpaperAppKind::WallpaperEngine
+    ));
+    assert!(validate_wallpaper_cli_exe(
+        r"C:\Windows\System32\cmd.exe",
+        WallpaperAppKind::Lively
+    )
+    .is_none());
+}
+
+#[test]
+fn test_run_hidden_command_large_stdout_no_deadlock() {
+    use gamefocus_core::native::win32::{run_hidden_command, system32_executable};
+    let ps = system32_executable(r"WindowsPowerShell\v1.0\powershell.exe");
+    let (ok, out) = run_hidden_command(
+        &ps,
+        &[
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Write-Output ('A' * 20000)",
+        ],
+        5000,
+    );
+    assert!(ok);
+    assert!(out.trim().len() >= 20000);
+}
+
+#[test]
+fn test_config_dpapi_password_and_export_redaction() {
+    let dir = temp_test_dir("dpapi_cfg");
+    let svc = ConfigService::new(Some(dir.clone()));
+
+    let cfg = AppConfig {
+        torrent_password: "super_secret_password".into(),
+        ..Default::default()
+    };
+    svc.save(&cfg).expect("save should succeed");
+
+    let raw_json = fs::read_to_string(dir.join("config.json")).unwrap();
+    assert!(!raw_json.contains("super_secret_password"));
+    assert!(raw_json.contains("dpapi:"));
+
+    let loaded = svc.load();
+    assert_eq!(loaded.torrent_password, "super_secret_password");
+
+    let export_path = dir.join("exported.json");
+    svc.export_to(&export_path, &loaded).expect("export should succeed");
+    let exported_json = fs::read_to_string(&export_path).unwrap();
+    assert!(!exported_json.contains("super_secret_password"));
+    assert!(!exported_json.contains("dpapi:"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_discord_subpath_non_game_filter_and_disabled_game_no_fallback() {
+    let raw = br#"[
+        {"id":"1","name":"Wallpaper Engine","executables":[{"os":"win32","name":"wallpaper_engine/wallpaper64.exe"}]},
+        {"id":"2","name":"Generic Java","executables":[{"os":"win32","name":"java.exe"}]},
+        {"id":"3","name":"Block Game","executables":[{"os":"win32","name":"blockgame/java.exe"}]},
+        {"id":"4","name":"Cool Game","executables":[{"os":"win32","name":"coolgame/game.exe"}]}
+    ]"#;
+    let parsed = parse_raw_discord_json(raw).expect("parse should succeed");
+    let db = DiscordGameDatabase::from_cache(parsed);
+    assert!(db.match_process("wallpaper64", Some(r"C:\Apps\wallpaper_engine\wallpaper64.exe")).is_none());
+    assert!(db.match_process("java", None).is_none());
+    assert!(db.match_process("java", Some(r"C:\Games\blockgame\java.exe")).is_some());
+    assert!(db.match_process("game", Some(r"C:\Games\coolgame\game.exe")).is_some());
+
+    // Disabled user game must NOT fall back to Discord DB or auto_activate_on_d3d_fullscreen.
+    let mock = Arc::new(MockProcessController::new());
+    let cfg = AppConfig {
+        use_discord_game_database: true,
+        auto_activate_on_d3d_fullscreen: true,
+        require_visible_game_window: false,
+        ..Default::default()
+    };
+    let disabled_game = GameEntry {
+        id: "cool-disabled".into(),
+        name: "Cool Game".into(),
+        executable_names: vec!["game".into()],
+        executable_path: Some(r"C:\Games\coolgame\game.exe".into()),
+        install_directory: Some(r"C:\Games\coolgame".into()),
+        source: GameSource::Manual,
+        is_enabled: false,
+        ..Default::default()
+    };
+    *mock.processes.lock().unwrap() = vec![RunningProcessSnapshot {
+        pid: 4100,
+        process_name: "game".into(),
+        executable_path: Some(r"C:\Games\coolgame\game.exe".into()),
+        session_id: 1,
+        start_time_utc: None,
+        cpu_total_time_ms: 100.0,
+        working_set_mb: 1200.0,
+        has_visible_window: true,
+        disk_io_bytes: 0,
+        parent_pid: 0,
+        page_fault_count: 0,
+        is_playing_audio: true,
+    }];
+    *mock.fg_pid.lock().unwrap() = Some(4100);
+    *mock.fg_window.lock().unwrap() = Some(ForegroundWindowInfo {
+        pid: 4100,
+        is_fullscreen: true,
+        is_d3d_fullscreen: true,
+        process_name: "game".into(),
+        executable_path: Some(r"C:\Games\coolgame\game.exe".into()),
+    });
+
+    let monitor = GameMonitorService::new(
+        mock.clone(),
+        cfg,
+        vec![disabled_game],
+        None,
+        MonitorDependencies {
+            discord_database: Some(Arc::new(db)),
+            ..Default::default()
+        },
+    );
+    let snap = monitor.run_single_tick();
+    assert!(!snap.is_game_mode_active);
+    assert!(snap.active_games.is_empty());
+}
+
+#[test]
+fn test_extract_xml_attr_values_unicode_no_panic_and_unescape() {
+    use gamefocus_core::services::discovery::{extract_xml_attr_values, unescape_xml_entities};
+
+    let xml = r#"<Package><Applications><Application Id="App" Executable="İTest&amp;Game.exe" /></Applications></Package>"#;
+    let vals = extract_xml_attr_values(xml, "Application", "Executable");
+    assert_eq!(vals, vec![r#"İTest&Game.exe"#]);
+    assert_eq!(unescape_xml_entities("A&amp;B&lt;C&gt;&quot;&apos;"), "A&B<C>\"'");
+}
+
+#[test]
+fn test_pid_reuse_and_probalance_hidden_game_boost_preserved() {
+    let mock = Arc::new(MockProcessController::new());
+    let now = Arc::new(Mutex::new(Utc::now()));
+    let clock_ref = now.clone();
+    let clock_fn: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync> =
+        Arc::new(move || *clock_ref.lock().unwrap());
+
+    let cfg = AppConfig {
+        restore_delay_seconds: 0,
+        pro_balance_enabled: true,
+        pro_balance_cpu_threshold_percent: 20,
+        pro_balance_trigger_seconds: 1,
+        require_visible_game_window: true,
+        ..Default::default()
+    };
+
+    let hidden_game = GameEntry {
+        id: "hidden-game".into(),
+        name: "Hidden Game".into(),
+        executable_names: vec!["hgame".into()],
+        executable_path: Some(r"D:\Games\hgame.exe".into()),
+        install_directory: Some(r"D:\Games".into()),
+        source: GameSource::Manual,
+        is_enabled: true,
+        ..Default::default()
+    };
+
+    let t0 = *now.lock().unwrap();
+    // 1. Game visible -> enters game mode and throttles pid 5100 (start_time = t0).
+    *mock.processes.lock().unwrap() = vec![
+        RunningProcessSnapshot {
+            pid: 5000,
+            process_name: "hgame".into(),
+            executable_path: Some(r"D:\Games\hgame.exe".into()),
+            session_id: 1,
+            start_time_utc: Some(t0),
+            cpu_total_time_ms: 100.0,
+            working_set_mb: 1000.0,
+            has_visible_window: true,
+            disk_io_bytes: 0,
+            parent_pid: 0,
+            page_fault_count: 0,
+            is_playing_audio: false,
+        },
+        RunningProcessSnapshot {
+            pid: 5100,
+            process_name: "worker".into(),
+            executable_path: Some(r"C:\Apps\worker.exe".into()),
+            session_id: 1,
+            start_time_utc: Some(t0),
+            cpu_total_time_ms: 50.0,
+            working_set_mb: 200.0,
+            has_visible_window: false,
+            disk_io_bytes: 0,
+            parent_pid: 0,
+            page_fault_count: 0,
+            is_playing_audio: false,
+        },
+    ];
+
+    let monitor = GameMonitorService::new(
+        mock.clone(),
+        cfg,
+        vec![hidden_game],
+        Some(clock_fn),
+        MonitorDependencies::default(),
+    );
+
+    let snap1 = monitor.run_single_tick();
+    assert!(snap1.is_game_mode_active);
+    assert!(mock.throttled.lock().unwrap().contains_key(&5100));
+
+    // 2. PID 5100 reused by a different process with new start_time_utc -> must NOT restore old handle.
+    *now.lock().unwrap() += chrono::Duration::seconds(2);
+    let t1 = *now.lock().unwrap();
+    *mock.processes.lock().unwrap() = vec![
+        RunningProcessSnapshot {
+            pid: 5000,
+            process_name: "hgame".into(),
+            executable_path: Some(r"D:\Games\hgame.exe".into()),
+            session_id: 1,
+            start_time_utc: Some(t0),
+            cpu_total_time_ms: 5000.0,
+            working_set_mb: 1000.0,
+            has_visible_window: false, // hidden game!
+            disk_io_bytes: 0,
+            parent_pid: 0,
+            page_fault_count: 0,
+            is_playing_audio: false,
+        },
+        RunningProcessSnapshot {
+            pid: 5100,
+            process_name: "new_owner".into(),
+            executable_path: Some(r"C:\Apps\new_owner.exe".into()),
+            session_id: 1,
+            start_time_utc: Some(t1),
+            cpu_total_time_ms: 900.0,
+            working_set_mb: 200.0,
+            has_visible_window: false,
+            disk_io_bytes: 0,
+            parent_pid: 0,
+            page_fault_count: 0,
+            is_playing_audio: false,
+        },
+    ];
+    let snap2 = monitor.run_single_tick();
+    assert!(!snap2.is_game_mode_active);
+    assert!(!mock.restored.lock().unwrap().contains(&5100));
+
+    // 3. Keep game hidden with high CPU delta so ProBalance would fire if hidden games were not excluded.
+    *now.lock().unwrap() += chrono::Duration::seconds(2);
+    mock.processes.lock().unwrap()[0].cpu_total_time_ms = 10000.0;
+    let _ = monitor.run_single_tick();
+    assert!(!mock.throttled.lock().unwrap().contains_key(&5000));
+}
+
+#[test]
+fn test_stutter_guard_never_suspends_session0_and_protects_game_dir() {
+    let mock = Arc::new(MockProcessController::new());
+    let etw_state = Arc::new(Mutex::new(MockEtwState {
+        active: false,
+        start_calls: 0,
+        stop_calls: 0,
+        tracked_game_pids: Vec::new(),
+        next_delta: EtwTickDelta::default(),
+    }));
+    let etw = Box::new(MockEtwTelemetryBackend {
+        state: etw_state.clone(),
+    });
+    let now = Arc::new(Mutex::new(Utc::now()));
+    let clock_ref = now.clone();
+    let clock_fn: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync> =
+        Arc::new(move || *clock_ref.lock().unwrap());
+
+    let cfg = AppConfig {
+        default_action: ThrottleAction::Ignore,
+        stutter_blame_enabled: true,
+        stutter_blame_auto_throttle: true,
+        stutter_blame_auto_threshold: 2,
+        stutter_blame_auto_action: ThrottleAction::Suspend,
+        throttle_session0_background_in_game: true,
+        ..Default::default()
+    };
+
+    let game = GameEntry {
+        id: "sg-game".into(),
+        name: "SG Game".into(),
+        executable_names: vec!["sggame".into()],
+        executable_path: Some(r"D:\Games\SG\sggame.exe".into()),
+        install_directory: Some(r"D:\Games\SG".into()),
+        source: GameSource::Manual,
+        is_enabled: true,
+        ..Default::default()
+    };
+
+    *mock.processes.lock().unwrap() = vec![
+        RunningProcessSnapshot {
+            pid: 6000,
+            process_name: "sggame".into(),
+            executable_path: Some(r"D:\Games\SG\sggame.exe".into()),
+            session_id: 1,
+            start_time_utc: None,
+            cpu_total_time_ms: 100.0,
+            working_set_mb: 1500.0,
+            has_visible_window: true,
+            disk_io_bytes: 0,
+            parent_pid: 0,
+            page_fault_count: 0,
+            is_playing_audio: true,
+        },
+        // Session 0 culprit -> must be clamped from Suspend to Idle.
+        RunningProcessSnapshot {
+            pid: 6001,
+            process_name: "bg_service".into(),
+            executable_path: Some(r"C:\Apps\bg_service.exe".into()),
+            session_id: 0,
+            start_time_utc: None,
+            cpu_total_time_ms: 100.0,
+            working_set_mb: 300.0,
+            has_visible_window: false,
+            disk_io_bytes: 10_000_000,
+            parent_pid: 0,
+            page_fault_count: 5000,
+            is_playing_audio: false,
+        },
+        // Helper inside game install_directory -> must NOT be throttled by Stutter Guard.
+        RunningProcessSnapshot {
+            pid: 6002,
+            process_name: "anticheat_helper".into(),
+            executable_path: Some(r"D:\Games\SG\anticheat_helper.exe".into()),
+            session_id: 1,
+            start_time_utc: None,
+            cpu_total_time_ms: 100.0,
+            working_set_mb: 100.0,
+            has_visible_window: false,
+            disk_io_bytes: 10_000_000,
+            parent_pid: 0,
+            page_fault_count: 5000,
+            is_playing_audio: false,
+        },
+    ];
+
+    let monitor = GameMonitorService::new(
+        mock.clone(),
+        cfg,
+        vec![game],
+        Some(clock_fn),
+        MonitorDependencies {
+            etw_telemetry: Some(etw),
+            ..Default::default()
+        },
+    );
+
+    // Baseline tick 1
+    let _ = monitor.run_single_tick();
+
+    // Two stutter ticks so hit_count >= 2 triggers Stutter Guard auto-escalation.
+    for step in 1..=2 {
+        *now.lock().unwrap() += chrono::Duration::seconds(2);
+        {
+            let mut procs = mock.processes.lock().unwrap();
+            procs[1].cpu_total_time_ms = 100.0 + (step as f64) * 800.0;
+            procs[1].disk_io_bytes = 10_000_000 + step * 40_000_000;
+            procs[1].page_fault_count = 5000 + (step as u32) * 15_000;
+            procs[2].cpu_total_time_ms = 100.0 + (step as f64) * 800.0;
+            procs[2].disk_io_bytes = 10_000_000 + step * 40_000_000;
+            procs[2].page_fault_count = 5000 + (step as u32) * 15_000;
+        }
+        etw_state.lock().unwrap().next_delta = EtwTickDelta {
+            stutter_spikes_ms: vec![75.0],
+            ..Default::default()
+        };
+        let _ = monitor.run_single_tick();
+    }
+
+    assert_eq!(
+        mock.throttled.lock().unwrap().get(&6001),
+        Some(&ThrottleAction::Idle)
+    );
+    assert!(!mock.suspended.lock().unwrap().contains(&6001));
+    assert!(!mock.throttled.lock().unwrap().contains_key(&6002));
+}
+
+#[test]
+fn test_foreground_change_respects_unthrottle_flag_and_failed_resume() {
+    let mock = Arc::new(MockProcessController::new());
+    let mut cfg = AppConfig {
+        unthrottle_foreground_app: false,
+        work_to_game_freeze_enabled: true,
+        ..Default::default()
+    };
+
+    let game = GameEntry {
+        id: "fg-game".into(),
+        name: "FG Game".into(),
+        executable_names: vec!["fggame".into()],
+        executable_path: Some(r"D:\Games\fggame.exe".into()),
+        install_directory: Some(r"D:\Games".into()),
+        source: GameSource::Manual,
+        is_enabled: true,
+        ..Default::default()
+    };
+
+    *mock.processes.lock().unwrap() = vec![
+        RunningProcessSnapshot {
+            pid: 7000,
+            process_name: "fggame".into(),
+            executable_path: Some(r"D:\Games\fggame.exe".into()),
+            session_id: 1,
+            start_time_utc: None,
+            cpu_total_time_ms: 100.0,
+            working_set_mb: 1200.0,
+            has_visible_window: true,
+            disk_io_bytes: 0,
+            parent_pid: 0,
+            page_fault_count: 0,
+            is_playing_audio: true,
+        },
+        RunningProcessSnapshot {
+            pid: 7001,
+            process_name: "code".into(),
+            executable_path: Some(r"C:\Apps\Code.exe".into()),
+            session_id: 1,
+            start_time_utc: None,
+            cpu_total_time_ms: 50.0,
+            working_set_mb: 400.0,
+            has_visible_window: true,
+            disk_io_bytes: 0,
+            parent_pid: 0,
+            page_fault_count: 0,
+            is_playing_audio: false,
+        },
+    ];
+    *mock.fg_pid.lock().unwrap() = Some(7000);
+
+    let monitor = GameMonitorService::new(
+        mock.clone(),
+        cfg.clone(),
+        vec![game],
+        None,
+        MonitorDependencies::default(),
+    );
+    let _ = monitor.run_single_tick();
+    assert!(mock.suspended.lock().unwrap().contains(&7001));
+
+    // When unthrottle_foreground_app = false, Alt-Tab to 7001 must NOT resume it.
+    monitor.handle_foreground_change(7001);
+    assert!(mock.fast_resumed.lock().unwrap().is_empty());
+    assert!(mock.suspended.lock().unwrap().contains(&7001));
+
+    // Enable unthrottle_foreground_app, but simulate resume_process_fast failing once.
+    cfg.unthrottle_foreground_app = true;
+    monitor.update_config(cfg);
+    mock.fail_resume.lock().unwrap().insert(7001);
+    monitor.handle_foreground_change(7001);
+    assert!(mock.suspended.lock().unwrap().contains(&7001));
+
+    // Now allow resume to succeed -> 7001 is resumed and removed from suspended set.
+    mock.fail_resume.lock().unwrap().remove(&7001);
+    monitor.handle_foreground_change(7001);
+    assert!(!mock.suspended.lock().unwrap().contains(&7001));
+    assert_eq!(mock.fast_resumed.lock().unwrap().as_slice(), &[7001]);
+}
+
+#[test]
+fn test_updater_safe_release_url_and_semver_prerelease() {
+    use gamefocus_core::services::updater::{compare_semver, is_safe_release_url};
+    use std::cmp::Ordering;
+
+    assert!(is_safe_release_url(
+        "https://github.com/kabrik-gg/GameFocus/releases/tag/v1.0.1"
+    ));
+    assert!(!is_safe_release_url(
+        "https://github.com/kabrik-gg/GameFocus/releases/../issues"
+    ));
+    assert!(!is_safe_release_url(
+        "https://github.com/kabrik-gg/GameFocus/releases/latest with space"
+    ));
+    assert!(!is_safe_release_url(
+        "https://github.com/kabrik-gg/GameFocus/blob/main/README.md"
+    ));
+    assert!(!is_safe_release_url(
+        "https://evil.example/kabrik-gg/GameFocus/releases/v1.0.1"
+    ));
+
+    assert_eq!(compare_semver("1.0.0-beta.1", "1.0.0"), Ordering::Less);
+    assert_eq!(
+        compare_semver("1.0.0-alpha.2", "1.0.0-beta.1"),
+        Ordering::Less
+    );
+    assert_eq!(compare_semver("1.0.0", "1.0.0-rc.1"), Ordering::Greater);
+    assert_eq!(compare_semver("v1.0.0+build1", "1.0.0"), Ordering::Equal);
+}
+
+#[test]
+fn test_config_import_rejects_empty_and_unrelated_json_and_disjoint_sets() {
+    let dir = temp_test_dir("cfg_import_guard");
+    let svc = ConfigService::new(Some(dir.clone()));
+    let cur = AppConfig::create_default();
+
+    let empty_cfg = dir.join("empty.json");
+    fs::write(&empty_cfg, "{}").unwrap();
+    assert!(svc.import_from(&empty_cfg).is_err());
+
+    let recovery_json = dir.join("recovery.json");
+    fs::write(&recovery_json, r#"{"ModifiedProcesses":[]}"#).unwrap();
+    assert!(svc.import_from(&recovery_json).is_err());
+
+    assert!(svc.import_profiles_from(&empty_cfg, &cur).is_err());
+    let wrong_ver = dir.join("wrong_prof.json");
+    fs::write(&wrong_ver, r#"{"FormatVersion":2,"Rules":[]}"#).unwrap();
+    assert!(svc.import_profiles_from(&wrong_ver, &cur).is_err());
+
+    let mut cfg = AppConfig {
+        ..Default::default()
+    };
+    cfg.enabled_discovered_game_ids.insert("Steam:123".into());
+    cfg.disabled_discovered_game_ids.insert("steam:123".into());
+    cfg.disabled_discovered_game_ids.insert("steam:999".into());
+    ConfigService::normalize(&mut cfg);
+    assert!(cfg.enabled_discovered_game_ids.contains("Steam:123"));
+    assert!(!cfg.disabled_discovered_game_ids.contains("steam:123"));
+    assert!(cfg.disabled_discovered_game_ids.contains("steam:999"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_utorrent_batch_hashes_and_missing_rates_no_wipe() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let pause_requests = Arc::new(Mutex::new(Vec::<String>::new()));
+    let pause_requests_srv = Arc::clone(&pause_requests);
+
+    thread::spawn(move || {
+        // Expect: token.html + list=1 + 2 pause chunks (30 hashes -> 25 + 5) + token.html + getsettings (missing rates)
+        for stream in listener.incoming().take(10) {
+            let Ok(mut s) = stream else { break };
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let first_line = req.lines().next().unwrap_or("");
+            let body = if first_line.contains("/gui/token.html") {
+                "<html><div id='token'>TOK123</div></html>".to_string()
+            } else if first_line.contains("list=1") {
+                let mut rows = Vec::new();
+                for i in 0..30 {
+                    rows.push(format!(r#"["HASH{:02}",1,"Torrent {}"]"#, i, i));
+                }
+                format!(r#"{{"torrents":[{}]}}"#, rows.join(","))
+            } else if first_line.contains("action=pause") {
+                pause_requests_srv.lock().unwrap().push(first_line.to_string());
+                r#"{"build":46090}"#.to_string()
+            } else if first_line.contains("action=getsettings") {
+                r#"{"settings":[["other_key",0,123]]}"#.to_string()
+            } else {
+                r#"{"build":46090}"#.to_string()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = s.write_all(resp.as_bytes());
+            let _ = s.flush();
+        }
+    });
+
+    let mut tc = gamefocus_core::services::torrent::TorrentControlService::default();
+    let mut cfg = AppConfig {
+        torrent_control_enabled: true,
+        torrent_client_type: "uTorrent".into(),
+        torrent_web_ui_url: format!("http://127.0.0.1:{}", port),
+        torrent_action_mode: "PauseAll".into(),
+        ..Default::default()
+    };
+
+    assert!(tc.engage(&cfg));
+    let batches = pause_requests.lock().unwrap().clone();
+    assert_eq!(batches.len(), 2);
+
+    // Missing max_dl_rate / max_ul_rate in getsettings must NOT fall back to (0, 0)
+    let mut tc2 = gamefocus_core::services::torrent::TorrentControlService::default();
+    cfg.torrent_action_mode = "AltSpeed".into();
+    assert!(!tc2.engage(&cfg));
+    assert!(!tc2.is_controlled());
+}
+
+#[test]
+fn test_grace_period_preserves_per_game_rules_and_probalance_whitelist_restore() {
+    let mock = Arc::new(MockProcessController::new());
+    let now = Arc::new(Mutex::new(Utc::now()));
+    let clock_ref = Arc::clone(&now);
+    let clock_fn: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync> =
+        Arc::new(move || *clock_ref.lock().unwrap());
+
+    let mut per_game_rules = HashMap::new();
+    per_game_rules.insert(
+        "grace-game".to_string(),
+        vec![AppRule::new("kept_app", ThrottleAction::Ignore, "Per-game whitelist")],
+    );
+
+    let cfg = AppConfig {
+        default_action: ThrottleAction::BelowNormal,
+        restore_delay_seconds: 5,
+        pro_balance_enabled: true,
+        pro_balance_cpu_threshold_percent: 20,
+        pro_balance_trigger_seconds: 1,
+        per_game_rules,
+        ..Default::default()
+    };
+
+    let game = GameEntry {
+        id: "grace-game".into(),
+        name: "Grace Game".into(),
+        executable_names: vec!["gracegame".into()],
+        executable_path: Some(r"D:\Games\gracegame.exe".into()),
+        install_directory: Some(r"D:\Games".into()),
+        source: GameSource::Manual,
+        is_enabled: true,
+        ..Default::default()
+    };
+
+    *mock.processes.lock().unwrap() = vec![
+        RunningProcessSnapshot {
+            pid: 9100,
+            process_name: "gracegame".into(),
+            executable_path: Some(r"D:\Games\gracegame.exe".into()),
+            session_id: 1,
+            has_visible_window: true,
+            ..Default::default()
+        },
+        RunningProcessSnapshot {
+            pid: 9101,
+            process_name: "kept_app".into(),
+            executable_path: Some(r"C:\Apps\kept_app.exe".into()),
+            session_id: 1,
+            ..Default::default()
+        },
+        RunningProcessSnapshot {
+            pid: 9102,
+            process_name: "bg_worker".into(),
+            executable_path: Some(r"C:\Apps\bg_worker.exe".into()),
+            session_id: 1,
+            cpu_total_time_ms: 100.0,
+            ..Default::default()
+        },
+    ];
+
+    let monitor = GameMonitorService::new(
+        Arc::clone(&mock) as Arc<dyn ProcessController>,
+        cfg.clone(),
+        vec![game],
+        Some(clock_fn),
+        MonitorDependencies::default(),
+    );
+
+    let s1 = monitor.run_single_tick();
+    assert!(s1.is_game_mode_active);
+    assert!(!mock.throttled.lock().unwrap().contains_key(&9101));
+    assert!(mock.throttled.lock().unwrap().contains_key(&9102));
+
+    // Close game -> enters 5s grace period; kept_app must STILL be protected by per-game rule!
+    mock.processes.lock().unwrap().retain(|p| p.pid != 9100);
+    *now.lock().unwrap() += chrono::Duration::seconds(1);
+    let s2 = monitor.run_single_tick();
+    assert!(s2.restore_countdown_seconds.is_some());
+    assert!(!mock.throttled.lock().unwrap().contains_key(&9101));
+    assert!(mock.throttled.lock().unwrap().contains_key(&9102));
+
+    // Expire grace period -> exits game mode cleanly.
+    *now.lock().unwrap() += chrono::Duration::seconds(6);
+    let s3 = monitor.run_single_tick();
+    assert!(!s3.is_game_mode_active);
+
+    // Outside game mode: ProBalance throttles bg_worker (9102) on high CPU, then restores when whitelisted.
+    *now.lock().unwrap() += chrono::Duration::seconds(2);
+    mock.processes.lock().unwrap()[1].cpu_total_time_ms = 5000.0;
+    let _ = monitor.run_single_tick();
+    *now.lock().unwrap() += chrono::Duration::seconds(2);
+    mock.processes.lock().unwrap()[1].cpu_total_time_ms = 10000.0;
+    let _ = monitor.run_single_tick();
+    assert!(mock.throttled.lock().unwrap().contains_key(&9102));
+
+    let mut cfg_wl = cfg;
+    cfg_wl
+        .rules
+        .push(AppRule::new("bg_worker", ThrottleAction::Ignore, "Whitelist"));
+    monitor.update_config(cfg_wl);
+    let _ = monitor.run_single_tick();
+    assert!(!mock.throttled.lock().unwrap().contains_key(&9102));
+}
+
+#[test]
+fn test_work_freeze_respects_explicit_non_ignore_rule_and_path_slashes() {
+    assert!(RulesEngine::is_path_inside_directory(
+        r"D:\Games\Cool/bin\helper.exe",
+        "D:/Games/Cool/"
+    ));
+
+    let mock = Arc::new(MockProcessController::new());
+    let cfg = AppConfig {
+        default_action: ThrottleAction::Ignore,
+        work_to_game_freeze_enabled: true,
+        rules: vec![AppRule::new("code", ThrottleAction::BelowNormal, "Keep IDE alive")],
+        ..Default::default()
+    };
+    let game = GameEntry {
+        id: "wf-rule-game".into(),
+        name: "WF Rule Game".into(),
+        executable_names: vec!["wfrgame".into()],
+        executable_path: Some(r"D:\Games\wfrgame.exe".into()),
+        install_directory: Some(r"D:\Games".into()),
+        source: GameSource::Manual,
+        is_enabled: true,
+        ..Default::default()
+    };
+    *mock.processes.lock().unwrap() = vec![
+        RunningProcessSnapshot {
+            pid: 9200,
+            process_name: "wfrgame".into(),
+            executable_path: Some(r"D:\Games\wfrgame.exe".into()),
+            session_id: 1,
+            has_visible_window: true,
+            ..Default::default()
+        },
+        RunningProcessSnapshot {
+            pid: 9201,
+            process_name: "code".into(),
+            executable_path: Some(r"C:\Apps\Code.exe".into()),
+            session_id: 1,
+            has_visible_window: true,
+            ..Default::default()
+        },
+    ];
+    *mock.fg_pid.lock().unwrap() = Some(9200);
+
+    let monitor = GameMonitorService::new(
+        Arc::clone(&mock) as Arc<dyn ProcessController>,
+        cfg,
+        vec![game],
+        None,
+        MonitorDependencies::default(),
+    );
+    let _ = monitor.run_single_tick();
+    assert_eq!(
+        mock.throttled.lock().unwrap().get(&9201).copied(),
+        Some(ThrottleAction::BelowNormal)
+    );
+    assert!(!mock.suspended.lock().unwrap().contains(&9201));
+}
+
+#[test]
+fn test_hotkey_parser_variants() {
+    use gamefocus_core::services::hotkeys::try_parse_hotkey;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        MOD_ALT, MOD_CONTROL, MOD_SHIFT, VK_F9, VK_G, VK_OEM_PLUS,
+    };
+
+    assert_eq!(
+        try_parse_hotkey("Ctrl+Alt+G"),
+        Some((MOD_CONTROL | MOD_ALT, VK_G as u32))
+    );
+    assert_eq!(
+        try_parse_hotkey("Ctrl+Alt++"),
+        Some((MOD_CONTROL | MOD_ALT, VK_OEM_PLUS as u32))
+    );
+    assert_eq!(
+        try_parse_hotkey("Ctrl+Shift+Equal"),
+        Some((MOD_CONTROL | MOD_SHIFT, VK_OEM_PLUS as u32))
+    );
+    assert_eq!(try_parse_hotkey("F9"), Some((0, VK_F9 as u32)));
+    assert_eq!(try_parse_hotkey("Unknown+G"), None);
+    assert_eq!(try_parse_hotkey(""), None);
 }

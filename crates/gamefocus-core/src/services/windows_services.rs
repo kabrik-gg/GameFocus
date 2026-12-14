@@ -2,6 +2,7 @@ use windows_sys::Win32::System::Services::{
     CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
     StartServiceW, SC_HANDLE, SC_MANAGER_CONNECT, SERVICE_CONTROL_STOP, SERVICE_QUERY_STATUS,
     SERVICE_RUNNING, SERVICE_START, SERVICE_STATUS, SERVICE_STOP, SERVICE_STOPPED,
+    SERVICE_STOP_PENDING,
 };
 
 use crate::native::win32::to_wide_null;
@@ -89,10 +90,18 @@ impl WindowsServicesControlService {
                 let _svc_guard = ScHandleGuard(svc);
 
                 let mut status: SERVICE_STATUS = std::mem::zeroed();
-                if QueryServiceStatus(svc, &mut status) != 0
-                    && status.dwCurrentState == SERVICE_STOPPED
-                {
-                    let _ = StartServiceW(svc, 0, std::ptr::null());
+                if QueryServiceStatus(svc, &mut status) != 0 {
+                    let mut attempts = 0u32;
+                    while status.dwCurrentState == SERVICE_STOP_PENDING && attempts < 34 {
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                        attempts += 1;
+                        if QueryServiceStatus(svc, &mut status) == 0 {
+                            break;
+                        }
+                    }
+                    if status.dwCurrentState == SERVICE_STOPPED {
+                        let _ = StartServiceW(svc, 0, std::ptr::null());
+                    }
                 }
             }
         }

@@ -157,7 +157,7 @@ begin
   end;
 
   if Signaled then
-    Sleep(800);
+    Sleep(2500);
 
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM GameFocus.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(300);

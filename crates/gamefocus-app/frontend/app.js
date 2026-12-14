@@ -1,6 +1,5 @@
 (() => {
   const tauri = window.__TAURI__ || null;
-  const mockApi = window.__GAMEFOCUS_MOCK__ || null;
 
   window.addEventListener(
     "contextmenu",
@@ -14,9 +13,6 @@
     if (tauri?.core?.invoke) {
       return await tauri.core.invoke(cmd, args);
     }
-    if (mockApi?.invoke) {
-      return await mockApi.invoke(cmd, args);
-    }
     throw new Error("Tauri IPC недоступен");
   }
 
@@ -24,10 +20,54 @@
     if (tauri?.event?.listen) {
       return await tauri.event.listen(name, (ev) => handler(ev.payload));
     }
-    if (mockApi?.listen) {
-      return mockApi.listen(name, handler);
-    }
     return () => {};
+  }
+
+  async function runUiAction(fn) {
+    try {
+      return await fn();
+    } catch (err) {
+      showToast(err?.message || String(err));
+      return null;
+    }
+  }
+
+  function confirmAction(title, message, okLabel = "Подтвердить") {
+    return new Promise((resolve) => {
+      const modal = document.getElementById("confirm-modal");
+      const titleEl = document.getElementById("confirm-modal-title");
+      const textEl = document.getElementById("confirm-modal-text");
+      const okBtn = document.getElementById("btn-confirm-ok");
+      const cancelBtn = document.getElementById("btn-confirm-cancel");
+      if (!modal || !okBtn || !cancelBtn) {
+        resolve(true);
+        return;
+      }
+      if (titleEl) titleEl.textContent = title || "Подтверждение";
+      if (textEl) textEl.textContent = message || "";
+      okBtn.textContent = okLabel;
+      modal.classList.remove("hidden");
+
+      const finish = (accepted) => {
+        modal.classList.add("hidden");
+        okBtn.removeEventListener("click", onOk);
+        cancelBtn.removeEventListener("click", onCancel);
+        window.removeEventListener("keydown", onKey, true);
+        resolve(accepted);
+      };
+      const onOk = () => finish(true);
+      const onCancel = () => finish(false);
+      const onKey = (ev) => {
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          finish(false);
+        }
+      };
+      okBtn.addEventListener("click", onOk);
+      cancelBtn.addEventListener("click", onCancel);
+      window.addEventListener("keydown", onKey, true);
+    });
   }
 
   const TAB_TITLES = {
@@ -975,7 +1015,7 @@
     wireOverviewDynamicHandlers();
   }
 
-  function renderGames(ws) {
+  function buildGamesRowsHtml() {
     const b = state.bootstrap;
     const cfg = b.config;
     const q = state.gameSearch.trim().toLowerCase();
@@ -992,6 +1032,114 @@
       });
 
     const gpuPrefs = b.gpu_preferences || {};
+    if (!combined.length) {
+      return `<div class="empty-state">Игры не найдены. Нажмите «Найти игры» или добавьте .exe вручную.</div>`;
+    }
+
+    return combined
+      .map((g) => {
+        const ov = (cfg.GameProfileOverrides || {})[g.Id];
+        const prof = ov?.Mode || (cfg.GameProfiles || {})[g.Id] || "Default";
+        const hasCustom =
+          hasGameCustomSettings(ov) ||
+          ((cfg.PerGameRules || {})[g.Id] || []).length > 0;
+        const hasExe = !!(g.ExecutablePath && g.ExecutablePath.trim());
+        const gpuOn = hasExe ? !!gpuPrefs[g.ExecutablePath.trim()] : false;
+        const pathLabel =
+          g.InstallDirectory ||
+          g.ExecutablePath ||
+          (g.ExecutableNames || []).join(", ");
+        return `
+          <div class="grid-row cols-games">
+            <div><input type="checkbox" ${g.IsEnabled ? "checked" : ""} data-game-en="${esc(g.Id)}" data-manual="${g.IsManual ? "1" : "0"}" /></div>
+            <div class="proc-name" title="${esc(g.Name)}">${esc(g.Name)}</div>
+            <div><span class="tag">${esc(SOURCE_LABELS[g.Source] || g.Source)}</span></div>
+            <div class="game-prof-cell">
+              <select class="select-box" style="flex:1; min-width:0; height:26px; font-size:12px;" data-game-prof="${esc(g.Id)}">
+                <option value="Default" ${prof === "Default" ? "selected" : ""}>Обычный</option>
+                <option value="Relaxed" ${prof === "Relaxed" ? "selected" : ""}>Комфорт</option>
+                <option value="Competitive" ${prof === "Competitive" ? "selected" : ""}>Турнирный</option>
+              </select>
+              <button class="btn-sm ${hasCustom ? "configured" : ""}" data-edit-prof="${esc(g.Id)}" title="Настроить индивидуальный профиль игры">Профиль${hasCustom ? " •" : ""}</button>
+            </div>
+            <div>${hasExe ? `<input type="checkbox" ${gpuOn ? "checked" : ""} data-gpu-exe="${esc(g.ExecutablePath.trim())}" title="Высокая производительность dGPU в Windows" />` : `<span style="color:var(--text-muted);">—</span>`}</div>
+            <div class="proc-sub" style="margin-top:0;" title="${esc(pathLabel)}">${esc(pathLabel)}</div>
+            <div style="text-align:right;">${g.IsManual ? `<button class="btn-danger" data-del-game="${esc(g.Id)}">Удалить</button>` : ""}</div>
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  function wireGamesRowHandlers(ws) {
+    const b = state.bootstrap;
+    ws.querySelectorAll("[data-game-en]").forEach((cb) => {
+      cb.addEventListener("change", () =>
+        runUiAction(async () => {
+          const res = await invokeCmd("set_game_enabled", {
+            id: cb.getAttribute("data-game-en"),
+            isManual: cb.getAttribute("data-manual") === "1",
+            enabled: cb.checked,
+          });
+          b.config = res.config;
+          b.discovered_games = res.discovered_games;
+          b.gpu_preferences = res.gpu_preferences;
+          renderGamesRows(ws);
+        })
+      );
+    });
+
+    ws.querySelectorAll("[data-game-prof]").forEach((sel) => {
+      sel.addEventListener("change", () =>
+        runUiAction(async () => {
+          b.config = await invokeCmd("set_game_profile", {
+            id: sel.getAttribute("data-game-prof"),
+            profile: sel.value,
+          });
+        })
+      );
+    });
+
+    ws.querySelectorAll("[data-edit-prof]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        openProfileModal(btn.getAttribute("data-edit-prof"));
+      });
+    });
+
+    ws.querySelectorAll("[data-gpu-exe]").forEach((cb) => {
+      cb.addEventListener("change", () =>
+        runUiAction(async () => {
+          b.gpu_preferences = await invokeCmd("set_game_gpu_preference", {
+            executablePath: cb.getAttribute("data-gpu-exe"),
+            highPerformance: cb.checked,
+          });
+          showToast(cb.checked ? "dGPU (высокая производительность) включён" : "Настройка dGPU сброшена");
+        })
+      );
+    });
+
+    ws.querySelectorAll("[data-del-game]").forEach((btn) => {
+      btn.addEventListener("click", () =>
+        runUiAction(async () => {
+          const res = await invokeCmd("remove_manual_game", { id: btn.getAttribute("data-del-game") });
+          b.config = res.config;
+          b.discovered_games = res.discovered_games;
+          b.gpu_preferences = res.gpu_preferences;
+          renderGamesRows(ws);
+        })
+      );
+    });
+  }
+
+  function renderGamesRows(ws) {
+    const body = document.getElementById("games-list-body");
+    if (!body) return;
+    body.innerHTML = buildGamesRowsHtml();
+    wireGamesRowHandlers(ws);
+  }
+
+  function renderGames(ws) {
+    const b = state.bootstrap;
 
     ws.innerHTML = `
       <div class="card" style="padding:12px 18px;">
@@ -1016,124 +1164,42 @@
             <div>Путь / процессы</div>
             <div style="text-align:right;">Действие</div>
           </div>
-          ${
-            combined.length
-              ? combined
-                  .map((g) => {
-                    const ov = (cfg.GameProfileOverrides || {})[g.Id];
-                    const prof = ov?.Mode || (cfg.GameProfiles || {})[g.Id] || "Default";
-                    const hasCustom =
-                      hasGameCustomSettings(ov) ||
-                      ((cfg.PerGameRules || {})[g.Id] || []).length > 0;
-                    const hasExe = !!(g.ExecutablePath && g.ExecutablePath.trim());
-                    const gpuOn = hasExe ? !!gpuPrefs[g.ExecutablePath.trim()] : false;
-                    const pathLabel =
-                      g.InstallDirectory ||
-                      g.ExecutablePath ||
-                      (g.ExecutableNames || []).join(", ");
-                    return `
-                      <div class="grid-row cols-games">
-                        <div><input type="checkbox" ${g.IsEnabled ? "checked" : ""} data-game-en="${esc(g.Id)}" data-manual="${g.IsManual ? "1" : "0"}" /></div>
-                        <div class="proc-name" title="${esc(g.Name)}">${esc(g.Name)}</div>
-                        <div><span class="tag">${esc(SOURCE_LABELS[g.Source] || g.Source)}</span></div>
-                        <div class="game-prof-cell">
-                          <select class="select-box" style="flex:1; min-width:0; height:26px; font-size:12px;" data-game-prof="${esc(g.Id)}">
-                            <option value="Default" ${prof === "Default" ? "selected" : ""}>Обычный</option>
-                            <option value="Relaxed" ${prof === "Relaxed" ? "selected" : ""}>Комфорт</option>
-                            <option value="Competitive" ${prof === "Competitive" ? "selected" : ""}>Турнирный</option>
-                          </select>
-                          <button class="btn-sm ${hasCustom ? "configured" : ""}" data-edit-prof="${esc(g.Id)}" title="Настроить индивидуальный профиль игры">Профиль${hasCustom ? " •" : ""}</button>
-                        </div>
-                        <div>${hasExe ? `<input type="checkbox" ${gpuOn ? "checked" : ""} data-gpu-exe="${esc(g.ExecutablePath.trim())}" title="Высокая производительность dGPU в Windows" />` : `<span style="color:var(--text-muted);">—</span>`}</div>
-                        <div class="proc-sub" style="margin-top:0;" title="${esc(pathLabel)}">${esc(pathLabel)}</div>
-                        <div style="text-align:right;">${g.IsManual ? `<button class="btn-danger" data-del-game="${esc(g.Id)}">Удалить</button>` : ""}</div>
-                      </div>
-                    `;
-                  })
-                  .join("")
-              : `<div class="empty-state">Игры не найдены. Нажмите «Найти игры» или добавьте .exe вручную.</div>`
-          }
+          <div id="games-list-body">${buildGamesRowsHtml()}</div>
         </div>
       </section>
     `;
 
     document.getElementById("games-search").addEventListener("input", (e) => {
       state.gameSearch = e.target.value;
-      renderCurrentTab();
-      const input = document.getElementById("games-search");
-      input?.focus();
-      input?.setSelectionRange(state.gameSearch.length, state.gameSearch.length);
+      renderGamesRows(ws);
     });
-    document.getElementById("btn-games-rescan").addEventListener("click", async () => {
-      const sync = await invokeCmd("rescan_games");
-      b.config = sync.config;
-      b.discovered_games = sync.discovered_games;
-      b.gpu_preferences = sync.gpu_preferences;
-      showToast(`Найдено игр: ${sync.discovered_games.length}`);
-      renderCurrentTab();
-    });
-    document.getElementById("btn-games-add-exe").addEventListener("click", async () => {
-      const res = await invokeCmd("pick_manual_game_exe");
-      if (res) {
-        b.config = res.config;
-        b.discovered_games = res.discovered_games;
-        b.gpu_preferences = res.gpu_preferences;
-        showToast("Игра добавлена");
-        renderCurrentTab();
-      }
-    });
+    document.getElementById("btn-games-rescan").addEventListener("click", () =>
+      runUiAction(async () => {
+        const sync = await invokeCmd("rescan_games");
+        b.config = sync.config;
+        b.discovered_games = sync.discovered_games;
+        b.gpu_preferences = sync.gpu_preferences;
+        showToast(`Найдено игр: ${sync.discovered_games.length}`);
+        renderGamesRows(ws);
+      })
+    );
+    document.getElementById("btn-games-add-exe").addEventListener("click", () =>
+      runUiAction(async () => {
+        const res = await invokeCmd("pick_manual_game_exe");
+        if (res) {
+          b.config = res.config;
+          b.discovered_games = res.discovered_games;
+          b.gpu_preferences = res.gpu_preferences;
+          showToast("Игра добавлена");
+          renderGamesRows(ws);
+        }
+      })
+    );
     document.getElementById("btn-games-running").addEventListener("click", () => {
       openProcessPicker("game");
     });
 
-    ws.querySelectorAll("[data-game-en]").forEach((cb) => {
-      cb.addEventListener("change", async () => {
-        const res = await invokeCmd("set_game_enabled", {
-          id: cb.getAttribute("data-game-en"),
-          isManual: cb.getAttribute("data-manual") === "1",
-          enabled: cb.checked,
-        });
-        b.config = res.config;
-        b.discovered_games = res.discovered_games;
-        b.gpu_preferences = res.gpu_preferences;
-        renderCurrentTab();
-      });
-    });
-
-    ws.querySelectorAll("[data-game-prof]").forEach((sel) => {
-      sel.addEventListener("change", async () => {
-        b.config = await invokeCmd("set_game_profile", {
-          id: sel.getAttribute("data-game-prof"),
-          profile: sel.value,
-        });
-      });
-    });
-
-    ws.querySelectorAll("[data-edit-prof]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        openProfileModal(btn.getAttribute("data-edit-prof"));
-      });
-    });
-
-    ws.querySelectorAll("[data-gpu-exe]").forEach((cb) => {
-      cb.addEventListener("change", async () => {
-        b.gpu_preferences = await invokeCmd("set_game_gpu_preference", {
-          executablePath: cb.getAttribute("data-gpu-exe"),
-          highPerformance: cb.checked,
-        });
-        showToast(cb.checked ? "dGPU (высокая производительность) включён" : "Настройка dGPU сброшена");
-      });
-    });
-
-    ws.querySelectorAll("[data-del-game]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const res = await invokeCmd("remove_manual_game", { id: btn.getAttribute("data-del-game") });
-        b.config = res.config;
-        b.discovered_games = res.discovered_games;
-        b.gpu_preferences = res.gpu_preferences;
-        renderCurrentTab();
-      });
-    });
+    wireGamesRowHandlers(ws);
   }
 
   function filterRulesForView(scopeRules) {
@@ -1453,7 +1519,7 @@
       .sort((a, b2) => b2.cpu * 10 + b2.ram / 100 - (a.cpu * 10 + a.ram / 100))
       .slice(0, 3);
 
-    const lastSession = sessions.length ? sessions[sessions.length - 1] : null;
+    const lastSession = sessions.length ? sessions[0] : null;
     const stutterCulpritsMap = new Map();
     for (const s of sessions) {
       for (const c of s.TopStutterCulprits || []) {
@@ -1682,8 +1748,6 @@
           ${
             sessions.length
               ? sessions
-                  .slice()
-                  .reverse()
                   .map(
                     (s) => `
                   <div class="grid-row cols-sessions">
@@ -1704,11 +1768,19 @@
       </section>
     `;
 
-    document.getElementById("btn-stats-clear").addEventListener("click", async () => {
-      b.sessions = await invokeCmd("clear_statistics");
-      showToast("Статистика очищена");
-      renderCurrentTab();
-    });
+    document.getElementById("btn-stats-clear").addEventListener("click", () =>
+      runUiAction(async () => {
+        const confirmed = await confirmAction(
+          "Очистить историю",
+          "Удалить всю историю игровых сессий?",
+          "Очистить"
+        );
+        if (!confirmed) return;
+        b.sessions = await invokeCmd("clear_statistics");
+        showToast("Статистика очищена");
+        renderCurrentTab();
+      })
+    );
     ws.querySelectorAll("[data-off-idle]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const name = btn.getAttribute("data-off-idle");
@@ -1872,6 +1944,14 @@
       btn.addEventListener("click", async () => {
         const actionId = btn.getAttribute("data-diag-action");
         const enable = btn.getAttribute("data-diag-enable") === "1";
+        if (actionId === "vbs_hvci" && !enable) {
+          const ok = await confirmAction(
+            "Отключение Изоляции ядра (HVCI)",
+            "Отключение Memory Integrity снижает защиту Windows от драйверных атак и требует перезагрузки ПК. Продолжить?",
+            "Выключить"
+          );
+          if (!ok) return;
+        }
         btn.disabled = true;
         try {
           const res = await invokeCmd("apply_diagnostic_action", { actionId, enable });
@@ -1901,7 +1981,7 @@
     const plans = b.power_plans || [];
     const topo = b.cpu_topology || {};
     const dstats = b.discord_stats || {};
-    const hasBattery = Boolean(snap.has_battery);
+    const hasBattery = Boolean(snap.has_battery || b.has_battery);
 
     const toggleRow = (key, title, hint = "", extraRight = "") => `
       <div class="toggle-row" ${tipAttr(key)}>
@@ -2393,7 +2473,7 @@
                 <div style="display:grid; grid-template-columns:1.3fr 0.7fr 0.7fr auto; gap:6px;" ${tipAttr("TorrentWebUi")}>
                   <input type="text" class="input-sm" style="width:100%;" id="cfg-torrent-url" value="${esc(cfg.TorrentWebUiUrl || "")}" placeholder="http://127.0.0.1:8080" />
                   <input type="text" class="input-sm" style="width:100%;" id="cfg-torrent-user" value="${esc(cfg.TorrentUsername || "")}" placeholder="Логин" />
-                  <input type="password" class="input-sm" style="width:100%;" id="cfg-torrent-pass" value="${esc(cfg.TorrentPassword || "")}" placeholder="Пароль" />
+                  <input type="password" class="input-sm" style="width:100%;" id="cfg-torrent-pass" value="${cfg.TorrentPassword === "__GF_SAVED_SECRET__" ? "" : esc(cfg.TorrentPassword || "")}" placeholder="${cfg.TorrentPassword === "__GF_SAVED_SECRET__" ? "Пароль сохранён" : "Пароль"}" />
                   <button type="button" class="btn-sm" id="btn-test-torrent">Проверить</button>
                 </div>
               </div>
@@ -2421,12 +2501,14 @@
       });
     });
 
+    const curCfg = () => state.bootstrap.config;
+
     const saveConfig = async (reEvaluate = true, rerenderAfter = false) => {
       const prevScroll = ws.scrollTop;
-      const payload = await invokeCmd("update_config", { config: cfg, reEvaluate });
-      b.config = payload.config;
-      b.hotkey_ok = payload.hotkey_ok;
-      b.startup_synced = payload.startup_synced;
+      const payload = await invokeCmd("update_config", { config: curCfg(), reEvaluate });
+      state.bootstrap.config = payload.config;
+      state.bootstrap.hotkey_ok = payload.hotkey_ok;
+      state.bootstrap.startup_synced = payload.startup_synced;
       applyTheme(payload.resolved_theme);
       if (rerenderAfter && state.tab === "settings") {
         renderCurrentTab();
@@ -2435,157 +2517,192 @@
     };
 
     ws.querySelectorAll("[data-set-preset]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const kind = btn.getAttribute("data-set-preset");
-        const pickPerfPlan = () =>
-          (
-            plans.find((p) => (p.guid_string || "").toLowerCase().startsWith("e9a42b02")) ||
-            plans.find((p) => (p.guid_string || "").toLowerCase().startsWith("8c5e7fda"))
-          )?.guid_string;
+      btn.addEventListener("click", () =>
+        runUiAction(async () => {
+          const kind = btn.getAttribute("data-set-preset");
+          const c = curCfg();
+          const pickPerfPlan = () =>
+            (
+              plans.find((p) => (p.guid_string || "").toLowerCase().startsWith("e9a42b02")) ||
+              plans.find((p) => (p.guid_string || "").toLowerCase().startsWith("8c5e7fda"))
+            )?.guid_string;
 
-        if (kind === "laptop") {
-          Object.assign(cfg, {
-            DefaultAction: "EcoQoSOnly",
-            BoostActiveGamePriority: false,
-            RestrictBackgroundCpuAffinity: false,
-            HighTimerResolutionInGame: false,
-            LowerBackgroundIoPriority: true,
-            LowerBackgroundMemoryPriority: true,
-            SmartTrimEnabled: true,
-            SmartTrimMemoryThresholdPercent: 60,
-            SmartTrimOnGameStart: true,
-            WorkToGameFreezeEnabled: false,
-            FreezeHighVramBackgroundInGame: false,
-            PurgeStandbyMemoryEnabled: false,
-            PauseLiveWallpapersInGame: true,
-            UseRelaxedProfileOnBattery: true,
-            BatteryDisableHighTimer: true,
-            PingSpikeGuardEnabled: true,
-            StutterBlameEnabled: true,
-            StutterBlameAutoThrottle: true,
-            StutterBlameAutoAction: "Idle",
-          });
-          showToast("Применён пресет «Ноутбук»");
-        } else if (kind === "balanced") {
-          Object.assign(cfg, {
-            DefaultAction: "BelowNormal",
-            BoostActiveGamePriority: true,
-            RestrictBackgroundCpuAffinity: true,
-            HighTimerResolutionInGame: true,
-            LowerBackgroundIoPriority: true,
-            LowerBackgroundMemoryPriority: true,
-            SmartTrimEnabled: true,
-            SmartTrimMemoryThresholdPercent: 60,
-            SmartTrimOnGameStart: true,
-            WorkToGameFreezeEnabled: false,
-            FreezeHighVramBackgroundInGame: false,
-            PurgeStandbyMemoryEnabled: false,
-            PauseLiveWallpapersInGame: true,
-            PauseBackgroundUpdatersInGame: true,
-            PingSpikeGuardEnabled: true,
-            StutterBlameEnabled: true,
-            StutterBlameAutoThrottle: true,
-            StutterBlameAutoAction: "Idle",
-          });
-          showToast("Применён пресет «Баланс»");
-        } else if (kind === "max_fps") {
-          const perfGuid = pickPerfPlan();
-          Object.assign(cfg, {
-            DefaultAction: "Idle",
-            BoostActiveGamePriority: true,
-            RestrictBackgroundCpuAffinity: true,
-            HighTimerResolutionInGame: true,
-            LowerBackgroundIoPriority: true,
-            LowerBackgroundMemoryPriority: true,
-            ThrottleSession0BackgroundInGame: true,
-            SmartTrimEnabled: true,
-            SmartTrimMemoryThresholdPercent: 0,
-            SmartTrimOnGameStart: true,
-            WorkToGameFreezeEnabled: true,
-            FreezeHighVramBackgroundInGame: true,
-            PurgeStandbyMemoryEnabled: true,
-            PauseLiveWallpapersInGame: true,
-            PauseWindowsUpdateInGame: true,
-            PauseWindowsSearchInGame: true,
-            PauseBackgroundUpdatersInGame: true,
-            PrioritizeGameNetworkDscp: true,
-            PingSpikeGuardEnabled: true,
-            StutterBlameEnabled: true,
-            StutterBlameAutoThrottle: true,
-            StutterBlameAutoAction: "Suspend",
-            SwitchPowerPlanInGame: Boolean(perfGuid),
-          });
-          if (perfGuid) cfg.GamePowerPlanGuid = perfGuid;
-          showToast("Применён пресет «Максимум FPS»");
-        }
-        await saveConfig(true, true);
-      });
+          if (kind === "laptop") {
+            Object.assign(c, {
+              DefaultAction: "EcoQoSOnly",
+              BoostActiveGamePriority: false,
+              RestrictBackgroundCpuAffinity: false,
+              HighTimerResolutionInGame: false,
+              LowerBackgroundIoPriority: true,
+              LowerBackgroundMemoryPriority: true,
+              SmartTrimEnabled: true,
+              SmartTrimMemoryThresholdPercent: 60,
+              SmartTrimOnGameStart: true,
+              WorkToGameFreezeEnabled: false,
+              FreezeHighVramBackgroundInGame: false,
+              PurgeStandbyMemoryEnabled: false,
+              PauseLiveWallpapersInGame: true,
+              UseRelaxedProfileOnBattery: true,
+              BatteryDisableHighTimer: true,
+              PingSpikeGuardEnabled: true,
+              StutterBlameEnabled: true,
+              StutterBlameAutoThrottle: true,
+              StutterBlameAutoAction: "Idle",
+            });
+            showToast("Применён пресет «Ноутбук»");
+          } else if (kind === "balanced") {
+            Object.assign(c, {
+              DefaultAction: "BelowNormal",
+              BoostActiveGamePriority: true,
+              RestrictBackgroundCpuAffinity: true,
+              HighTimerResolutionInGame: true,
+              LowerBackgroundIoPriority: true,
+              LowerBackgroundMemoryPriority: true,
+              SmartTrimEnabled: true,
+              SmartTrimMemoryThresholdPercent: 60,
+              SmartTrimOnGameStart: true,
+              WorkToGameFreezeEnabled: false,
+              FreezeHighVramBackgroundInGame: false,
+              PurgeStandbyMemoryEnabled: false,
+              PauseLiveWallpapersInGame: true,
+              PauseBackgroundUpdatersInGame: true,
+              PingSpikeGuardEnabled: true,
+              StutterBlameEnabled: true,
+              StutterBlameAutoThrottle: true,
+              StutterBlameAutoAction: "Idle",
+            });
+            showToast("Применён пресет «Баланс»");
+          } else if (kind === "max_fps") {
+            const perfGuid = pickPerfPlan();
+            Object.assign(c, {
+              DefaultAction: "Idle",
+              BoostActiveGamePriority: true,
+              RestrictBackgroundCpuAffinity: true,
+              HighTimerResolutionInGame: true,
+              LowerBackgroundIoPriority: true,
+              LowerBackgroundMemoryPriority: true,
+              ThrottleSession0BackgroundInGame: true,
+              SmartTrimEnabled: true,
+              SmartTrimMemoryThresholdPercent: 0,
+              SmartTrimOnGameStart: true,
+              WorkToGameFreezeEnabled: true,
+              FreezeHighVramBackgroundInGame: true,
+              PurgeStandbyMemoryEnabled: true,
+              PauseLiveWallpapersInGame: true,
+              PauseWindowsUpdateInGame: true,
+              PauseWindowsSearchInGame: true,
+              PauseBackgroundUpdatersInGame: true,
+              PrioritizeGameNetworkDscp: true,
+              PingSpikeGuardEnabled: true,
+              StutterBlameEnabled: true,
+              StutterBlameAutoThrottle: true,
+              StutterBlameAutoAction: "Suspend",
+              SwitchPowerPlanInGame: Boolean(perfGuid),
+            });
+            if (perfGuid) c.GamePowerPlanGuid = perfGuid;
+            showToast("Применён пресет «Максимум FPS»");
+          }
+          await saveConfig(true, true);
+        })
+      );
     });
 
     ws.querySelectorAll("[data-cfg-bool]").forEach((cb) => {
-      cb.addEventListener("change", () => {
-        cfg[cb.getAttribute("data-cfg-bool")] = cb.checked;
-        saveConfig(true, true);
-      });
+      cb.addEventListener("change", () =>
+        runUiAction(async () => {
+          curCfg()[cb.getAttribute("data-cfg-bool")] = cb.checked;
+          await saveConfig(true, true);
+        })
+      );
     });
     ws.querySelectorAll("[data-cfg-num]").forEach((sel) => {
-      sel.addEventListener("change", () => {
-        cfg[sel.getAttribute("data-cfg-num")] = Number(sel.value);
-        saveConfig(true, false);
-      });
+      sel.addEventListener("change", () =>
+        runUiAction(async () => {
+          curCfg()[sel.getAttribute("data-cfg-num")] = Number(sel.value);
+          await saveConfig(true, false);
+        })
+      );
     });
     ws.querySelectorAll("[data-cfg-val]").forEach((sel) => {
-      sel.addEventListener("change", async () => {
-        cfg[sel.getAttribute("data-cfg-val")] = sel.value;
+      sel.addEventListener("change", () =>
+        runUiAction(async () => {
+          curCfg()[sel.getAttribute("data-cfg-val")] = sel.value;
+          await saveConfig(true, false);
+        })
+      );
+    });
+
+    document.getElementById("cfg-power-plan")?.addEventListener("change", (e) =>
+      runUiAction(async () => {
+        curCfg().GamePowerPlanGuid = e.target.value;
         await saveConfig(true, false);
+      })
+    );
+    document.getElementById("cfg-battery-plan")?.addEventListener("change", (e) =>
+      runUiAction(async () => {
+        curCfg().BatteryPowerPlanGuid = e.target.value;
+        await saveConfig(true, false);
+      })
+    );
+    document.getElementById("cfg-torrent-url")?.addEventListener("change", (e) =>
+      runUiAction(async () => {
+        curCfg().TorrentWebUiUrl = e.target.value.trim();
+        await saveConfig(false, false);
+      })
+    );
+    document.getElementById("cfg-torrent-user")?.addEventListener("change", (e) =>
+      runUiAction(async () => {
+        curCfg().TorrentUsername = e.target.value;
+        await saveConfig(false, false);
+      })
+    );
+    document.getElementById("cfg-torrent-pass")?.addEventListener("change", (e) =>
+      runUiAction(async () => {
+        curCfg().TorrentPassword = e.target.value;
+        await saveConfig(false, false);
+      })
+    );
+
+    document.getElementById("btn-test-hud")?.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      runUiAction(async () => {
+        const res = await invokeCmd("test_hud_toast");
+        showToast(res.message);
       });
     });
-
-    document.getElementById("cfg-power-plan")?.addEventListener("change", (e) => {
-      cfg.GamePowerPlanGuid = e.target.value;
-      saveConfig(true, false);
-    });
-    document.getElementById("cfg-battery-plan")?.addEventListener("change", (e) => {
-      cfg.BatteryPowerPlanGuid = e.target.value;
-      saveConfig(true, false);
-    });
-    document.getElementById("cfg-torrent-url")?.addEventListener("change", (e) => {
-      cfg.TorrentWebUiUrl = e.target.value.trim();
-      saveConfig(false, false);
-    });
-    document.getElementById("cfg-torrent-user")?.addEventListener("change", (e) => {
-      cfg.TorrentUsername = e.target.value;
-      saveConfig(false, false);
-    });
-    document.getElementById("cfg-torrent-pass")?.addEventListener("change", (e) => {
-      cfg.TorrentPassword = e.target.value;
-      saveConfig(false, false);
-    });
-
-    document.getElementById("btn-test-hud")?.addEventListener("click", async (e) => {
+    document.getElementById("btn-purge-standby")?.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
-      const res = await invokeCmd("test_hud_toast");
-      showToast(res.message);
+      runUiAction(async () => {
+        const res = await invokeCmd("purge_standby_now");
+        showToast(res.message);
+      });
     });
-    document.getElementById("btn-purge-standby")?.addEventListener("click", async (e) => {
+    document.getElementById("btn-test-torrent")?.addEventListener("click", () =>
+      runUiAction(async () => {
+        const c = curCfg();
+        const urlEl = document.getElementById("cfg-torrent-url");
+        const userEl = document.getElementById("cfg-torrent-user");
+        const passEl = document.getElementById("cfg-torrent-pass");
+        if (urlEl) c.TorrentWebUiUrl = urlEl.value.trim();
+        if (userEl) c.TorrentUsername = userEl.value;
+        if (passEl && passEl.value) c.TorrentPassword = passEl.value;
+        await saveConfig(false, false);
+        const res = await invokeCmd("test_torrent_connection");
+        showToast(res.message);
+      })
+    );
+    document.getElementById("btn-refresh-discord")?.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
-      const res = await invokeCmd("purge_standby_now");
-      showToast(res.message);
-    });
-    document.getElementById("btn-test-torrent")?.addEventListener("click", async () => {
-      const res = await invokeCmd("test_torrent_connection");
-      showToast(res.message);
-    });
-    document.getElementById("btn-refresh-discord")?.addEventListener("click", async (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      showToast("Загрузка базы игр Discord...");
-      const res = await invokeCmd("refresh_discord_db");
-      if (res.discord_stats) b.discord_stats = res.discord_stats;
-      showToast(res.message);
-      renderCurrentTab();
+      runUiAction(async () => {
+        showToast("Загрузка базы игр Discord...");
+        const res = await invokeCmd("refresh_discord_db");
+        if (res.discord_stats) state.bootstrap.discord_stats = res.discord_stats;
+        showToast(res.message);
+        renderCurrentTab();
+      });
     });
 
     document.getElementById("btn-hotkey-rec")?.addEventListener("click", (e) => {
@@ -2597,44 +2714,55 @@
         : "";
       renderCurrentTab();
     });
-    document.getElementById("btn-hotkey-reset")?.addEventListener("click", async (e) => {
+    document.getElementById("btn-hotkey-reset")?.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
-      state.isRecordingHotkey = false;
-      state.hotkeyHint = "";
-      cfg.GlobalHotkeyPreset = "Ctrl+Alt+G";
-      cfg.GlobalHotkeyEnabled = true;
-      await saveConfig(false, true);
+      runUiAction(async () => {
+        state.isRecordingHotkey = false;
+        state.hotkeyHint = "";
+        const c = curCfg();
+        c.GlobalHotkeyPreset = "Ctrl+Alt+G";
+        c.GlobalHotkeyEnabled = true;
+        await saveConfig(false, true);
+      });
     });
 
-    document.getElementById("btn-cfg-export")?.addEventListener("click", async () => {
-      const res = await invokeCmd("export_config_dialog");
-      if (res.message) showToast(res.message);
-    });
-    document.getElementById("btn-cfg-import")?.addEventListener("click", async () => {
-      const res = await invokeCmd("import_config_dialog");
-      if (res.config) {
-        state.bootstrap = await invokeCmd("get_bootstrap_state");
-        applyTheme(state.bootstrap.resolved_theme);
-        renderCurrentTab();
-      }
-      if (res.message) showToast(res.message);
-    });
-    document.getElementById("btn-prof-export")?.addEventListener("click", async () => {
-      const res = await invokeCmd("export_profiles_dialog");
-      if (res.message) showToast(res.message);
-    });
-    document.getElementById("btn-prof-import")?.addEventListener("click", async () => {
-      const res = await invokeCmd("import_profiles_dialog");
-      if (res.config) {
-        b.config = res.config;
-        renderCurrentTab();
-      }
-      if (res.message) showToast(res.message);
-    });
-    document.getElementById("btn-cfg-folder")?.addEventListener("click", () => {
-      invokeCmd("open_config_folder");
-    });
+    document.getElementById("btn-cfg-export")?.addEventListener("click", () =>
+      runUiAction(async () => {
+        const res = await invokeCmd("export_config_dialog");
+        if (res.message) showToast(res.message);
+      })
+    );
+    document.getElementById("btn-cfg-import")?.addEventListener("click", () =>
+      runUiAction(async () => {
+        const res = await invokeCmd("import_config_dialog");
+        if (res.config) {
+          state.bootstrap = await invokeCmd("get_bootstrap_state");
+          applyTheme(state.bootstrap.resolved_theme);
+          renderCurrentTab();
+        }
+        if (res.message) showToast(res.message);
+      })
+    );
+    document.getElementById("btn-prof-export")?.addEventListener("click", () =>
+      runUiAction(async () => {
+        const res = await invokeCmd("export_profiles_dialog");
+        if (res.message) showToast(res.message);
+      })
+    );
+    document.getElementById("btn-prof-import")?.addEventListener("click", () =>
+      runUiAction(async () => {
+        const res = await invokeCmd("import_profiles_dialog");
+        if (res.config) {
+          state.bootstrap.config = res.config;
+          renderCurrentTab();
+        }
+        if (res.message) showToast(res.message);
+      })
+    );
+    document.getElementById("btn-cfg-folder")?.addEventListener("click", () =>
+      runUiAction(() => invokeCmd("open_config_folder"))
+    );
     document.getElementById("btn-check-updates")?.addEventListener("click", async () => {
       if (state.updateChecking) return;
       state.updateChecking = true;
@@ -2648,17 +2776,27 @@
         if (state.tab === "settings") renderCurrentTab();
       }
     });
-    document.getElementById("btn-open-release")?.addEventListener("click", async () => {
-      if (state.updateCheck?.release_url) {
-        await invokeCmd("open_release_url", { url: state.updateCheck.release_url });
-      }
-    });
-    document.getElementById("btn-cfg-reset")?.addEventListener("click", async () => {
-      state.bootstrap = await invokeCmd("reset_defaults");
-      applyTheme(state.bootstrap.resolved_theme);
-      showToast("Настройки сброшены по умолчанию");
-      renderCurrentTab();
-    });
+    document.getElementById("btn-open-release")?.addEventListener("click", () =>
+      runUiAction(async () => {
+        if (state.updateCheck?.release_url) {
+          await invokeCmd("open_release_url", { url: state.updateCheck.release_url });
+        }
+      })
+    );
+    document.getElementById("btn-cfg-reset")?.addEventListener("click", () =>
+      runUiAction(async () => {
+        const ok = await confirmAction(
+          "Сбросить настройки",
+          "Сбросить все настройки, правила и профили к значениям по умолчанию?",
+          "Сбросить"
+        );
+        if (!ok) return;
+        state.bootstrap = await invokeCmd("reset_defaults");
+        applyTheme(state.bootstrap.resolved_theme);
+        showToast("Настройки сброшены по умолчанию");
+        renderCurrentTab();
+      })
+    );
   }
 
   function renderCurrentTab() {
@@ -2948,21 +3086,75 @@
   }
 
   function mapKeyEventToPreset(ev) {
-    if (["Control", "Shift", "Alt", "Meta"].includes(ev.key)) return null;
+    const code = ev.code || "";
+    if (
+      [
+        "ControlLeft",
+        "ControlRight",
+        "ShiftLeft",
+        "ShiftRight",
+        "AltLeft",
+        "AltRight",
+        "MetaLeft",
+        "MetaRight",
+      ].includes(code) ||
+      ["Control", "Shift", "Alt", "Meta"].includes(ev.key)
+    ) {
+      return null;
+    }
+
+    let keyName = "";
+    if (/^Key[A-Z]$/.test(code)) {
+      keyName = code.slice(3);
+    } else if (/^Digit[0-9]$/.test(code)) {
+      keyName = code.slice(5);
+    } else if (/^F([1-9]|1[0-2])$/.test(code)) {
+      keyName = code;
+    } else if (/^Numpad[0-9]$/.test(code)) {
+      keyName = code;
+    } else {
+      const CODE_MAP = {
+        Backquote: "`",
+        Minus: "-",
+        Equal: "=",
+        BracketLeft: "[",
+        BracketRight: "]",
+        Backslash: "\\",
+        Semicolon: ";",
+        Quote: "'",
+        Comma: ",",
+        Period: ".",
+        Slash: "/",
+        Space: "Space",
+        Insert: "Insert",
+        Delete: "Delete",
+        Home: "Home",
+        End: "End",
+        PageUp: "PageUp",
+        PageDown: "PageDown",
+        Pause: "Pause",
+        ArrowUp: "Up",
+        ArrowDown: "Down",
+        ArrowLeft: "Left",
+        ArrowRight: "Right",
+      };
+      keyName = CODE_MAP[code] || "";
+    }
+
+    if (!keyName) {
+      let fallback = ev.key || "";
+      if (fallback.length === 1) fallback = fallback.toUpperCase();
+      else if (fallback.startsWith("Arrow")) fallback = fallback.slice(5);
+      else if (fallback === " ") fallback = "Space";
+      keyName = fallback;
+    }
+
     const parts = [];
     if (ev.ctrlKey) parts.push("Ctrl");
     if (ev.altKey) parts.push("Alt");
     if (ev.shiftKey) parts.push("Shift");
-    if (!parts.length && !/^F([1-9]|1[0-2])$/i.test(ev.key) && ev.key !== "Insert") {
+    if (!parts.length && !/^F([1-9]|1[0-2])$/i.test(keyName) && keyName !== "Insert") {
       return { error: "Добавьте Ctrl / Alt / Shift или нажмите F1–F12" };
-    }
-    let keyName = ev.key;
-    if (keyName.length === 1) {
-      keyName = keyName.toUpperCase();
-    } else if (keyName.startsWith("Arrow")) {
-      keyName = keyName.slice(5);
-    } else if (keyName === " ") {
-      keyName = "Space";
     }
     parts.push(keyName);
     return { preset: parts.join("+") };
@@ -3164,11 +3356,6 @@
       if (state.tab === "settings") renderCurrentTab();
     });
   }
-
-  window.__GAMEFOCUS_SWITCH_TAB__ = (tab) => {
-    state.tab = tab;
-    renderCurrentTab();
-  };
 
   init().catch((err) => {
     document.getElementById("workspace").innerHTML = `<div class="empty-state">Ошибка запуска интерфейса: ${esc(err?.message || err)}</div>`;

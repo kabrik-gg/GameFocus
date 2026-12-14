@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
@@ -170,8 +171,8 @@ fn position_hud_window(hwnd: HWND, scale: f32) {
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
         let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, scale_px(12, scale), scale_px(12, scale));
-        if !rgn.is_null() {
-            let _ = SetWindowRgn(hwnd, rgn, 1);
+        if !rgn.is_null() && SetWindowRgn(hwnd, rgn, 1) == 0 {
+            let _ = DeleteObject(rgn as _);
         }
     }
 }
@@ -306,35 +307,47 @@ unsafe extern "system" fn hud_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut HudState;
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<HudState>;
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
-    let state = &mut *ptr;
+    let cell = &*ptr;
 
     match msg {
         WM_ERASEBKGND => 1,
         WM_PAINT => {
-            paint_hud(hwnd, state);
-            0
+            if let Ok(state) = cell.try_borrow() {
+                paint_hud(hwnd, &state);
+                0
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
         }
         WM_HUD_CMD => {
-            while let Ok(cmd) = state.cmd_rx.try_recv() {
+            loop {
+                let next_cmd = cell.borrow().cmd_rx.try_recv().ok();
+                let Some(cmd) = next_cmd else {
+                    break;
+                };
                 match cmd {
                     HudCmd::Show {
                         title,
                         subtitle,
                         active_accent,
                     } => {
-                        state.title = title;
-                        state.subtitle = subtitle;
-                        state.active_accent = active_accent;
-                        state.dpi_scale = query_dpi_scale();
-                        state.phase = FadePhase::FadeIn;
-                        state.ticks_in_phase = 0;
-                        state.alpha = 20;
-                        let _ = SetLayeredWindowAttributes(hwnd, 0, state.alpha, LWA_ALPHA);
-                        position_hud_window(hwnd, state.dpi_scale);
+                        let (alpha, dpi_scale) = {
+                            let mut st = cell.borrow_mut();
+                            st.title = title;
+                            st.subtitle = subtitle;
+                            st.active_accent = active_accent;
+                            st.dpi_scale = query_dpi_scale();
+                            st.phase = FadePhase::FadeIn;
+                            st.ticks_in_phase = 0;
+                            st.alpha = 20;
+                            (st.alpha, st.dpi_scale)
+                        };
+                        let _ = SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+                        position_hud_window(hwnd, dpi_scale);
                         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                         let _ = InvalidateRect(hwnd, std::ptr::null(), 1);
                         let _ = SetTimer(hwnd, TIMER_FADE, 25, None);
@@ -342,41 +355,57 @@ unsafe extern "system" fn hud_wnd_proc(
                     HudCmd::Shutdown => {
                         let _ = KillTimer(hwnd, TIMER_FADE);
                         let _ = DestroyWindow(hwnd);
+                        return 0;
                     }
                 }
             }
             0
         }
         WM_TIMER if wparam == TIMER_FADE => {
-            match state.phase {
-                FadePhase::FadeIn => {
-                    state.alpha = state.alpha.saturating_add(40).min(238);
-                    let _ = SetLayeredWindowAttributes(hwnd, 0, state.alpha, LWA_ALPHA);
-                    if state.alpha >= 238 {
-                        state.phase = FadePhase::Hold;
-                        state.ticks_in_phase = 0;
+            enum TimerWinAction {
+                None,
+                SetAlpha(u8),
+                Hide,
+            }
+            let action = {
+                let mut st = cell.borrow_mut();
+                match st.phase {
+                    FadePhase::FadeIn => {
+                        st.alpha = st.alpha.saturating_add(40).min(238);
+                        if st.alpha >= 238 {
+                            st.phase = FadePhase::Hold;
+                            st.ticks_in_phase = 0;
+                        }
+                        TimerWinAction::SetAlpha(st.alpha)
                     }
-                }
-                FadePhase::Hold => {
-                    state.ticks_in_phase += 1;
-                    // ~2.6s hold at 25 ms tick
-                    if state.ticks_in_phase >= 104 {
-                        state.phase = FadePhase::FadeOut;
-                        state.ticks_in_phase = 0;
+                    FadePhase::Hold => {
+                        st.ticks_in_phase += 1;
+                        // ~2.6s hold at 25 ms tick
+                        if st.ticks_in_phase >= 104 {
+                            st.phase = FadePhase::FadeOut;
+                            st.ticks_in_phase = 0;
+                        }
+                        TimerWinAction::None
                     }
-                }
-                FadePhase::FadeOut => {
-                    if state.alpha <= 24 {
-                        state.alpha = 0;
-                        state.phase = FadePhase::Hidden;
-                        let _ = KillTimer(hwnd, TIMER_FADE);
-                        let _ = ShowWindow(hwnd, SW_HIDE);
-                    } else {
-                        state.alpha = state.alpha.saturating_sub(24);
-                        let _ = SetLayeredWindowAttributes(hwnd, 0, state.alpha, LWA_ALPHA);
+                    FadePhase::FadeOut => {
+                        if st.alpha <= 24 {
+                            st.alpha = 0;
+                            st.phase = FadePhase::Hidden;
+                            TimerWinAction::Hide
+                        } else {
+                            st.alpha = st.alpha.saturating_sub(24);
+                            TimerWinAction::SetAlpha(st.alpha)
+                        }
                     }
+                    FadePhase::Hidden => TimerWinAction::Hide,
                 }
-                FadePhase::Hidden => {
+            };
+            match action {
+                TimerWinAction::None => {}
+                TimerWinAction::SetAlpha(a) => {
+                    let _ = SetLayeredWindowAttributes(hwnd, 0, a, LWA_ALPHA);
+                }
+                TimerWinAction::Hide => {
                     let _ = KillTimer(hwnd, TIMER_FADE);
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 }
@@ -438,7 +467,7 @@ fn run_hud_loop(cmd_rx: Receiver<HudCmd>, hwnd_tx: mpsc::SyncSender<usize>) {
             return;
         }
 
-        let boxed = Box::new(HudState {
+        let boxed = Box::new(RefCell::new(HudState {
             cmd_rx,
             title: String::new(),
             subtitle: String::new(),
@@ -447,7 +476,7 @@ fn run_hud_loop(cmd_rx: Receiver<HudCmd>, hwnd_tx: mpsc::SyncSender<usize>) {
             ticks_in_phase: 0,
             alpha: 0,
             dpi_scale: query_dpi_scale(),
-        });
+        }));
         let raw_ptr = Box::into_raw(boxed);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_ptr as isize);
 

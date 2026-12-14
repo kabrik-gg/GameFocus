@@ -1,14 +1,16 @@
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::models::GameSessionRecord;
+use crate::native::win32::atomic_write_file;
 use crate::services::config::default_app_data_dir;
 
 const MAX_STORED_SESSIONS: usize = 500;
 
+#[derive(Clone)]
 pub struct SessionStatsService {
-    sync: Mutex<()>,
+    sync: Arc<Mutex<()>>,
     pub sessions_file_path: PathBuf,
 }
 
@@ -16,36 +18,45 @@ impl SessionStatsService {
     pub fn new(config_directory: Option<PathBuf>) -> Self {
         let dir = config_directory.unwrap_or_else(default_app_data_dir);
         Self {
-            sync: Mutex::new(()),
+            sync: Arc::new(Mutex::new(())),
             sessions_file_path: dir.join("sessions.json"),
         }
     }
 
     pub fn load_all(&self) -> Vec<GameSessionRecord> {
-        let _guard = self.sync.lock().ok();
-        self.load_all_unlocked()
+        let _guard = self.sync.lock().unwrap_or_else(|e| e.into_inner());
+        self.try_load_all_unlocked().unwrap_or_default()
     }
 
-    fn load_all_unlocked(&self) -> Vec<GameSessionRecord> {
+    fn try_load_all_unlocked(&self) -> Result<Vec<GameSessionRecord>, ()> {
         if !self.sessions_file_path.exists() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let Ok(json) = fs::read_to_string(&self.sessions_file_path) else {
-            return Vec::new();
+            return Err(());
         };
         let Ok(mut items) = serde_json::from_str::<Vec<GameSessionRecord>>(&json) else {
-            return Vec::new();
+            return Err(());
         };
-        items.sort_by(|a, b| b.started_at_utc.cmp(&a.started_at_utc));
-        items
+        items.sort_by_key(|a| std::cmp::Reverse(a.started_at_utc));
+        Ok(items)
     }
 
     pub fn record_session(&self, record: GameSessionRecord) {
         if record.duration_seconds < 1 {
             return;
         }
-        let _guard = self.sync.lock().ok();
-        let mut list = self.load_all_unlocked();
+        let _guard = self.sync.lock().unwrap_or_else(|e| e.into_inner());
+        let mut list = match self.try_load_all_unlocked() {
+            Ok(items) => items,
+            Err(()) => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                match self.try_load_all_unlocked() {
+                    Ok(items) => items,
+                    Err(()) => return,
+                }
+            }
+        };
         list.insert(0, record);
         if list.len() > MAX_STORED_SESSIONS {
             list.truncate(MAX_STORED_SESSIONS);
@@ -54,24 +65,15 @@ impl SessionStatsService {
     }
 
     pub fn clear_all(&self) {
-        let _guard = self.sync.lock().ok();
+        let _guard = self.sync.lock().unwrap_or_else(|e| e.into_inner());
         if self.sessions_file_path.exists() {
             let _ = fs::remove_file(&self.sessions_file_path);
         }
     }
 
     fn save_internal(&self, items: &[GameSessionRecord]) {
-        if let Some(dir) = self.sessions_file_path.parent() {
-            let _ = fs::create_dir_all(dir);
-        }
-        let temp = self.sessions_file_path.with_extension("json.tmp");
         if let Ok(json) = serde_json::to_string_pretty(items) {
-            if fs::write(&temp, json).is_ok() {
-                if self.sessions_file_path.exists() {
-                    let _ = fs::remove_file(&self.sessions_file_path);
-                }
-                let _ = fs::rename(&temp, &self.sessions_file_path);
-            }
+            let _ = atomic_write_file(&self.sessions_file_path, json.as_bytes());
         }
     }
 }

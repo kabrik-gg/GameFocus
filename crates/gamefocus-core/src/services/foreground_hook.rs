@@ -4,8 +4,8 @@ use std::thread::{self, JoinHandle};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, GetWindowThreadProcessId, PostThreadMessageW, TranslateMessage,
-    MSG, WM_QUIT,
+    DispatchMessageW, GetMessageW, GetWindowThreadProcessId, PeekMessageW, PostThreadMessageW,
+    TranslateMessage, MSG, PM_NOREMOVE, WM_QUIT,
 };
 
 use crate::native::win32::{
@@ -66,6 +66,9 @@ impl ForegroundHookService {
             if let Ok(mut guard) = tid_ref.lock() {
                 *guard = Some(tid);
             }
+
+            let mut init_msg: MSG = std::mem::zeroed();
+            let _ = PeekMessageW(&mut init_msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
 
             let hook = set_win_event_hook(
                 EVENT_SYSTEM_FOREGROUND,

@@ -15,6 +15,7 @@ use gamefocus_core::services::foreground_hook::ForegroundHookService;
 use gamefocus_core::services::gpu_preference::GpuPreferenceService;
 use gamefocus_core::services::monitor::GameMonitorService;
 use gamefocus_core::services::power_plan::PowerPlanInfo;
+use gamefocus_core::services::power_status::PowerStatusService;
 use gamefocus_core::services::process_controller::{ProcessController, Win32ProcessController};
 use gamefocus_core::services::session_stats::SessionStatsService;
 use gamefocus_core::services::standby_memory::StandbyMemoryService;
@@ -28,6 +29,15 @@ use crate::theme::resolve_theme_mode;
 use crate::tray_hotkey::{TrayEvent, TrayHotkeyManager};
 
 pub static ALLOW_CLOSE_EXIT: AtomicBool = AtomicBool::new(false);
+pub const TORRENT_PASSWORD_PLACEHOLDER: &str = "__GF_SAVED_SECRET__";
+
+pub fn redact_config_for_ui(cfg: &AppConfig) -> AppConfig {
+    let mut out = cfg.clone();
+    if !out.torrent_password.is_empty() {
+        out.torrent_password = TORRENT_PASSWORD_PLACEHOLDER.to_string();
+    }
+    out
+}
 
 const LOW_RAM_WEBVIEW_ARGS: &str = "--disable-gpu --renderer-process-limit=1 --disable-background-networking --disable-component-update --disable-extensions --disable-sync --disable-gpu-shader-disk-cache --js-flags=--max-old-space-size=64";
 
@@ -77,6 +87,7 @@ pub struct BootstrapPayload {
     pub resolved_theme: String,
     pub app_version: String,
     pub is_elevated: bool,
+    pub has_battery: bool,
     pub hotkey_ok: bool,
     pub startup_synced: bool,
     pub config_dir: String,
@@ -126,12 +137,12 @@ impl AppState {
     }
 
     pub fn build_bootstrap_payload(&self) -> BootstrapPayload {
-        let guard = self.inner.lock().unwrap();
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let gpu_preferences =
             self.compute_gpu_preferences(&guard.config, &guard.discovered_games);
         let resolved_theme = resolve_theme_mode(guard.config.theme_preference).to_string();
         BootstrapPayload {
-            config: guard.config.clone(),
+            config: redact_config_for_ui(&guard.config),
             snapshot: guard.latest_snapshot.clone(),
             discovered_games: guard.discovered_games.clone(),
             gpu_preferences,
@@ -140,8 +151,9 @@ impl AppState {
             cpu_topology: self.cpu_topology.clone(),
             discord_stats: guard.discord_stats.clone(),
             resolved_theme,
-            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            app_version: env!("GAMEFOCUS_APP_VERSION").to_string(),
             is_elevated: self.is_elevated,
+            has_battery: PowerStatusService.get_power_status().has_battery,
             hotkey_ok: guard.hotkey_ok,
             startup_synced: guard.startup_synced,
             config_dir: self
@@ -173,7 +185,7 @@ pub fn open_or_focus_main_window(app: &AppHandle) {
             .state::<AppState>()
             .inner
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .config
             .low_ram_webview_mode;
 
@@ -221,7 +233,11 @@ pub fn unload_main_window_to_tray(app: &AppHandle) {
     let _ = app.run_on_main_thread(move || {
         {
             let state = app_clone.state::<AppState>();
-            state.inner.lock().unwrap().unfocused_in_game_since = None;
+            state
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .unfocused_in_game_since = None;
         }
         if let Some(win) = app_clone.get_webview_window("main") {
             let _ = win.destroy();
@@ -237,7 +253,12 @@ pub fn close_or_unload_main_window(app: &AppHandle) {
     let app_clone = app.clone();
     let _ = app.run_on_main_thread(move || {
         let state = app_clone.state::<AppState>();
-        let minimize_to_tray = state.inner.lock().unwrap().config.minimize_to_tray_on_close;
+        let minimize_to_tray = state
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .config
+            .minimize_to_tray_on_close;
         if minimize_to_tray {
             unload_main_window_to_tray(&app_clone);
         } else {

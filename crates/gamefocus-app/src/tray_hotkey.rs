@@ -1,4 +1,5 @@
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -19,11 +20,11 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetMenuDefaultItem,
-    TrackPopupMenu, TranslateMessage, HICON, HMENU, ICONINFO, MF_CHECKED, MF_GRAYED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
-    WM_APP, WM_COMMAND, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_NULL,
-    WM_QUERYENDSESSION, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
+    SetMenuDefaultItem, TrackPopupMenu, TranslateMessage, HICON, HMENU, ICONINFO, MF_CHECKED,
+    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY,
+    WM_LBUTTONDBLCLK, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::hotkeys::try_parse_hotkey;
@@ -58,6 +59,7 @@ struct TraySnapshotState {
     is_game_mode_active: bool,
     temp_pause_remaining: Option<i32>,
     active_game_name: Option<String>,
+    total_throttled_count: usize,
     throttled_items: Vec<(String, f64)>, // (process_name, working_set_mb)
 }
 
@@ -75,7 +77,7 @@ enum WorkerCommand {
 struct WindowUserData {
     cmd_rx: Receiver<WorkerCommand>,
     event_tx: Sender<TrayEvent>,
-    repaint_cb: Arc<dyn Fn() + Send + Sync>,
+    on_system_ending: Arc<dyn Fn() + Send + Sync>,
     state: TraySnapshotState,
     nid_added: bool,
     icon_idle: HICON,
@@ -96,13 +98,13 @@ pub struct TrayHotkeyManager {
 impl TrayHotkeyManager {
     pub fn start(
         event_tx: Sender<TrayEvent>,
-        repaint_cb: Arc<dyn Fn() + Send + Sync>,
+        on_system_ending: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
         let (hwnd_tx, hwnd_rx) = mpsc::sync_channel::<usize>(1);
 
         let worker = thread::spawn(move || {
-            run_win32_tray_loop(cmd_rx, event_tx, repaint_cb, hwnd_tx);
+            run_win32_tray_loop(cmd_rx, event_tx, on_system_ending, hwnd_tx);
         });
 
         let hwnd_raw = hwnd_rx.recv().unwrap_or(0);
@@ -123,6 +125,7 @@ impl TrayHotkeyManager {
             is_game_mode_active: snapshot.is_game_mode_active,
             temp_pause_remaining: snapshot.temporary_pause_remaining_seconds,
             active_game_name: snapshot.active_games.first().map(|g| g.name.clone()),
+            total_throttled_count: snapshot.throttled_processes.len(),
             throttled_items: snapshot
                 .throttled_processes
                 .iter()
@@ -191,14 +194,18 @@ impl Drop for TrayHotkeyManager {
 }
 
 static WINDOW_STATE: Mutex<Option<Box<WindowUserData>>> = Mutex::new(None);
+static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
 fn run_win32_tray_loop(
     cmd_rx: Receiver<WorkerCommand>,
     event_tx: Sender<TrayEvent>,
-    repaint_cb: Arc<dyn Fn() + Send + Sync>,
+    on_system_ending: Arc<dyn Fn() + Send + Sync>,
     hwnd_tx: SyncSender<usize>,
 ) {
     unsafe {
+        let tc_w = to_wide_null("TaskbarCreated");
+        TASKBAR_CREATED_MSG.store(RegisterWindowMessageW(tc_w.as_ptr()), Ordering::Relaxed);
+
         let hinstance = GetModuleHandleW(std::ptr::null());
         let class_name = to_wide_null("GameFocusTrayMessageWindow");
 
@@ -215,11 +222,11 @@ fn run_win32_tray_loop(
         let icon_paused = create_state_icon(120, 130, 150);
 
         {
-            let mut guard = WINDOW_STATE.lock().unwrap();
+            let mut guard = WINDOW_STATE.lock().unwrap_or_else(|e| e.into_inner());
             *guard = Some(Box::new(WindowUserData {
                 cmd_rx,
                 event_tx,
-                repaint_cb,
+                on_system_ending,
                 state: TraySnapshotState {
                     is_monitoring_enabled: true,
                     ..Default::default()
@@ -271,6 +278,18 @@ unsafe extern "system" fn tray_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let tc_msg = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
+    if tc_msg != 0 && msg == tc_msg {
+        {
+            let mut guard = WINDOW_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref mut data) = *guard {
+                data.nid_added = false;
+            }
+        }
+        add_or_update_tray_icon(hwnd, false);
+        return 0;
+    }
+
     match msg {
         WM_EXEC_CMD => {
             process_pending_commands(hwnd);
@@ -292,17 +311,17 @@ unsafe extern "system" fn tray_wnd_proc(
             0
         }
         WM_COMMAND => {
-            let id = (wparam & 0xFFFF) as usize;
+            let id = wparam & 0xFFFF;
             match id {
                 CMD_OPEN => emit_event(TrayEvent::OpenWindow),
                 CMD_FORCE_MODE => emit_event(TrayEvent::ToggleForceMode),
                 CMD_TEMP_PAUSE => emit_event(TrayEvent::ToggleTemporaryPause),
                 CMD_PAUSE => emit_event(TrayEvent::TogglePause),
                 CMD_EXIT => emit_event(TrayEvent::ExitRequested),
-                n if n >= CMD_WHITELIST_BASE && n < CMD_WHITELIST_BASE + 32 => {
+                n if (CMD_WHITELIST_BASE..CMD_WHITELIST_BASE + 32).contains(&n) => {
                     let idx = n - CMD_WHITELIST_BASE;
                     let proc_opt = {
-                        let guard = WINDOW_STATE.lock().unwrap();
+                        let guard = WINDOW_STATE.lock().unwrap_or_else(|e| e.into_inner());
                         guard
                             .as_ref()
                             .and_then(|d| d.menu_whitelist_names.get(idx).cloned())
@@ -315,9 +334,13 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             0
         }
-        WM_QUERYENDSESSION | WM_ENDSESSION => {
-            emit_event(TrayEvent::SystemEnding);
-            DefWindowProcW(hwnd, msg, wparam, lparam)
+        WM_QUERYENDSESSION => 1,
+        WM_ENDSESSION => {
+            if wparam != 0 {
+                run_system_ending_sync();
+                emit_event(TrayEvent::SystemEnding);
+            }
+            0
         }
         WM_DESTROY => {
             PostQuitMessage(0);
@@ -327,17 +350,29 @@ unsafe extern "system" fn tray_wnd_proc(
     }
 }
 
+fn run_system_ending_sync() {
+    let cb = {
+        let guard = WINDOW_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(|d| Arc::clone(&d.on_system_ending))
+    };
+    if let Some(f) = cb {
+        f();
+    }
+}
+
 fn emit_event(ev: TrayEvent) {
-    let guard = WINDOW_STATE.lock().unwrap();
-    if let Some(ref data) = *guard {
-        let _ = data.event_tx.send(ev);
-        (data.repaint_cb)();
+    let tx_opt = {
+        let guard = WINDOW_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(|d| d.event_tx.clone())
+    };
+    if let Some(tx) = tx_opt {
+        let _ = tx.send(ev);
     }
 }
 
 unsafe fn process_pending_commands(hwnd: HWND) {
     let cmds: Vec<WorkerCommand> = {
-        let guard = WINDOW_STATE.lock().unwrap();
+        let guard = WINDOW_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let Some(ref data) = *guard else {
             return;
         };
@@ -352,7 +387,7 @@ unsafe fn process_pending_commands(hwnd: HWND) {
         match cmd {
             WorkerCommand::UpdateSnapshot(state) => {
                 {
-                    let mut guard = WINDOW_STATE.lock().unwrap();
+                    let mut guard = WINDOW_STATE.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(ref mut data) = *guard {
                         data.state = state;
                     }
@@ -367,7 +402,7 @@ unsafe fn process_pending_commands(hwnd: HWND) {
                 preset,
                 reply,
             } => {
-                let mut guard = WINDOW_STATE.lock().unwrap();
+                let mut guard = WINDOW_STATE.lock().unwrap_or_else(|e| e.into_inner());
                 let ok = if let Some(ref mut data) = *guard {
                     if data.hotkey_registered {
                         let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
@@ -396,7 +431,7 @@ unsafe fn process_pending_commands(hwnd: HWND) {
 }
 
 unsafe fn add_or_update_tray_icon(hwnd: HWND, is_update_check: bool) {
-    let mut guard = WINDOW_STATE.lock().unwrap();
+    let mut guard = WINDOW_STATE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(ref mut data) = *guard else {
         return;
     };
@@ -419,8 +454,7 @@ unsafe fn add_or_update_tray_icon(hwnd: HWND, is_update_check: bool) {
             data.icon_active,
             format!(
                 "GameFocus: {} (ограничено: {})",
-                game,
-                data.state.throttled_items.len()
+                game, data.state.total_throttled_count
             ),
         )
     } else {
@@ -446,7 +480,7 @@ unsafe fn add_or_update_tray_icon(hwnd: HWND, is_update_check: bool) {
 }
 
 unsafe fn show_balloon(hwnd: HWND, title: &str, message: &str) {
-    let guard = WINDOW_STATE.lock().unwrap();
+    let guard = WINDOW_STATE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(ref data) = *guard else {
         return;
     };
@@ -467,7 +501,7 @@ unsafe fn show_balloon(hwnd: HWND, title: &str, message: &str) {
 
 unsafe fn show_context_menu(hwnd: HWND) {
     let state = {
-        let mut guard = WINDOW_STATE.lock().unwrap();
+        let mut guard = WINDOW_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let Some(ref mut data) = *guard else {
             return;
         };
@@ -526,7 +560,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
         pause_w.as_ptr(),
     );
 
-    let count = state.throttled_items.len();
+    let count = state.total_throttled_count;
     let throttled_title = to_wide_null(&format!("Ограниченные сейчас ({})", count));
     if count == 0 {
         let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, throttled_title.as_ptr());
@@ -565,7 +599,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
 }
 
 unsafe fn cleanup_tray_resources(hwnd: HWND) {
-    let mut guard = WINDOW_STATE.lock().unwrap();
+    let mut guard = WINDOW_STATE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(ref mut data) = *guard {
         if data.hotkey_registered && !hwnd.is_null() {
             let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
@@ -625,7 +659,7 @@ unsafe fn create_state_icon(r: u8, g: u8, b: u8) -> HICON {
             let px = if dist <= 5.8 {
                 // Inner accent dot
                 ((0xFFu32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
-            } else if dist >= 11.2 && dist <= 13.8 {
+            } else if (11.2..=13.8).contains(&dist) {
                 // Outer accent ring
                 ((0xFFu32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
             } else if dist < 11.2 {

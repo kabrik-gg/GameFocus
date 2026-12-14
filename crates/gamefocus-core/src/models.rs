@@ -147,7 +147,9 @@ impl AppRule {
             .rsplit(['\\', '/'])
             .next()
             .unwrap_or(trimmed);
-        let without_exe = if file_name.len() >= 4 && file_name[file_name.len() - 4..].eq_ignore_ascii_case(".exe") {
+        let without_exe = if file_name.len() >= 4
+            && file_name.as_bytes()[file_name.len() - 4..].eq_ignore_ascii_case(b".exe")
+        {
             &file_name[..file_name.len() - 4]
         } else {
             file_name
@@ -432,42 +434,43 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn create_default() -> Self {
-        let mut cfg = Self::default();
-        cfg.rules = vec![
-            AppRule::new("discord", ThrottleAction::Ignore, "Голосовой чат"),
-            AppRule::new("discordptb", ThrottleAction::Ignore, "Голосовой чат"),
-            AppRule::new("discordcanary", ThrottleAction::Ignore, "Голосовой чат"),
-            AppRule::new("dorion", ThrottleAction::Ignore, "Клиент Discord"),
-            AppRule::new("vesktop", ThrottleAction::Ignore, "Клиент Discord"),
-            AppRule::new("teamspeak", ThrottleAction::Ignore, "Голосовой чат"),
-            AppRule::new("ts3client_win64", ThrottleAction::Ignore, "Голосовой чат"),
-            AppRule::new("ts5client", ThrottleAction::Ignore, "Голосовой чат"),
-            AppRule::new("mumble", ThrottleAction::Ignore, "Голосовой чат"),
-            AppRule::new("telegram", ThrottleAction::Ignore, "Мессенджер"),
-            AppRule::new("spotify", ThrottleAction::Ignore, "Музыка"),
-            AppRule::new("yandexmusic", ThrottleAction::Ignore, "Музыка"),
-            AppRule::new("musicbee", ThrottleAction::Ignore, "Музыка"),
-            AppRule::new("foobar2000", ThrottleAction::Ignore, "Музыка"),
-            AppRule::new("aimp", ThrottleAction::Ignore, "Музыка"),
-            AppRule::new("voicemeeter", ThrottleAction::Ignore, "Аудиомикшер"),
-            AppRule::new("voicemeeterpro", ThrottleAction::Ignore, "Аудиомикшер"),
-            AppRule::new("voicemeeter8", ThrottleAction::Ignore, "Аудиомикшер"),
-            AppRule::new("obs64", ThrottleAction::Ignore, "Запись / стрим"),
-            AppRule::new("obs32", ThrottleAction::Ignore, "Запись / стрим"),
-            AppRule::new("streamlabs obs", ThrottleAction::Ignore, "Запись / стрим"),
-            AppRule::new("steam", ThrottleAction::Ignore, "Лаунчер игр"),
-            AppRule::new("epicgameslauncher", ThrottleAction::Ignore, "Лаунчер игр"),
-            AppRule::new("riotclientservices", ThrottleAction::Ignore, "Лаунчер игр"),
-            AppRule::new("galaxyclient", ThrottleAction::Ignore, "Лаунчер игр"),
-            AppRule::new("battle.net", ThrottleAction::Ignore, "Лаунчер игр"),
-            AppRule::new("eadesktop", ThrottleAction::Ignore, "Лаунчер игр"),
-            AppRule::new("upc", ThrottleAction::Ignore, "Лаунчер игр"),
-            AppRule::new("lghub_agent", ThrottleAction::Ignore, "Периферия Logitech"),
-            AppRule::new("steelseriesgg", ThrottleAction::Ignore, "Периферия SteelSeries"),
-            AppRule::new("icue", ThrottleAction::Ignore, "Периферия Corsair"),
-            AppRule::new("rzsynapse", ThrottleAction::Ignore, "Периферия Razer"),
-        ];
-        cfg
+        Self {
+            rules: vec![
+                AppRule::new("discord", ThrottleAction::Ignore, "Голосовой чат"),
+                AppRule::new("discordptb", ThrottleAction::Ignore, "Голосовой чат"),
+                AppRule::new("discordcanary", ThrottleAction::Ignore, "Голосовой чат"),
+                AppRule::new("dorion", ThrottleAction::Ignore, "Клиент Discord"),
+                AppRule::new("vesktop", ThrottleAction::Ignore, "Клиент Discord"),
+                AppRule::new("teamspeak", ThrottleAction::Ignore, "Голосовой чат"),
+                AppRule::new("ts3client_win64", ThrottleAction::Ignore, "Голосовой чат"),
+                AppRule::new("ts5client", ThrottleAction::Ignore, "Голосовой чат"),
+                AppRule::new("mumble", ThrottleAction::Ignore, "Голосовой чат"),
+                AppRule::new("telegram", ThrottleAction::Ignore, "Мессенджер"),
+                AppRule::new("spotify", ThrottleAction::Ignore, "Музыка"),
+                AppRule::new("yandexmusic", ThrottleAction::Ignore, "Музыка"),
+                AppRule::new("musicbee", ThrottleAction::Ignore, "Музыка"),
+                AppRule::new("foobar2000", ThrottleAction::Ignore, "Музыка"),
+                AppRule::new("aimp", ThrottleAction::Ignore, "Музыка"),
+                AppRule::new("voicemeeter", ThrottleAction::Ignore, "Аудиомикшер"),
+                AppRule::new("voicemeeterpro", ThrottleAction::Ignore, "Аудиомикшер"),
+                AppRule::new("voicemeeter8", ThrottleAction::Ignore, "Аудиомикшер"),
+                AppRule::new("obs64", ThrottleAction::Ignore, "Запись / стрим"),
+                AppRule::new("obs32", ThrottleAction::Ignore, "Запись / стрим"),
+                AppRule::new("streamlabs obs", ThrottleAction::Ignore, "Запись / стрим"),
+                AppRule::new("steam", ThrottleAction::Ignore, "Лаунчер игр"),
+                AppRule::new("epicgameslauncher", ThrottleAction::Ignore, "Лаунчер игр"),
+                AppRule::new("riotclientservices", ThrottleAction::Ignore, "Лаунчер игр"),
+                AppRule::new("galaxyclient", ThrottleAction::Ignore, "Лаунчер игр"),
+                AppRule::new("battle.net", ThrottleAction::Ignore, "Лаунчер игр"),
+                AppRule::new("eadesktop", ThrottleAction::Ignore, "Лаунчер игр"),
+                AppRule::new("upc", ThrottleAction::Ignore, "Лаунчер игр"),
+                AppRule::new("lghub_agent", ThrottleAction::Ignore, "Периферия Logitech"),
+                AppRule::new("steelseriesgg", ThrottleAction::Ignore, "Периферия SteelSeries"),
+                AppRule::new("icue", ThrottleAction::Ignore, "Периферия Corsair"),
+                AppRule::new("rzsynapse", ThrottleAction::Ignore, "Периферия Razer"),
+            ],
+            ..Self::default()
+        }
     }
 }
 

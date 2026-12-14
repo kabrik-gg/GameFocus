@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 
-use windows_sys::core::{GUID, PCSTR, PCWSTR, s, w};
+use windows_sys::core::{GUID, PCSTR, PCWSTR, s};
 use windows_sys::Win32::Foundation::{FILETIME, WIN32_ERROR};
 use windows_sys::Win32::System::Diagnostics::Etw::{
     CONTROLTRACE_HANDLE, ENABLE_TRACE_PARAMETERS, ENABLE_TRACE_PARAMETERS_VERSION_2,
@@ -15,7 +15,7 @@ use windows_sys::Win32::System::Diagnostics::Etw::{
     EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, PROCESSTRACE_HANDLE,
     PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME, WNODE_FLAG_TRACED_GUID,
 };
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
 use windows_sys::Win32::System::Performance::QueryPerformanceFrequency;
 
 const SESSION_NAME: &str = "GameFocus_LiveETW";
@@ -141,7 +141,7 @@ impl FrameTimeAnalyzer {
         }
 
         let dt_ms = ((qpc - prev) as f64) * 1000.0 / self.qpc_freq;
-        if !(0.5..=2000.0).contains(&dt_ms) {
+        if !(0.5..=10_000.0).contains(&dt_ms) {
             return;
         }
 
@@ -160,21 +160,23 @@ impl FrameTimeAnalyzer {
             }
         }
 
-        let next_ema = match self.ema_ms {
-            Some(prev_ema) => prev_ema * 0.95 + dt_ms * 0.05,
-            None => dt_ms,
-        };
-        self.ema_ms = Some(next_ema);
+        if dt_ms <= 2000.0 {
+            let next_ema = match self.ema_ms {
+                Some(prev_ema) => prev_ema * 0.95 + dt_ms * 0.05,
+                None => dt_ms,
+            };
+            self.ema_ms = Some(next_ema);
 
-        if self.recent_frames_ms.len() >= LIVE_FRAME_WINDOW {
-            self.recent_frames_ms.pop_front();
+            if self.recent_frames_ms.len() >= LIVE_FRAME_WINDOW {
+                self.recent_frames_ms.pop_front();
+            }
+            self.recent_frames_ms.push_back(dt_ms);
+
+            let bucket = (dt_ms.round() as usize).min(HISTOGRAM_BUCKETS - 1);
+            self.session_histogram[bucket] = self.session_histogram[bucket].saturating_add(1);
+            self.session_total_frames = self.session_total_frames.saturating_add(1);
+            self.session_total_ms += dt_ms;
         }
-        self.recent_frames_ms.push_back(dt_ms);
-
-        let bucket = (dt_ms.round() as usize).min(HISTOGRAM_BUCKETS - 1);
-        self.session_histogram[bucket] = self.session_histogram[bucket].saturating_add(1);
-        self.session_total_frames = self.session_total_frames.saturating_add(1);
-        self.session_total_ms += dt_ms;
     }
 
     pub fn live_metrics(&self) -> (Option<f64>, Option<f64>) {
@@ -318,7 +320,7 @@ unsafe fn load_proc<T>(module: windows_sys::Win32::Foundation::HMODULE, name: PC
 fn etw_api() -> Option<&'static EtwApi> {
     static API: OnceLock<Option<EtwApi>> = OnceLock::new();
     API.get_or_init(|| unsafe {
-        let advapi = LoadLibraryW(w!("advapi32.dll"));
+        let advapi = crate::native::win32::load_system_dll("advapi32.dll");
         if advapi.is_null() {
             return None;
         }
@@ -391,13 +393,14 @@ fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn alloc_properties_buffer(session_wide: &[u16]) -> Vec<u8> {
+fn alloc_properties_buffer(session_wide: &[u16]) -> Vec<u64> {
     let props_size = size_of::<EVENT_TRACE_PROPERTIES>();
-    let name_bytes = session_wide.len() * size_of::<u16>();
+    let name_bytes = std::mem::size_of_val(session_wide);
     let total_size = props_size + name_bytes;
-    let mut buf = vec![0u8; total_size];
+    let mut buf = vec![0u64; total_size.div_ceil(size_of::<u64>())];
     unsafe {
-        let props = &mut *(buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES);
+        let base_ptr = buf.as_mut_ptr() as *mut u8;
+        let props = &mut *(base_ptr as *mut EVENT_TRACE_PROPERTIES);
         props.Wnode.BufferSize = total_size as u32;
         props.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
         props.Wnode.ClientContext = 1; // QPC timestamps
@@ -408,7 +411,7 @@ fn alloc_properties_buffer(session_wide: &[u16]) -> Vec<u8> {
         props.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
         props.LoggerNameOffset = props_size as u32;
 
-        let dst = buf.as_mut_ptr().add(props_size) as *mut u16;
+        let dst = base_ptr.add(props_size) as *mut u16;
         std::ptr::copy_nonoverlapping(session_wide.as_ptr(), dst, session_wide.len());
     }
     buf
@@ -437,7 +440,7 @@ fn enable_filtered_frame_provider(
 ) {
     let extra_ids = event_ids.len().saturating_sub(1);
     let filter_bytes_len = size_of::<EVENT_FILTER_EVENT_ID>() + extra_ids * size_of::<u16>();
-    let mut filter_buf = vec![0u8; filter_bytes_len];
+    let mut filter_buf = vec![0u64; filter_bytes_len.div_ceil(size_of::<u64>())];
     unsafe {
         let eid = &mut *(filter_buf.as_mut_ptr() as *mut EVENT_FILTER_EVENT_ID);
         eid.FilterIn = 1;
@@ -451,7 +454,7 @@ fn enable_filtered_frame_provider(
 
     let mut descriptors = vec![EVENT_FILTER_DESCRIPTOR {
         Ptr: filter_buf.as_ptr() as u64,
-        Size: filter_buf.len() as u32,
+        Size: filter_bytes_len as u32,
         Type: EVENT_FILTER_TYPE_EVENT_ID,
     }];
 
@@ -605,13 +608,14 @@ impl EtwTelemetryBackend for Win32EtwTelemetryBackend {
         }
 
         if track_network {
+            const KERNEL_NETWORK_KEYWORDS_IPV4_IPV6: u64 = 0x10 | 0x20;
             let err = unsafe {
                 (api.enable_trace_ex2)(
                     session_handle,
                     &KERNEL_NETWORK_GUID,
                     EVENT_CONTROL_CODE_ENABLE_PROVIDER,
                     4,
-                    u64::MAX,
+                    KERNEL_NETWORK_KEYWORDS_IPV4_IPV6,
                     0,
                     0,
                     std::ptr::null(),

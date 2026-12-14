@@ -14,8 +14,8 @@ use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
 use crate::models::{AppRule, GameEntry, GameSource};
 use crate::native::win32::{
-    reg_enum_subkeys, reg_notify_change_key_value, reg_read_string, to_wide_null, ScopedHandle,
-    REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME,
+    fixed_drive_letters, reg_enum_subkeys, reg_notify_change_key_value, reg_read_string,
+    to_wide_null, ScopedHandle, REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME,
 };
 use crate::services::protected::ProtectedProcesses;
 use crate::services::rules::RulesEngine;
@@ -70,7 +70,7 @@ impl GameDiscoveryService {
         }
 
         let mut list: Vec<GameEntry> = games.into_values().collect();
-        list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        list.sort_by_key(|a| a.name.to_lowercase());
         list
     }
 
@@ -631,8 +631,8 @@ impl GameDiscoveryService {
 
     fn discover_xbox_games(disabled_ids: Option<&HashSet<String>>) -> Vec<GameEntry> {
         let mut entries = Vec::new();
-        for drive in b'C'..=b'Z' {
-            let root = PathBuf::from(format!(r"{}:\XboxGames", drive as char));
+        for drive in fixed_drive_letters() {
+            let root = PathBuf::from(format!(r"{}:\XboxGames", drive));
             if !root.is_dir() {
                 continue;
             }
@@ -909,11 +909,26 @@ fn parse_vdf_key_values(content: &str) -> Vec<(String, String)> {
     };
 
     while i < chars.len() {
+        if chars[i] == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
         if chars[i] == '"' {
             if let Some(key) = read_quoted(&mut i) {
                 let mut j = i;
-                while j < chars.len() && chars[j].is_whitespace() {
-                    j += 1;
+                loop {
+                    while j < chars.len() && chars[j].is_whitespace() {
+                        j += 1;
+                    }
+                    if j + 1 < chars.len() && chars[j] == '/' && chars[j + 1] == '/' {
+                        while j < chars.len() && chars[j] != '\n' {
+                            j += 1;
+                        }
+                        continue;
+                    }
+                    break;
                 }
                 if j < chars.len() && chars[j] == '"' {
                     i = j;
@@ -922,6 +937,8 @@ fn parse_vdf_key_values(content: &str) -> Vec<(String, String)> {
                     }
                     continue;
                 }
+                i = j;
+                continue;
             }
         }
         i += 1;
@@ -930,11 +947,19 @@ fn parse_vdf_key_values(content: &str) -> Vec<(String, String)> {
     pairs
 }
 
-fn extract_xml_attr_values(xml: &str, tag_name: &str, attr_name: &str) -> Vec<String> {
+pub fn unescape_xml_entities(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&apos;", "'")
+        .replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+}
+
+pub fn extract_xml_attr_values(xml: &str, tag_name: &str, attr_name: &str) -> Vec<String> {
     let mut results = Vec::new();
-    let lower = xml.to_lowercase();
-    let tag_needle = format!("<{}", tag_name.to_lowercase());
-    let attr_needle = format!("{}=", attr_name.to_lowercase());
+    let lower = xml.to_ascii_lowercase();
+    let tag_needle = format!("<{}", tag_name.to_ascii_lowercase());
+    let attr_needle = format!("{}=", attr_name.to_ascii_lowercase());
     let mut pos = 0usize;
 
     while let Some(rel_start) = lower[pos..].find(&tag_needle) {
@@ -968,7 +993,7 @@ fn extract_xml_attr_values(xml: &str, tag_name: &str, attr_name: &str) -> Vec<St
                     if let Some(rel_close) = raw_slice[val_start + 1..].find(quote) {
                         let val = raw_slice[val_start + 1..val_start + 1 + rel_close].trim();
                         if !val.is_empty() {
-                            results.push(val.to_string());
+                            results.push(unescape_xml_entities(val));
                         }
                         attr_pos = val_start + 1 + rel_close + 1;
                         continue;
@@ -1049,7 +1074,6 @@ impl GameBarRegistryWatcher {
                         }
                         thread::sleep(Duration::from_millis(200));
                     }
-                    on_change();
                     if reg_notify_change_key_value(
                         hkey,
                         true,
@@ -1060,6 +1084,7 @@ impl GameBarRegistryWatcher {
                     {
                         break;
                     }
+                    on_change();
                 }
             }
         });

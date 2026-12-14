@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 
 use windows_sys::Win32::Foundation::{HANDLE, HMODULE};
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
 
-use crate::native::win32::to_wide_null;
+use crate::native::win32::{load_system_dll, to_wide_null};
 
 const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
 const PDH_FMT_LARGE: u32 = 0x0000_0400;
@@ -60,8 +60,7 @@ unsafe fn load_proc<T: Copy>(hmod: HMODULE, name: &[u8]) -> Option<T> {
 
 fn load_pdh() -> Option<PdhApi> {
     unsafe {
-        let name = to_wide_null("pdh.dll");
-        let hmod = LoadLibraryW(name.as_ptr());
+        let hmod = load_system_dll("pdh.dll");
         if hmod.is_null() {
             return None;
         }
@@ -264,7 +263,7 @@ unsafe fn read_counter_array<F>(
         return;
     }
 
-    let words = ((buf_size as usize) + 7) / 8;
+    let words = (buf_size as usize).div_ceil(8);
     let mut aligned_buf: Vec<u64> = vec![0u64; words];
     let status2 = get_arr_fn(
         counter,

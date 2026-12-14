@@ -2,11 +2,27 @@ use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use serde::{Deserialize, Serialize};
 
 use crate::models::AppConfig;
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct TorrentRecoverySnapshot {
+    pub client_type: String,
+    pub web_ui_url: String,
+    pub toggled_alt_speed: bool,
+    pub paused_hashes: Vec<String>,
+    pub transmission_paused_ids: Vec<i64>,
+    pub utorrent_original_rates: Option<(i64, i64)>,
+}
+
 #[derive(Debug, Default)]
 pub struct TorrentControlService {
+    engaged_client_type: Option<String>,
+    engaged_web_ui_url: Option<String>,
+    engaged_username: Option<String>,
+    engaged_password: Option<String>,
     toggled_alt_speed: bool,
     paused_hashes: Vec<String>,
     transmission_paused_ids: Vec<i64>,
@@ -22,12 +38,35 @@ impl TorrentControlService {
             || self.utorrent_original_rates.is_some()
     }
 
-    pub fn test_connection(&mut self, config: &AppConfig) -> (bool, String) {
-        if config.torrent_web_ui_url.trim().is_empty() {
-            return (false, "Укажите URL веб-интерфейса".to_string());
+    pub fn recovery_snapshot(&self) -> Option<TorrentRecoverySnapshot> {
+        if !self.is_controlled() {
+            return None;
         }
+        Some(TorrentRecoverySnapshot {
+            client_type: self.engaged_client_type.clone().unwrap_or_default(),
+            web_ui_url: self.engaged_web_ui_url.clone().unwrap_or_default(),
+            toggled_alt_speed: self.toggled_alt_speed,
+            paused_hashes: self.paused_hashes.clone(),
+            transmission_paused_ids: self.transmission_paused_ids.clone(),
+            utorrent_original_rates: self.utorrent_original_rates,
+        })
+    }
 
-        let base_url = normalize_base_url(&config.torrent_web_ui_url);
+    pub fn restore_from_snapshot(&mut self, snap: &TorrentRecoverySnapshot, config: &AppConfig) {
+        self.engaged_client_type = Some(snap.client_type.clone());
+        self.engaged_web_ui_url = Some(snap.web_ui_url.clone());
+        self.toggled_alt_speed = snap.toggled_alt_speed;
+        self.paused_hashes = snap.paused_hashes.clone();
+        self.transmission_paused_ids = snap.transmission_paused_ids.clone();
+        self.utorrent_original_rates = snap.utorrent_original_rates;
+        self.restore(config);
+    }
+
+    pub fn test_connection(&mut self, config: &AppConfig) -> (bool, String) {
+        let base_url = match validate_torrent_url(&config.torrent_web_ui_url) {
+            Ok(url) => url,
+            Err(msg) => return (false, msg),
+        };
         let agent = create_agent();
 
         if config.torrent_client_type.eq_ignore_ascii_case("Transmission") {
@@ -59,42 +98,71 @@ impl TorrentControlService {
     }
 
     pub fn engage(&mut self, config: &AppConfig) -> bool {
-        if !config.torrent_control_enabled || config.torrent_web_ui_url.trim().is_empty() {
+        if !config.torrent_control_enabled {
             return false;
         }
-
-        let base_url = normalize_base_url(&config.torrent_web_ui_url);
+        let Ok(base_url) = validate_torrent_url(&config.torrent_web_ui_url) else {
+            return false;
+        };
         let agent = create_agent();
 
-        if config.torrent_client_type.eq_ignore_ascii_case("Transmission") {
+        let engaged = if config.torrent_client_type.eq_ignore_ascii_case("Transmission") {
             self.engage_transmission(&agent, &base_url, config)
         } else if config.torrent_client_type.eq_ignore_ascii_case("uTorrent") {
             self.engage_utorrent(&agent, &base_url, config)
         } else {
             self.engage_qbittorrent(&agent, &base_url, config)
+        };
+        if engaged {
+            self.engaged_client_type = Some(config.torrent_client_type.clone());
+            self.engaged_web_ui_url = Some(config.torrent_web_ui_url.clone());
+            self.engaged_username = Some(config.torrent_username.clone());
+            self.engaged_password = Some(config.torrent_password.clone());
         }
+        engaged
     }
 
     pub fn restore(&mut self, config: &AppConfig) {
-        if !self.is_controlled() || config.torrent_web_ui_url.trim().is_empty() {
-            self.toggled_alt_speed = false;
-            self.paused_hashes.clear();
-            self.transmission_paused_ids.clear();
-            self.utorrent_original_rates = None;
-            return;
-        }
+        let target_url = self
+            .engaged_web_ui_url
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&config.torrent_web_ui_url);
+        let target_client = self
+            .engaged_client_type
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&config.torrent_client_type);
 
-        let base_url = normalize_base_url(&config.torrent_web_ui_url);
-        let agent = create_agent();
-
-        if config.torrent_client_type.eq_ignore_ascii_case("Transmission") {
-            self.restore_transmission(&agent, &base_url, config);
-        } else if config.torrent_client_type.eq_ignore_ascii_case("uTorrent") {
-            self.restore_utorrent(&agent, &base_url, config);
+        let valid_base = if self.is_controlled() {
+            validate_torrent_url(target_url).ok()
         } else {
-            self.restore_qbittorrent(&agent, &base_url, config);
+            None
+        };
+
+        if let Some(base_url) = valid_base {
+            let mut auth_cfg = config.clone();
+            if let Some(ref user) = self.engaged_username {
+                auth_cfg.torrent_username = user.clone();
+            }
+            if let Some(ref pass) = self.engaged_password {
+                auth_cfg.torrent_password = pass.clone();
+            }
+            let agent = create_agent();
+
+            if target_client.eq_ignore_ascii_case("Transmission") {
+                self.restore_transmission(&agent, &base_url, &auth_cfg);
+            } else if target_client.eq_ignore_ascii_case("uTorrent") {
+                self.restore_utorrent(&agent, &base_url, &auth_cfg);
+            } else {
+                self.restore_qbittorrent(&agent, &base_url, &auth_cfg);
+            }
         }
 
+        self.engaged_client_type = None;
+        self.engaged_web_ui_url = None;
+        self.engaged_username = None;
+        self.engaged_password = None;
         self.toggled_alt_speed = false;
         self.paused_hashes.clear();
         self.transmission_paused_ids.clear();
@@ -113,7 +181,7 @@ impl TorrentControlService {
 
         if config.torrent_action_mode.eq_ignore_ascii_case("PauseAll") {
             let Ok(resp) = agent
-                .get(&format!("{}/api/v2/torrents/info?filter=active", base_url))
+                .get(&format!("{}/api/v2/torrents/info", base_url))
                 .call()
             else {
                 return false;
@@ -130,6 +198,18 @@ impl TorrentControlService {
 
             let mut hashes = Vec::new();
             for elem in arr {
+                let is_inactive = elem
+                    .get("state")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|st| {
+                        matches!(
+                            st,
+                            "pausedDL" | "pausedUP" | "stoppedDL" | "stoppedUP" | "error" | "missingFiles"
+                        )
+                    });
+                if is_inactive {
+                    continue;
+                }
                 if let Some(h) = elem.get("hash").and_then(|v| v.as_str()) {
                     if !h.is_empty() {
                         hashes.push(h.to_string());
@@ -170,15 +250,14 @@ impl TorrentControlService {
             let Ok(text) = resp.into_string() else {
                 return false;
             };
-            if text.trim() == "0" {
-                if agent
+            if text.trim() == "0"
+                && agent
                     .post(&format!("{}/api/v2/transfer/toggleSpeedLimitsMode", base_url))
                     .call()
                     .is_ok()
-                {
-                    self.toggled_alt_speed = true;
-                    return true;
-                }
+            {
+                self.toggled_alt_speed = true;
+                return true;
             }
             false
         }
@@ -470,7 +549,9 @@ impl TorrentControlService {
             let Ok(doc) = serde_json::from_str::<serde_json::Value>(&body) else {
                 return false;
             };
-            let (orig_dl, orig_ul) = parse_utorrent_rates(&doc).unwrap_or((0, 0));
+            let Some((orig_dl, orig_ul)) = parse_utorrent_rates(&doc) else {
+                return false;
+            };
 
             let mut target_dl = (config.network_throttle_limit_kbps.clamp(16, 512)) as i64;
             if orig_dl > 0 && orig_dl < target_dl {
@@ -541,14 +622,23 @@ impl TorrentControlService {
         hashes: &[String],
         config: &AppConfig,
     ) -> bool {
-        let mut url = format!("{}/gui/?token={}&action={}", root, token, action);
-        for h in hashes {
-            url.push_str("&hash=");
-            url.push_str(h);
+        if hashes.is_empty() {
+            return false;
         }
-        apply_basic_auth(agent.get(&url), config)
-            .call()
-            .is_ok_and(|r| (200..300).contains(&r.status()))
+        for chunk in hashes.chunks(25) {
+            let mut url = format!("{}/gui/?token={}&action={}", root, token, action);
+            for h in chunk {
+                url.push_str("&hash=");
+                url.push_str(h);
+            }
+            let ok = apply_basic_auth(agent.get(&url), config)
+                .call()
+                .is_ok_and(|r| (200..300).contains(&r.status()));
+            if !ok {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -608,13 +698,41 @@ fn parse_utorrent_rates(doc: &serde_json::Value) -> Option<(i64, i64)> {
             ul = raw_val;
         }
     }
+    if dl.is_none() && ul.is_none() {
+        return None;
+    }
     Some((dl.unwrap_or(0), ul.unwrap_or(0)))
 }
 
 fn create_agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(3))
+        .redirects(0)
         .build()
+}
+
+pub fn validate_torrent_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Укажите URL веб-интерфейса".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("URL веб-интерфейса содержит недопустимые символы".to_string());
+    }
+    let normalized = normalize_base_url(trimmed);
+    let lower = normalized.to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else {
+        return Err("Поддерживаются только http:// и https:// URL".to_string());
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err("Некорректный адрес веб-интерфейса".to_string());
+    }
+    Ok(normalized)
 }
 
 fn normalize_base_url(raw: &str) -> String {

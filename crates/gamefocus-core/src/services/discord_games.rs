@@ -6,7 +6,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::models::AppRule;
-use crate::native::win32::winhttp_get_https;
+use crate::native::win32::{atomic_write_file, winhttp_get_https};
 use crate::services::config::default_app_data_dir;
 use crate::services::protected::ProtectedProcesses;
 use crate::services::rules::RulesEngine;
@@ -246,17 +246,16 @@ pub fn parse_raw_discord_json(json_bytes: &[u8]) -> Result<DiscordGamesCacheFile
                 continue;
             }
 
-            if !norm_entry.contains('/') {
-                if ProtectedProcesses::is_hard_protected(&stem)
-                    || ProtectedProcesses::is_utility_executable(&stem)
-                    || !RulesEngine::is_eligible_fullscreen_game_candidate(
-                        Some(&stem),
-                        Some(r"C:\Games\dummy.exe"),
-                    )
-                    || is_discord_non_game_bare_exe(&stem)
-                {
-                    continue;
-                }
+            if ProtectedProcesses::is_hard_protected(&stem)
+                || ProtectedProcesses::is_utility_executable(&stem)
+                || !RulesEngine::is_eligible_fullscreen_game_candidate(
+                    Some(&stem),
+                    Some(r"C:\Games\dummy.exe"),
+                )
+                || is_discord_always_non_game_exe(&stem)
+                || (!norm_entry.contains('/') && is_discord_generic_runtime_exe(&stem))
+            {
+                continue;
             }
 
             if seen.insert(norm_entry.clone()) {
@@ -275,19 +274,17 @@ pub fn parse_raw_discord_json(json_bytes: &[u8]) -> Result<DiscordGamesCacheFile
     })
 }
 
-fn is_discord_non_game_bare_exe(stem: &str) -> bool {
+fn is_discord_generic_runtime_exe(stem: &str) -> bool {
     matches!(
         stem,
-        "java"
-            | "javaw"
-            | "python"
-            | "pythonw"
-            | "node"
-            | "electron"
-            | "cmd"
-            | "powershell"
-            | "pwsh"
-            | "spotify"
+        "java" | "javaw" | "python" | "pythonw" | "node" | "electron" | "cmd" | "powershell" | "pwsh"
+    )
+}
+
+fn is_discord_always_non_game_exe(stem: &str) -> bool {
+    matches!(
+        stem,
+        "spotify"
             | "wallpaper32"
             | "wallpaper64"
             | "losslessscaling"
@@ -354,17 +351,8 @@ impl DiscordGamesService {
     }
 
     pub fn save_cache(&self, cache: &DiscordGamesCacheFile) -> Result<(), String> {
-        if let Some(dir) = self.cache_directory() {
-            fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
-        let temp = self.cache_file_path.with_extension("json.tmp");
         let bytes = serde_json::to_vec(cache).map_err(|e| e.to_string())?;
-        fs::write(&temp, bytes).map_err(|e| e.to_string())?;
-        if self.cache_file_path.exists() {
-            let _ = fs::remove_file(&self.cache_file_path);
-        }
-        fs::rename(&temp, &self.cache_file_path).map_err(|e| e.to_string())?;
-        Ok(())
+        atomic_write_file(&self.cache_file_path, &bytes)
     }
 
     pub fn is_cache_stale(&self, db: &DiscordGameDatabase) -> bool {

@@ -7,7 +7,7 @@ use gamefocus_core::models::{
     file_stem_or_name, generate_hex_id, AppConfig, AppRule, GameEntry, GameProfileMode,
     GameProfileOverride, GameSessionRecord, GameSource, MonitorSnapshot, ThrottleAction,
 };
-use gamefocus_core::native::win32::CREATE_NO_WINDOW;
+use gamefocus_core::native::win32::{to_wide_null, CREATE_NO_WINDOW};
 use gamefocus_core::services::config::ConfigService;
 use gamefocus_core::services::diagnostics::{DiagnosticCheckItem, SystemDiagnosticsService};
 use gamefocus_core::services::discord_games::DiscordDatabaseStats;
@@ -17,15 +17,17 @@ use gamefocus_core::services::protected::ProtectedProcesses;
 use gamefocus_core::services::rules::{RulePresetKind, RulesEngine};
 use gamefocus_core::services::torrent::TorrentControlService;
 use gamefocus_core::services::updater::{
-    check_latest_release, UpdateCheckResult, ALLOWED_RELEASE_URL_PREFIX,
+    check_latest_release, is_safe_release_url, UpdateCheckResult,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 use crate::hotkeys::try_parse_hotkey;
 use crate::state::{
-    close_or_unload_main_window, emit_if_window_open, shutdown_application_cleanly, AppState,
-    BootstrapPayload,
+    close_or_unload_main_window, emit_if_window_open, redact_config_for_ui,
+    shutdown_application_cleanly, AppState, BootstrapPayload, TORRENT_PASSWORD_PLACEHOLDER,
 };
 use crate::theme::resolve_theme_mode;
 
@@ -50,12 +52,25 @@ fn persist_and_apply_config(
     mut new_cfg: AppConfig,
     re_evaluate: bool,
 ) -> Result<(AppConfig, String, bool, bool), String> {
+    let (prev_cfg, prev_startup_synced) = {
+        let g = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (g.config.clone(), g.startup_synced)
+    };
+    if new_cfg.torrent_password == TORRENT_PASSWORD_PLACEHOLDER {
+        new_cfg.torrent_password = prev_cfg.torrent_password.clone();
+    }
     ConfigService::normalize(&mut new_cfg);
     state.config_service.save(&new_cfg)?;
 
-    let startup_synced = state
-        .startup_service
-        .set_enabled(new_cfg.start_with_windows, new_cfg.start_minimized_to_tray);
+    let startup_changed = prev_cfg.start_with_windows != new_cfg.start_with_windows
+        || prev_cfg.start_minimized_to_tray != new_cfg.start_minimized_to_tray;
+    let startup_synced = if startup_changed {
+        state
+            .startup_service
+            .set_enabled(new_cfg.start_with_windows, new_cfg.start_minimized_to_tray)
+    } else {
+        prev_startup_synced
+    };
 
     let hotkey_ok = state
         .tray
@@ -64,7 +79,7 @@ fn persist_and_apply_config(
     let resolved_theme = resolve_theme_mode(new_cfg.theme_preference).to_string();
 
     {
-        let mut guard = state.inner.lock().unwrap();
+        let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
         AppState::sync_discovered_game_flags(&new_cfg, &mut guard.discovered_games);
         guard.config = new_cfg.clone();
         guard.startup_synced = startup_synced;
@@ -76,8 +91,9 @@ fn persist_and_apply_config(
         state.monitor.trigger_immediate_tick_async();
     }
 
-    emit_if_window_open(app, "config-updated", &new_cfg);
-    Ok((new_cfg, resolved_theme, hotkey_ok, startup_synced))
+    let redacted = redact_config_for_ui(&new_cfg);
+    emit_if_window_open(app, "config-updated", &redacted);
+    Ok((redacted, resolved_theme, hotkey_ok, startup_synced))
 }
 
 #[tauri::command]
@@ -87,7 +103,12 @@ pub fn get_bootstrap_state(state: State<'_, AppState>) -> BootstrapPayload {
 
 #[tauri::command]
 pub fn get_monitor_snapshot(state: State<'_, AppState>) -> MonitorSnapshot {
-    state.inner.lock().unwrap().latest_snapshot.clone()
+    state
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .latest_snapshot
+        .clone()
 }
 
 #[tauri::command]
@@ -106,11 +127,22 @@ pub fn toggle_force_mode(state: State<'_, AppState>) -> bool {
     let new_val = !state.monitor.is_force_game_mode();
     state.monitor.set_force_game_mode(new_val);
     if new_val {
-        let mut cfg = { state.inner.lock().unwrap().config.clone() };
+        let mut cfg = {
+            state
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .config
+                .clone()
+        };
         if !cfg.monitoring_enabled {
             cfg.monitoring_enabled = true;
             let _ = state.config_service.save(&cfg);
-            state.inner.lock().unwrap().config = cfg.clone();
+            state
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .config = cfg.clone();
             state.monitor.update_config(cfg);
         }
     }
@@ -136,7 +168,12 @@ pub fn toggle_monitoring(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<AppConfig, String> {
-    let mut cfg = state.inner.lock().unwrap().config.clone();
+    let mut cfg = state
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .config
+        .clone();
     cfg.monitoring_enabled = !cfg.monitoring_enabled;
     let (saved, _, _, _) = persist_and_apply_config(&app, &state, cfg, true)?;
     Ok(saved)
@@ -154,7 +191,12 @@ pub fn accept_suggested_game(
         return Err("Некорректный путь исполняемого файла".to_string());
     }
 
-    let mut cfg = state.inner.lock().unwrap().config.clone();
+    let mut cfg = state
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .config
+        .clone();
     let already_exists = cfg.manual_games.iter().any(|g| {
         g.executable_path
             .as_deref()
@@ -185,7 +227,12 @@ pub fn accept_suggested_game(
     }
 
     let (saved, _, _, _) = persist_and_apply_config(&app, &state, cfg, true)?;
-    let discovered = state.inner.lock().unwrap().discovered_games.clone();
+    let discovered = state
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .discovered_games
+        .clone();
     let gpu_preferences = state.compute_gpu_preferences(&saved, &discovered);
     Ok(GamesSyncPayload {
         config: saved,
@@ -201,7 +248,12 @@ pub fn dismiss_suggested_game(
     process_name: String,
 ) -> Result<AppConfig, String> {
     let norm = AppRule::normalize_process_name(Some(&process_name));
-    let mut cfg = state.inner.lock().unwrap().config.clone();
+    let mut cfg = state
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .config
+        .clone();
     if !norm.is_empty() {
         cfg.dismissed_suggested_games.insert(norm);
     }
@@ -220,7 +272,12 @@ pub fn whitelist_process(
     if norm.is_empty() {
         return Err("Пустое имя процесса".to_string());
     }
-    let mut cfg = state.inner.lock().unwrap().config.clone();
+    let mut cfg = state
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .config
+        .clone();
     if let Some(existing) = cfg
         .rules
         .iter_mut()
@@ -248,47 +305,59 @@ pub fn exempt_process_for_session(state: State<'_, AppState>, pid: u32) {
 }
 
 #[tauri::command]
-pub fn rescan_games(app: AppHandle, state: State<'_, AppState>) -> GamesSyncPayload {
-    let cfg = state.inner.lock().unwrap().config.clone();
-    let mut list = state.discovery_service.discover_games_with_options(
-        Some(&cfg.disabled_discovered_game_ids),
-        Some(&cfg.enabled_discovered_game_ids),
-        cfg.discover_game_bar_games,
-    );
-    AppState::sync_discovered_game_flags(&cfg, &mut list);
-    {
-        let mut guard = state.inner.lock().unwrap();
-        guard.discovered_games = list.clone();
-    }
-    state.monitor.update_discovered_games(list.clone());
-    state.monitor.trigger_immediate_tick_async();
-    state
-        .monitor
-        .log_external_message(&format!("Поиск игр завершён: найдено {}", list.len()));
-    let gpu_preferences = state.compute_gpu_preferences(&cfg, &list);
-    let payload = GamesSyncPayload {
-        config: cfg,
-        discovered_games: list,
-        gpu_preferences,
-    };
-    emit_if_window_open(&app, "games-updated", &payload);
-    payload
+pub async fn rescan_games(app: AppHandle) -> Result<GamesSyncPayload, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let cfg = state
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .config
+            .clone();
+        let mut list = state.discovery_service.discover_games_with_options(
+            Some(&cfg.disabled_discovered_game_ids),
+            Some(&cfg.enabled_discovered_game_ids),
+            cfg.discover_game_bar_games,
+        );
+        AppState::sync_discovered_game_flags(&cfg, &mut list);
+        {
+            let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.discovered_games = list.clone();
+        }
+        state.monitor.update_discovered_games(list.clone());
+        state.monitor.trigger_immediate_tick_async();
+        state
+            .monitor
+            .log_external_message(&format!("Поиск игр завершён: найдено {}", list.len()));
+        let gpu_preferences = state.compute_gpu_preferences(&cfg, &list);
+        let payload = GamesSyncPayload {
+            config: redact_config_for_ui(&cfg),
+            discovered_games: list,
+            gpu_preferences,
+        };
+        emit_if_window_open(&app, "games-updated", &payload);
+        payload
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn pick_manual_game_exe(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<Option<GamesSyncPayload>, String> {
-    let picked = rfd::FileDialog::new()
-        .add_filter("Исполняемые файлы", &["exe"])
-        .set_title("Выберите .exe файл игры")
-        .pick_file();
-    let Some(path) = picked else {
-        return Ok(None);
-    };
-    let payload = add_manual_game_internal(&app, &state, &path.to_string_lossy())?;
-    Ok(Some(payload))
+pub async fn pick_manual_game_exe(app: AppHandle) -> Result<Option<GamesSyncPayload>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let picked = rfd::FileDialog::new()
+            .add_filter("Исполняемые файлы", &["exe"])
+            .set_title("Выберите .exe файл игры")
+            .pick_file();
+        let Some(path) = picked else {
+            return Ok(None);
+        };
+        let state = app.state::<AppState>();
+        let payload = add_manual_game_internal(&app, &state, &path.to_string_lossy())?;
+        Ok(Some(payload))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -317,7 +386,12 @@ fn add_manual_game_internal(
         return Err(format!("Процесс {}.exe защищён и не может быть игрой", norm));
     }
 
-    let mut cfg = state.inner.lock().unwrap().config.clone();
+    let mut cfg = state
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .config
+        .clone();
     let exists = cfg.manual_games.iter().any(|g| {
         g.executable_path
             .as_deref()
@@ -347,7 +421,12 @@ fn add_manual_game_internal(
     }
 
     let (saved, _, _, _) = persist_and_apply_config(app, state, cfg, true)?;
-    let discovered = state.inner.lock().unwrap().discovered_games.clone();
+    let discovered = state
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .discovered_games
+        .clone();
     let gpu_preferences = state.compute_gpu_preferences(&saved, &discovered);
     Ok(GamesSyncPayload {
         config: saved,
@@ -364,7 +443,12 @@ pub fn set_game_enabled(
     is_manual: bool,
     enabled: bool,
 ) -> Result<GamesSyncPayload, String> {
-    let mut cfg = state.inner.lock().unwrap().config.clone();
+    let mut cfg = state
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .config
+        .clone();
     if is_manual {
         if let Some(g) = cfg.manual_games.iter_mut().find(|g| g.id == id) {
             g.is_enabled = enabled;
@@ -377,7 +461,12 @@ pub fn set_game_enabled(
         cfg.disabled_discovered_game_ids.insert(id);
     }
     let (saved, _, _, _) = persist_and_apply_config(&app, &state, cfg, true)?;
-    let discovered = state.inner.lock().unwrap().discovered_games.clone();
+    let discovered = state
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .discovered_games
+        .clone();
     let gpu_preferences = state.compute_gpu_preferences(&saved, &discovered);
     Ok(GamesSyncPayload {
         config: saved,
@@ -393,7 +482,12 @@ pub fn set_game_profile(
     id: String,
     profile: GameProfileMode,
 ) -> Result<AppConfig, String> {
-    let mut cfg = state.inner.lock().unwrap().config.clone();
+    let mut cfg = state
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .config
+        .clone();
     if profile == GameProfileMode::Default {
         cfg.game_profiles.remove(&id);
     } else {
@@ -416,7 +510,12 @@ pub fn set_game_profile_override(
     id: String,
     profile_override: GameProfileOverride,
 ) -> Result<AppConfig, String> {
-    let mut cfg = state.inner.lock().unwrap().config.clone();
+    let mut cfg = state
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .config
+        .clone();
     if profile_override.is_empty() {
         cfg.game_profile_overrides.remove(&id);
         cfg.game_profiles.remove(&id);
@@ -441,7 +540,7 @@ pub fn set_game_gpu_preference(
     let _ = state
         .gpu_preference_service
         .set_high_performance(Some(&executable_path), high_performance);
-    let guard = state.inner.lock().unwrap();
+    let guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
     state.compute_gpu_preferences(&guard.config, &guard.discovered_games)
 }
 
@@ -451,13 +550,23 @@ pub fn remove_manual_game(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<GamesSyncPayload, String> {
-    let mut cfg = state.inner.lock().unwrap().config.clone();
+    let mut cfg = state
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .config
+        .clone();
     cfg.manual_games.retain(|g| g.id != id);
     cfg.game_profiles.remove(&id);
     cfg.game_profile_overrides.remove(&id);
     cfg.per_game_rules.remove(&id);
     let (saved, _, _, _) = persist_and_apply_config(&app, &state, cfg, true)?;
-    let discovered = state.inner.lock().unwrap().discovered_games.clone();
+    let discovered = state
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .discovered_games
+        .clone();
     let gpu_preferences = state.compute_gpu_preferences(&saved, &discovered);
     Ok(GamesSyncPayload {
         config: saved,
@@ -480,7 +589,12 @@ pub fn apply_rule_preset(
         _ => return Err("Неизвестный пресет правил".to_string()),
     };
     let preset = RulesEngine::preset_rules(kind);
-    let mut cfg = state.inner.lock().unwrap().config.clone();
+    let mut cfg = state
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .config
+        .clone();
     let existing: HashSet<String> = cfg
         .rules
         .iter()
@@ -522,7 +636,12 @@ pub fn add_or_update_rule(
     if norm.is_empty() {
         return Err("Введите имя процесса".to_string());
     }
-    let mut cfg = state.inner.lock().unwrap().config.clone();
+    let mut cfg = state
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .config
+        .clone();
     let list = if let Some(gid) = scope_game_id.filter(|s| !s.trim().is_empty()) {
         cfg.per_game_rules.entry(gid).or_default()
     } else {
@@ -551,7 +670,12 @@ pub fn remove_rule(
     process_name: String,
 ) -> Result<AppConfig, String> {
     let norm = AppRule::normalize_process_name(Some(&process_name));
-    let mut cfg = state.inner.lock().unwrap().config.clone();
+    let mut cfg = state
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .config
+        .clone();
     if let Some(gid) = scope_game_id.filter(|s| !s.trim().is_empty()) {
         if let Some(list) = cfg.per_game_rules.get_mut(&gid) {
             list.retain(|r| AppRule::normalize_process_name(Some(&r.process_name)) != norm);
@@ -599,81 +723,110 @@ pub fn get_running_processes(
 #[tauri::command]
 pub fn clear_statistics(state: State<'_, AppState>) -> Vec<GameSessionRecord> {
     state.session_stats_service.clear_all();
-    state.inner.lock().unwrap().cached_sessions.clear();
+    state
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .cached_sessions
+        .clear();
     Vec::new()
 }
 
 #[tauri::command]
-pub fn purge_standby_now(state: State<'_, AppState>) -> ActionFeedback {
-    let combined_pages = state
-        .standby_memory_service
-        .combine_physical_memory()
-        .unwrap_or(0);
-    let low_ok = state.standby_memory_service.purge_low_priority_standby_list();
-    let full_ok = state.standby_memory_service.purge_standby_list();
-    let ok = low_ok || full_ok || combined_pages > 0;
-    let combined_mb = (combined_pages as f64) * 4096.0 / (1024.0 * 1024.0);
-    let msg = if ok {
-        if combined_mb >= 1.0 {
-            format!(
-                "Standby-память очищена (объединено {:.1} МБ страниц)",
-                combined_mb
-            )
-        } else {
-            "Standby-память успешно очищена".to_string()
-        }
-    } else {
-        "Не удалось очистить Standby-память (нужны права администратора)".to_string()
-    };
-    state.monitor.log_external_message(&msg);
-    ActionFeedback {
-        ok,
-        message: msg,
-        config: None,
-        discord_stats: None,
-    }
-}
-
-#[tauri::command]
-pub fn test_torrent_connection(state: State<'_, AppState>) -> ActionFeedback {
-    let cfg = state.inner.lock().unwrap().config.clone();
-    let mut tc = TorrentControlService::default();
-    let (ok, message) = tc.test_connection(&cfg);
-    ActionFeedback {
-        ok,
-        message,
-        config: None,
-        discord_stats: None,
-    }
-}
-
-#[tauri::command]
-pub fn refresh_discord_db(state: State<'_, AppState>) -> ActionFeedback {
-    match state.discord_games_service.refresh_from_network() {
-        Ok(db) => {
-            let stats = db.stats();
-            let msg = format!(
-                "База Discord обновлена: {} игр ({} exe)",
-                stats.game_count, stats.exe_index_count
-            );
-            state.inner.lock().unwrap().discord_stats = stats.clone();
-            state.monitor.update_discord_database(Arc::new(db));
-            state.monitor.trigger_immediate_tick_async();
-            state.monitor.log_external_message(&msg);
-            ActionFeedback {
-                ok: true,
-                message: msg,
-                config: None,
-                discord_stats: Some(stats),
+pub async fn purge_standby_now(app: AppHandle) -> Result<ActionFeedback, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let combined_pages = state
+            .standby_memory_service
+            .combine_physical_memory()
+            .unwrap_or(0);
+        let low_ok = state.standby_memory_service.purge_low_priority_standby_list();
+        let full_ok = state.standby_memory_service.purge_standby_list();
+        let ok = low_ok || full_ok || combined_pages > 0;
+        let combined_mb = (combined_pages as f64) * 4096.0 / (1024.0 * 1024.0);
+        let msg = if ok {
+            if combined_mb >= 1.0 {
+                format!(
+                    "Standby-память очищена (объединено {:.1} МБ страниц)",
+                    combined_mb
+                )
+            } else {
+                "Standby-память успешно очищена".to_string()
             }
-        }
-        Err(err) => ActionFeedback {
-            ok: false,
-            message: format!("Ошибка обновления базы Discord: {}", err),
+        } else {
+            "Не удалось очистить Standby-память (нужны права администратора)".to_string()
+        };
+        state.monitor.log_external_message(&msg);
+        ActionFeedback {
+            ok,
+            message: msg,
             config: None,
             discord_stats: None,
-        },
-    }
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn test_torrent_connection(app: AppHandle) -> Result<ActionFeedback, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let cfg = state
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .config
+            .clone();
+        let mut tc = TorrentControlService::default();
+        let (ok, message) = tc.test_connection(&cfg);
+        ActionFeedback {
+            ok,
+            message,
+            config: None,
+            discord_stats: None,
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn refresh_discord_db(app: AppHandle) -> Result<ActionFeedback, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        match state.discord_games_service.refresh_from_network() {
+            Ok(db) => {
+                let stats = db.stats();
+                let msg = format!(
+                    "База Discord обновлена: {} игр ({} exe)",
+                    stats.game_count, stats.exe_index_count
+                );
+                state
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .discord_stats = stats.clone();
+                state.monitor.update_discord_database(Arc::new(db));
+                state.monitor.trigger_immediate_tick_async();
+                state.monitor.log_external_message(&msg);
+                ActionFeedback {
+                    ok: true,
+                    message: msg,
+                    config: None,
+                    discord_stats: Some(stats),
+                }
+            }
+            Err(err) => ActionFeedback {
+                ok: false,
+                message: format!("Ошибка обновления базы Discord: {}", err),
+                config: None,
+                discord_stats: None,
+            },
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -682,55 +835,67 @@ pub fn validate_hotkey(preset: String) -> bool {
 }
 
 #[tauri::command]
-pub fn export_config_dialog(state: State<'_, AppState>) -> Result<ActionFeedback, String> {
-    let picked = rfd::FileDialog::new()
-        .add_filter("JSON конфигурация", &["json"])
-        .set_file_name("gamefocus-config.json")
-        .set_title("Экспорт настроек GameFocus")
-        .save_file();
-    let Some(path) = picked else {
-        return Ok(ActionFeedback {
-            ok: false,
-            message: String::new(),
+pub async fn export_config_dialog(app: AppHandle) -> Result<ActionFeedback, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let picked = rfd::FileDialog::new()
+            .add_filter("JSON конфигурация", &["json"])
+            .set_file_name("gamefocus-config.json")
+            .set_title("Экспорт настроек GameFocus")
+            .save_file();
+        let Some(path) = picked else {
+            return Ok(ActionFeedback {
+                ok: false,
+                message: String::new(),
+                config: None,
+                discord_stats: None,
+            });
+        };
+        let state = app.state::<AppState>();
+        let cfg = state
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .config
+            .clone();
+        state.config_service.export_to(&path, &cfg)?;
+        Ok(ActionFeedback {
+            ok: true,
+            message: format!("Настройки экспортированы: {}", path.display()),
             config: None,
             discord_stats: None,
-        });
-    };
-    let cfg = state.inner.lock().unwrap().config.clone();
-    state.config_service.export_to(&path, &cfg)?;
-    Ok(ActionFeedback {
-        ok: true,
-        message: format!("Настройки экспортированы: {}", path.display()),
-        config: None,
-        discord_stats: None,
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn import_config_dialog(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<ActionFeedback, String> {
-    let picked = rfd::FileDialog::new()
-        .add_filter("JSON конфигурация", &["json"])
-        .set_title("Импорт настроек GameFocus")
-        .pick_file();
-    let Some(path) = picked else {
-        return Ok(ActionFeedback {
-            ok: false,
-            message: String::new(),
-            config: None,
+pub async fn import_config_dialog(app: AppHandle) -> Result<ActionFeedback, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let picked = rfd::FileDialog::new()
+            .add_filter("JSON конфигурация", &["json"])
+            .set_title("Импорт настроек GameFocus")
+            .pick_file();
+        let Some(path) = picked else {
+            return Ok(ActionFeedback {
+                ok: false,
+                message: String::new(),
+                config: None,
+                discord_stats: None,
+            });
+        };
+        let state = app.state::<AppState>();
+        let loaded = state.config_service.import_from(&path)?;
+        let (saved, _, _, _) = persist_and_apply_config(&app, &state, loaded, true)?;
+        Ok(ActionFeedback {
+            ok: true,
+            message: "Настройки успешно импортированы".to_string(),
+            config: Some(saved),
             discord_stats: None,
-        });
-    };
-    let loaded = state.config_service.import_from(&path)?;
-    let (saved, _, _, _) = persist_and_apply_config(&app, &state, loaded, true)?;
-    Ok(ActionFeedback {
-        ok: true,
-        message: "Настройки успешно импортированы".to_string(),
-        config: Some(saved),
-        discord_stats: None,
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -762,7 +927,7 @@ pub fn request_window_close(app: AppHandle) {
 #[tauri::command]
 pub fn request_window_minimize(app: AppHandle, state: State<'_, AppState>) {
     let (unload_on_min, unload_on_close) = {
-        let g = state.inner.lock().unwrap();
+        let g = state.inner.lock().unwrap_or_else(|e| e.into_inner());
         (
             g.config.minimize_to_tray_on_minimize,
             g.config.minimize_to_tray_on_close,
@@ -786,83 +951,114 @@ pub fn request_app_exit(app: AppHandle) {
 }
 
 #[tauri::command]
-pub fn check_for_updates() -> Result<UpdateCheckResult, String> {
-    check_latest_release(env!("CARGO_PKG_VERSION"))
+pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
+    tauri::async_runtime::spawn_blocking(move || check_latest_release(env!("GAMEFOCUS_APP_VERSION")))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 pub fn open_release_url(url: String) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
     let trimmed = url.trim();
-    if !trimmed.starts_with(ALLOWED_RELEASE_URL_PREFIX)
-        || trimmed.contains(['"', '&', '|', '<', '>', ';', '\r', '\n'])
-    {
+    if !is_safe_release_url(trimmed) {
         return Err("Недопустимая ссылка релиза".to_string());
     }
-    Command::new("cmd.exe")
-        .args(["/C", "start", "", trimmed])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|e| format!("Не удалось открыть браузер: {}", e))?;
+    let open_w = to_wide_null("open");
+    let url_w = to_wide_null(trimmed);
+    let res = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            open_w.as_ptr(),
+            url_w.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (res as isize) <= 32 {
+        return Err(format!("Не удалось открыть браузер (код {})", res as isize));
+    }
     Ok(())
 }
 
 #[tauri::command]
-pub fn export_profiles_dialog(state: State<'_, AppState>) -> Result<ActionFeedback, String> {
-    let picked = rfd::FileDialog::new()
-        .add_filter("JSON профили GameFocus", &["json"])
-        .set_file_name("gamefocus-profiles.json")
-        .set_title("Экспорт профилей и правил GameFocus")
-        .save_file();
-    let Some(path) = picked else {
-        return Ok(ActionFeedback {
-            ok: false,
-            message: String::new(),
+pub async fn export_profiles_dialog(app: AppHandle) -> Result<ActionFeedback, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let picked = rfd::FileDialog::new()
+            .add_filter("JSON профили GameFocus", &["json"])
+            .set_file_name("gamefocus-profiles.json")
+            .set_title("Экспорт профилей и правил GameFocus")
+            .save_file();
+        let Some(path) = picked else {
+            return Ok(ActionFeedback {
+                ok: false,
+                message: String::new(),
+                config: None,
+                discord_stats: None,
+            });
+        };
+        let state = app.state::<AppState>();
+        let cfg = state
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .config
+            .clone();
+        state.config_service.export_profiles_to(&path, &cfg)?;
+        Ok(ActionFeedback {
+            ok: true,
+            message: format!("Профили экспортированы: {}", path.display()),
             config: None,
             discord_stats: None,
-        });
-    };
-    let cfg = state.inner.lock().unwrap().config.clone();
-    state.config_service.export_profiles_to(&path, &cfg)?;
-    Ok(ActionFeedback {
-        ok: true,
-        message: format!("Профили экспортированы: {}", path.display()),
-        config: None,
-        discord_stats: None,
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn import_profiles_dialog(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<ActionFeedback, String> {
-    let picked = rfd::FileDialog::new()
-        .add_filter("JSON профили GameFocus", &["json"])
-        .set_title("Импорт профилей и правил GameFocus")
-        .pick_file();
-    let Some(path) = picked else {
-        return Ok(ActionFeedback {
-            ok: false,
-            message: String::new(),
-            config: None,
+pub async fn import_profiles_dialog(app: AppHandle) -> Result<ActionFeedback, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let picked = rfd::FileDialog::new()
+            .add_filter("JSON профили GameFocus", &["json"])
+            .set_title("Импорт профилей и правил GameFocus")
+            .pick_file();
+        let Some(path) = picked else {
+            return Ok(ActionFeedback {
+                ok: false,
+                message: String::new(),
+                config: None,
+                discord_stats: None,
+            });
+        };
+        let state = app.state::<AppState>();
+        let current = state
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .config
+            .clone();
+        let loaded = state.config_service.import_profiles_from(&path, &current)?;
+        let (saved, _, _, _) = persist_and_apply_config(&app, &state, loaded, true)?;
+        Ok(ActionFeedback {
+            ok: true,
+            message: "Профили и правила успешно импортированы".to_string(),
+            config: Some(saved),
             discord_stats: None,
-        });
-    };
-    let current = state.inner.lock().unwrap().config.clone();
-    let loaded = state.config_service.import_profiles_from(&path, &current)?;
-    let (saved, _, _, _) = persist_and_apply_config(&app, &state, loaded, true)?;
-    Ok(ActionFeedback {
-        ok: true,
-        message: "Профили и правила успешно импортированы".to_string(),
-        config: Some(saved),
-        discord_stats: None,
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 pub fn test_hud_toast(state: State<'_, AppState>) -> ActionFeedback {
-    let snap = state.inner.lock().unwrap().latest_snapshot.clone();
+    let snap = state
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .latest_snapshot
+        .clone();
     let avail = snap.available_physical_memory_mb;
     let ram_text = if avail >= 1024 {
         format!("{:.1} ГБ", (avail as f64) / 1024.0)
@@ -901,53 +1097,77 @@ pub struct DiagnosticToggleResponse {
 }
 
 #[tauri::command]
-pub fn run_system_diagnostics(state: State<'_, AppState>) -> Vec<DiagnosticCheckItem> {
-    let high_timer = state.inner.lock().unwrap().config.high_timer_resolution_in_game;
-    let pps = PowerPlanService;
-    SystemDiagnosticsService.run_all_with_timer_flag(&pps, high_timer)
+pub async fn run_system_diagnostics(app: AppHandle) -> Result<Vec<DiagnosticCheckItem>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let high_timer = state
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .config
+            .high_timer_resolution_in_game;
+        let pps = PowerPlanService;
+        SystemDiagnosticsService.run_all_with_timer_flag(&pps, high_timer)
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn apply_diagnostic_action(
+pub async fn apply_diagnostic_action(
     app: AppHandle,
-    state: State<'_, AppState>,
     action_id: String,
     enable: bool,
 ) -> Result<DiagnosticToggleResponse, String> {
-    let pps = PowerPlanService;
-    if action_id == "timer_resolution" {
-        let mut cfg = state.inner.lock().unwrap().config.clone();
-        cfg.high_timer_resolution_in_game = enable;
-        let (saved, _, _, _) = persist_and_apply_config(&app, &state, cfg, true)?;
-        let msg = if enable {
-            "Автопереключение системного таймера 0.5 мс в играх включено".to_string()
-        } else {
-            "Автопереключение системного таймера 0.5 мс в играх выключено".to_string()
-        };
-        state.monitor.log_external_message(&msg);
-        let items = SystemDiagnosticsService.run_all_with_timer_flag(&pps, enable);
-        return Ok(DiagnosticToggleResponse {
-            ok: true,
-            message: msg,
-            requires_reboot: false,
-            items,
-            config: Some(saved),
-        });
-    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let pps = PowerPlanService;
+        if action_id == "timer_resolution" {
+            let mut cfg = state
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .config
+                .clone();
+            cfg.high_timer_resolution_in_game = enable;
+            let (saved, _, _, _) = persist_and_apply_config(&app, &state, cfg, true)?;
+            let msg = if enable {
+                "Автопереключение системного таймера 0.5 мс в играх включено".to_string()
+            } else {
+                "Автопереключение системного таймера 0.5 мс в играх выключено".to_string()
+            };
+            state.monitor.log_external_message(&msg);
+            let items = SystemDiagnosticsService.run_all_with_timer_flag(&pps, enable);
+            return Ok(DiagnosticToggleResponse {
+                ok: true,
+                message: msg,
+                requires_reboot: false,
+                items,
+                config: Some(saved),
+            });
+        }
 
-    let outcome = SystemDiagnosticsService.apply_action(&action_id, enable, &pps);
-    if !outcome.message.is_empty() {
-        state.monitor.log_external_message(&outcome.message);
-    }
-    let high_timer = state.inner.lock().unwrap().config.high_timer_resolution_in_game;
-    let items = SystemDiagnosticsService.run_all_with_timer_flag(&pps, high_timer);
-    Ok(DiagnosticToggleResponse {
-        ok: outcome.ok,
-        message: outcome.message,
-        requires_reboot: outcome.requires_reboot,
-        items,
-        config: None,
+        let outcome = SystemDiagnosticsService.apply_action(&action_id, enable, &pps);
+        if !outcome.message.is_empty() {
+            state.monitor.log_external_message(&outcome.message);
+        }
+        let high_timer = state
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .config
+            .high_timer_resolution_in_game;
+        let items = SystemDiagnosticsService.run_all_with_timer_flag(&pps, high_timer);
+        Ok(DiagnosticToggleResponse {
+            ok: outcome.ok,
+            message: outcome.message,
+            requires_reboot: outcome.requires_reboot,
+            items,
+            config: None,
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -958,7 +1178,12 @@ pub fn add_rules_batch(
     action: ThrottleAction,
     note: String,
 ) -> Result<ActionFeedback, String> {
-    let mut cfg = state.inner.lock().unwrap().config.clone();
+    let mut cfg = state
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .config
+        .clone();
     let mut added = 0usize;
     let note_clean = if note.trim().is_empty() {
         "Из итогов сессии".to_string()

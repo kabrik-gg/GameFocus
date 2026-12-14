@@ -9,6 +9,7 @@ pub mod etw_telemetry;
 pub mod foreground_hook;
 pub mod gpu_monitor;
 pub mod gpu_preference;
+pub mod hotkeys;
 pub mod monitor;
 pub mod network_qos;
 pub mod power_plan;
