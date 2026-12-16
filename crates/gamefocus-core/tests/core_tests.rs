@@ -2225,14 +2225,13 @@ fn test_wasapi_audio_group_protection_and_comm_apps() {
     assert!(!mock.suspended.lock().unwrap().contains(&7003));
     assert!(!mock.suspended.lock().unwrap().contains(&7004));
 
-    // Stop audio in Chrome -> entire Chrome group freezes with Work Freeze + trims RAM, while Discord/OBS stay protected.
+    // After audio stops, freeze and trim the windowless Chrome process. Keep its window responsive.
     mock.processes.lock().unwrap()[1].is_playing_audio = false;
     let snap2 = monitor.run_single_tick();
-    assert_eq!(snap2.frozen_work_apps_count, 2);
+    assert_eq!(snap2.frozen_work_apps_count, 1);
     assert!(mock.suspended.lock().unwrap().contains(&7001));
-    assert!(mock.suspended.lock().unwrap().contains(&7002));
+    assert!(!mock.suspended.lock().unwrap().contains(&7002));
     assert!(mock.trimmed.lock().unwrap().contains(&7001));
-    assert!(mock.trimmed.lock().unwrap().contains(&7002));
     assert!(!mock.throttled.lock().unwrap().contains_key(&7003));
     assert!(!mock.throttled.lock().unwrap().contains_key(&7004));
 }
@@ -2348,9 +2347,9 @@ fn test_work_to_game_freeze_instant_alt_tab_unfreeze_and_updater_pause() {
 
     let snap1 = monitor.run_single_tick();
     assert!(snap1.is_game_mode_active);
-    assert_eq!(snap1.frozen_work_apps_count, 2);
+    assert_eq!(snap1.frozen_work_apps_count, 1);
     assert_eq!(snap1.paused_updaters_count, 1);
-    assert!(mock.suspended.lock().unwrap().contains(&8001));
+    assert!(!mock.suspended.lock().unwrap().contains(&8001));
     assert!(mock.suspended.lock().unwrap().contains(&8002));
     assert!(mock.suspended.lock().unwrap().contains(&8003));
     // Session 0 updater must be clamped to Idle (never suspended!)
@@ -2362,12 +2361,12 @@ fn test_work_to_game_freeze_instant_alt_tab_unfreeze_and_updater_pause() {
 
     // Instant Alt+Tab into VS Code main window (pid 8001) BEFORE next monitor tick:
     let resumed = monitor.handle_foreground_change(8001);
-    assert_eq!(resumed, 2);
+    assert_eq!(resumed, 1);
     assert!(!mock.suspended.lock().unwrap().contains(&8001));
     assert!(!mock.suspended.lock().unwrap().contains(&8002));
     {
         let fast = mock.fast_resumed.lock().unwrap();
-        assert!(fast.contains(&8001));
+        assert!(!fast.contains(&8001));
         assert!(fast.contains(&8002));
     }
 
@@ -2383,8 +2382,8 @@ fn test_work_to_game_freeze_instant_alt_tab_unfreeze_and_updater_pause() {
     // After 10s cooldown expires (+12s), VS Code is frozen again while user stays in-game.
     *clock.lock().unwrap() += chrono::Duration::seconds(12);
     let snap3 = monitor.run_single_tick();
-    assert_eq!(snap3.frozen_work_apps_count, 2);
-    assert!(mock.suspended.lock().unwrap().contains(&8001));
+    assert_eq!(snap3.frozen_work_apps_count, 1);
+    assert!(!mock.suspended.lock().unwrap().contains(&8001));
     assert!(mock.suspended.lock().unwrap().contains(&8002));
 }
 
@@ -2783,6 +2782,7 @@ fn test_work_to_game_freeze_process_tree_and_instant_alt_tab_unfreeze() {
     cfg.monitoring_enabled = true;
     cfg.restore_delay_seconds = 0;
     cfg.work_to_game_freeze_enabled = true;
+    cfg.unthrottle_foreground_app = true;
     cfg.pause_background_updaters_in_game = false;
     cfg.smart_trim_enabled = true;
     cfg.smart_trim_on_game_start = false;
@@ -2905,8 +2905,12 @@ fn test_work_to_game_freeze_process_tree_and_instant_alt_tab_unfreeze() {
 
     let snap1 = monitor.run_single_tick();
     assert!(snap1.is_game_mode_active);
-    assert_eq!(snap1.frozen_work_apps_count, 3);
-    assert!(mock.suspended.lock().unwrap().contains(&9101));
+    assert_eq!(snap1.frozen_work_apps_count, 2);
+    assert_eq!(
+        mock.throttled.lock().unwrap().get(&9101),
+        Some(&ThrottleAction::Idle)
+    );
+    assert!(!mock.suspended.lock().unwrap().contains(&9101));
     assert!(mock.suspended.lock().unwrap().contains(&9102));
     assert!(mock.suspended.lock().unwrap().contains(&9103));
     assert!(!mock.suspended.lock().unwrap().contains(&9104));
@@ -2915,9 +2919,9 @@ fn test_work_to_game_freeze_process_tree_and_instant_alt_tab_unfreeze() {
     assert!(mock.trimmed.lock().unwrap().contains(&9102));
     assert!(mock.trimmed.lock().unwrap().contains(&9103));
 
-    // Alt+Tab into VS Code (9101) resumes ALL 3 processes in the tree (< 50 ms)
+    // The window owner stays responsive so Windows can focus it and wake both helpers.
     let resumed = monitor.handle_foreground_change(9101);
-    assert_eq!(resumed, 3);
+    assert_eq!(resumed, 2);
     assert!(!mock.suspended.lock().unwrap().contains(&9101));
     assert!(!mock.suspended.lock().unwrap().contains(&9102));
     assert!(!mock.suspended.lock().unwrap().contains(&9103));
@@ -2929,11 +2933,11 @@ fn test_work_to_game_freeze_process_tree_and_instant_alt_tab_unfreeze() {
     assert!(!mock.suspended.lock().unwrap().contains(&9102));
     assert!(!mock.suspended.lock().unwrap().contains(&9103));
 
-    // After 10s cooldown (+12s): whole tree re-freezes cleanly
+    // After the cooldown only the windowless helpers are suspended again.
     *clock.lock().unwrap() += chrono::Duration::seconds(12);
     let snap3 = monitor.run_single_tick();
-    assert_eq!(snap3.frozen_work_apps_count, 3);
-    assert!(mock.suspended.lock().unwrap().contains(&9101));
+    assert_eq!(snap3.frozen_work_apps_count, 2);
+    assert!(!mock.suspended.lock().unwrap().contains(&9101));
     assert!(mock.suspended.lock().unwrap().contains(&9102));
     assert!(mock.suspended.lock().unwrap().contains(&9103));
 }
@@ -3440,7 +3444,7 @@ fn test_vram_freeze_stays_suspended_without_oscillation() {
             process_name: "heavyvram".into(),
             executable_path: Some(r"C:\Apps\heavyvram.exe".into()),
             session_id: 1,
-            has_visible_window: true,
+            has_visible_window: false,
             ..Default::default()
         });
         procs.push(RunningProcessSnapshot {
@@ -3448,7 +3452,7 @@ fn test_vram_freeze_stays_suspended_without_oscillation() {
             process_name: "gpurenderer".into(),
             executable_path: Some(r"C:\Apps\gpurenderer.exe".into()),
             session_id: 1,
-            has_visible_window: true,
+            has_visible_window: false,
             ..Default::default()
         });
     }

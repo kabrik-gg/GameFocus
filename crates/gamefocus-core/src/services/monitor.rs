@@ -1811,6 +1811,16 @@ impl GameMonitorService {
                 }
             }
 
+            // Windows must be able to activate the window before the foreground hook can
+            // resume its suspended helpers. Keep the window owner responsive.
+            if target_action == ThrottleAction::Suspend
+                && config.unthrottle_foreground_app
+                && proc_snap.has_visible_window
+            {
+                target_action = ThrottleAction::Idle;
+                reason_tag.clear();
+            }
+
             if target_action == ThrottleAction::Ignore {
                 if let Some(existing) = eng.throttled_by_pid.remove(&proc_snap.pid) {
                     self.restore_tracked_process(&existing);
