@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use windows_sys::Win32::System::Registry::HKEY_CURRENT_USER;
 
@@ -9,6 +10,7 @@ const DEFAULT_GPU_REG_PATH: &str = r"SOFTWARE\Microsoft\DirectX\UserGpuPreferenc
 #[derive(Debug, Clone)]
 pub struct GpuPreferenceService {
     registry_key_path: String,
+    update_lock: Arc<Mutex<()>>,
 }
 
 impl Default for GpuPreferenceService {
@@ -22,6 +24,7 @@ impl GpuPreferenceService {
         Self {
             registry_key_path: registry_key_path
                 .unwrap_or_else(|| DEFAULT_GPU_REG_PATH.to_string()),
+            update_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -33,24 +36,51 @@ impl GpuPreferenceService {
         else {
             return false;
         };
-        val.to_lowercase().contains("gpupreference=2")
+        val.split(';').find_map(gpu_preference_field) == Some("2")
     }
 
     pub fn set_high_performance(&self, executable_path: Option<&str>, enabled: bool) -> bool {
+        self.update_preference(executable_path, enabled, false)
+    }
+
+    /// Apply a persistent Windows default only when the executable has no GPU preference.
+    pub fn prefer_high_performance_if_unset(&self, executable_path: &str) -> bool {
+        self.update_preference(Some(executable_path), true, true)
+    }
+
+    fn update_preference(&self, executable_path: Option<&str>, enabled: bool, only_if_unset: bool) -> bool {
         let Some(full_path) = normalize_full_path(executable_path) else {
             return false;
         };
+        let _guard = self.update_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let current = reg_read_string(HKEY_CURRENT_USER, &self.registry_key_path, &full_path)
+            .unwrap_or_default();
+        let existing = current.split(';').find_map(gpu_preference_field);
+        if only_if_unset && existing.is_some() {
+            return false;
+        }
+        if (enabled && existing == Some("2")) || (!enabled && existing != Some("2")) {
+            return true;
+        }
+
+        let mut fields: Vec<_> = current.split(';')
+            .filter(|field| !field.trim().is_empty() && gpu_preference_field(field).is_none())
+            .collect();
         if enabled {
-            reg_write_string(
-                HKEY_CURRENT_USER,
-                &self.registry_key_path,
-                &full_path,
-                "GpuPreference=2;",
-            )
-        } else {
+            fields.push("GpuPreference=2");
+        }
+        if fields.is_empty() {
             reg_delete_value(HKEY_CURRENT_USER, &self.registry_key_path, &full_path)
+        } else {
+            let updated = fields.join(";") + ";";
+            reg_write_string(HKEY_CURRENT_USER, &self.registry_key_path, &full_path, &updated)
         }
     }
+}
+
+fn gpu_preference_field(field: &str) -> Option<&str> {
+    let (key, value) = field.split_once('=')?;
+    key.trim().eq_ignore_ascii_case("GpuPreference").then_some(value.trim())
 }
 
 fn normalize_full_path(path: Option<&str>) -> Option<String> {

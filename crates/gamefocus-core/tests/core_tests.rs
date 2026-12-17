@@ -68,10 +68,12 @@ struct MockProcessController {
     boosted: Mutex<HashSet<u32>>,
     trimmed: Mutex<HashSet<u32>>,
     restored: Mutex<Vec<u32>>,
+    restored_power_throttling: Mutex<Vec<ProcessPowerThrottlingState>>,
     mem_load: Mutex<i32>,
     fg_window: Mutex<Option<ForegroundWindowInfo>>,
     fg_pid: Mutex<Option<u32>>,
     fail_resume: Mutex<HashSet<u32>>,
+    fail_restore: Mutex<HashSet<u32>>,
 }
 
 impl MockProcessController {
@@ -85,10 +87,12 @@ impl MockProcessController {
             boosted: Mutex::new(HashSet::new()),
             trimmed: Mutex::new(HashSet::new()),
             restored: Mutex::new(Vec::new()),
+            restored_power_throttling: Mutex::new(Vec::new()),
             mem_load: Mutex::new(50),
             fg_window: Mutex::new(None),
             fg_pid: Mutex::new(None),
             fail_resume: Mutex::new(HashSet::new()),
+            fail_restore: Mutex::new(HashSet::new()),
         }
     }
 }
@@ -175,13 +179,18 @@ impl ProcessController for MockProcessController {
         self.trimmed.lock().unwrap().insert(pid);
         12.5
     }
-    fn resume_process_fast(&self, pid: u32) -> bool {
-        if self.fail_resume.lock().unwrap().contains(&pid) {
+    fn resume_process_fast(&self, pid: u32, start_time_utc: chrono::DateTime<Utc>) -> bool {
+        if self.query_process_start_time(pid) != Some(start_time_utc)
+            || self.fail_resume.lock().unwrap().contains(&pid)
+        {
             return false;
         }
         self.suspended.lock().unwrap().remove(&pid);
         self.fast_resumed.lock().unwrap().push(pid);
         true
+    }
+    fn query_process_start_time(&self, pid: u32) -> Option<chrono::DateTime<Utc>> {
+        self.processes.lock().unwrap().iter().find(|p| p.pid == pid)?.start_time_utc
     }
     fn query_process_name_by_pid(&self, pid: u32) -> Option<String> {
         self.processes
@@ -195,7 +204,13 @@ impl ProcessController for MockProcessController {
         true
     }
     fn restore_process(&self, request: &RestoreProcessRequest) -> bool {
+        if self.fail_restore.lock().unwrap().contains(&request.pid) {
+            return false;
+        }
         self.restored.lock().unwrap().push(request.pid);
+        if let Some(original) = request.original_power_throttling {
+            self.restored_power_throttling.lock().unwrap().push(original);
+        }
         self.throttled.lock().unwrap().remove(&request.pid);
         self.throttled_cpu_sets.lock().unwrap().remove(&request.pid);
         self.suspended.lock().unwrap().remove(&request.pid);
@@ -570,10 +585,21 @@ fn test_gpu_preference_temp_registry_key() {
     let gpu = GpuPreferenceService::new(Some(subkey.into()));
     let fake_exe = r"C:\Games\Test\Game.exe";
 
+    use gamefocus_core::native::win32::{reg_read_string, reg_write_string};
+
+    assert!(reg_write_string(HKEY_CURRENT_USER, subkey, fake_exe, "AutoHDR=1;GpuPreference=1;X=abc;"));
+    assert!(!gpu.prefer_high_performance_if_unset(fake_exe));
+    assert!(!gpu.is_high_performance_enabled(Some(fake_exe)));
+    assert!(gpu.set_high_performance(Some(fake_exe), false));
+    assert_eq!(reg_read_string(HKEY_CURRENT_USER, subkey, fake_exe).as_deref(), Some("AutoHDR=1;GpuPreference=1;X=abc;"));
+
     assert!(gpu.set_high_performance(Some(fake_exe), true));
     assert!(gpu.is_high_performance_enabled(Some(fake_exe)));
+    assert_eq!(reg_read_string(HKEY_CURRENT_USER, subkey, fake_exe).as_deref(), Some("AutoHDR=1;X=abc;GpuPreference=2;"));
     assert!(gpu.set_high_performance(Some(fake_exe), false));
     assert!(!gpu.is_high_performance_enabled(Some(fake_exe)));
+    assert_eq!(reg_read_string(HKEY_CURRENT_USER, subkey, fake_exe).as_deref(), Some("AutoHDR=1;X=abc;"));
+    assert!(gpu.prefer_high_performance_if_unset(fake_exe));
     let _ = reg_delete_value(HKEY_CURRENT_USER, subkey, fake_exe);
 }
 
@@ -669,17 +695,22 @@ fn test_torrent_control_mock_servers() {
     // Transmission 409 + retry
     let tr_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let tr_port = tr_listener.local_addr().unwrap().port();
-    thread::spawn(move || {
-        let mut first = true;
-        for stream in tr_listener.incoming().take(4) {
+    let server = thread::spawn(move || {
+        for (index, stream) in tr_listener.incoming().take(5).enumerate() {
             let Ok(mut s) = stream else { break };
-            let _ = read_http_request(&mut s);
-            if first {
-                first = false;
+            let request = read_http_request(&mut s);
+            if index >= 3 {
+                assert!(request.contains("torrent-start"));
+            }
+            if index == 0 {
                 let resp = "HTTP/1.1 409 Conflict\r\nX-Transmission-Session-Id: sess123\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                 let _ = s.write_all(resp.as_bytes());
             } else {
-                let body = r#"{"result":"success","arguments":{"alt-speed-enabled":false}}"#;
+                let body = match index {
+                    1 => r#"{"result":"success","arguments":{"alt-speed-enabled":false}}"#,
+                    4 => r#"{"result":"success"}"#,
+                    _ => r#"{"result":"access denied"}"#,
+                };
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
@@ -696,17 +727,33 @@ fn test_torrent_control_mock_servers() {
     cfg.torrent_web_ui_url = format!("http://127.0.0.1:{}", tr_port);
     let (ok2, msg2) = tc.test_connection(&cfg);
     assert!(ok2, "{}", msg2);
+    assert!(!tc.test_connection(&cfg).0);
+    let pending = gamefocus_core::services::torrent::TorrentRecoverySnapshot {
+        client_type: "Transmission".into(),
+        web_ui_url: cfg.torrent_web_ui_url.clone(),
+        transmission_paused_ids: vec![7],
+        ..Default::default()
+    };
+    tc.restore_from_snapshot(&pending, &cfg);
+    assert_eq!(tc.recovery_snapshot().unwrap().transmission_paused_ids, vec![7]);
+    tc.restore(&cfg);
+    assert!(tc.recovery_snapshot().is_none());
+    server.join().unwrap();
 }
 
 #[test]
 fn test_recovery_state_service() {
     let dir = temp_test_dir("Recovery");
     let rec = RecoveryStateService::new(Some(dir.clone()));
+    let original_eco_qos = ProcessPowerThrottlingState { version: 1, control_mask: 1, state_mask: 1 };
     rec.save_state(&ActiveRecoveryState {
+        secondary_monitors_disabled: true,
+        original_display_topology: Some(2),
         processes: vec![ModifiedProcessRecoveryRecord {
             pid: 4242,
             process_name: "demo".into(),
             was_suspended: true,
+            original_power_throttling: Some(original_eco_qos),
             original_priority_class: NORMAL_PRIORITY_CLASS,
             ..Default::default()
         }],
@@ -714,10 +761,22 @@ fn test_recovery_state_service() {
     });
     assert!(rec.state_file_path.exists());
 
+    let loaded = rec.load_state().unwrap().unwrap();
+    assert_eq!(loaded.original_display_topology, Some(2));
+    assert_eq!(loaded.processes[0].original_power_throttling.unwrap().state_mask, 1);
+
     let mock = MockProcessController::new();
     let recovered = rec.recover_from_crash(&mock, None, None, None, None, None);
     assert_eq!(recovered, 1);
-    assert!(!rec.state_file_path.exists());
+    let remaining = rec.load_state().unwrap().unwrap();
+    assert!(remaining.processes.is_empty());
+    assert_eq!(remaining.original_display_topology, Some(2));
+    assert_eq!(mock.restored_power_throttling.lock().unwrap()[0].state_mask, 1);
+
+    fs::write(&rec.state_file_path, r#"{"Processes":[{"Pid":4242}],"SecondaryMonitorsDisabled":true}"#).unwrap();
+    let legacy = rec.load_state().unwrap().unwrap();
+    assert!(legacy.original_display_topology.is_none());
+    assert!(legacy.processes[0].original_power_throttling.is_none());
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -797,8 +856,31 @@ fn test_live_win32_process_controller_throttle_boost_trim_restore() {
         }
     }
 
+    let started = ctrl.query_process_start_time(pid).expect("process creation time");
+    let wrong_start = started - chrono::Duration::seconds(1);
+    let freeze = ctrl.apply_throttle(
+        pid,
+        &ThrottleOptions {
+            action: ThrottleAction::Suspend,
+            lower_io_priority: false,
+            lower_memory_priority: false,
+            restrict_cpu_set_ids: None,
+            known_original_memory_priority: None,
+            known_original_cpu_set_ids: None,
+        },
+        None,
+        None,
+        None,
+        false,
+    );
+    let mismatched_resume = ctrl.resume_process_fast(pid, wrong_start);
+    let matching_resume = ctrl.resume_process_fast(pid, started);
+
     let _ = child.kill();
     let _ = child.wait();
+    assert!(freeze.is_suspended);
+    assert!(!mismatched_resume);
+    assert!(matching_resume);
 }
 
 #[test]
@@ -1528,6 +1610,25 @@ fn test_network_qos_policy_state_helpers() {
     let qos = NetworkQoSService::default();
     assert!(!qos.has_active_policies());
     assert!(!qos.has_active_game_dscp());
+}
+
+#[test]
+fn test_session_event_allows_signal_and_rejects_reuse() {
+    use gamefocus_core::native::win32::{create_user_session_event, random_hex_128, to_wide_null};
+    use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{OpenEventW, SetEvent, WaitForSingleObject};
+
+    let name = format!(r"Local\GameFocusTest_{}", random_hex_128());
+    let event = create_user_session_event(&name).expect("create named event with explicit ACL");
+    assert!(create_user_session_event(&name).is_none());
+    assert_eq!(unsafe { WaitForSingleObject(event.0, 0) }, WAIT_TIMEOUT);
+
+    let wide_name = to_wide_null(&name);
+    let installer_handle = ScopedHandle(unsafe { OpenEventW(2, 0, wide_name.as_ptr()) });
+    assert!(installer_handle.is_valid());
+    assert_ne!(unsafe { SetEvent(installer_handle.0) }, 0);
+    assert_eq!(unsafe { WaitForSingleObject(event.0, 1000) }, WAIT_OBJECT_0);
+    assert!(create_user_session_event("Global\\GameFocusTest").is_none());
 }
 
 #[test]
@@ -2292,7 +2393,7 @@ fn test_work_to_game_freeze_instant_alt_tab_unfreeze_and_updater_pause() {
             process_name: "code".into(),
             executable_path: Some(r"C:\Users\Test\AppData\Local\Programs\Microsoft VS Code\Code.exe".into()),
             session_id: 1,
-            start_time_utc: None,
+            start_time_utc: Some(Utc::now()),
             cpu_total_time_ms: 0.0,
             working_set_mb: 400.0,
             has_visible_window: true,
@@ -2306,7 +2407,7 @@ fn test_work_to_game_freeze_instant_alt_tab_unfreeze_and_updater_pause() {
             process_name: "code".into(),
             executable_path: Some(r"C:\Users\Test\AppData\Local\Programs\Microsoft VS Code\Code.exe".into()),
             session_id: 1,
-            start_time_utc: None,
+            start_time_utc: Some(Utc::now()),
             cpu_total_time_ms: 0.0,
             working_set_mb: 650.0,
             has_visible_window: false,
@@ -2793,6 +2894,8 @@ fn test_work_to_game_freeze_process_tree_and_instant_alt_tab_unfreeze() {
     assert!(cfg.auto_unload_ui_in_game);
     assert!(cfg.low_ram_webview_mode);
 
+    cfg.rules.push(AppRule::new("secondary_ui", ThrottleAction::Ignore, ""));
+
     let games = vec![GameEntry {
         id: "steam:treegame".into(),
         name: "Tree Game".into(),
@@ -2823,7 +2926,7 @@ fn test_work_to_game_freeze_process_tree_and_instant_alt_tab_unfreeze() {
             process_name: "treegame".into(),
             executable_path: Some(r"D:\Games\TreeGame\treegame.exe".into()),
             session_id: 1,
-            start_time_utc: None,
+            start_time_utc: Some(start),
             cpu_total_time_ms: 0.0,
             working_set_mb: 1500.0,
             has_visible_window: true,
@@ -2837,7 +2940,7 @@ fn test_work_to_game_freeze_process_tree_and_instant_alt_tab_unfreeze() {
             process_name: "code".into(),
             executable_path: Some(r"C:\Users\Test\AppData\Local\Programs\Microsoft VS Code\Code.exe".into()),
             session_id: 1,
-            start_time_utc: None,
+            start_time_utc: Some(start),
             cpu_total_time_ms: 0.0,
             working_set_mb: 420.0,
             has_visible_window: true,
@@ -2851,7 +2954,7 @@ fn test_work_to_game_freeze_process_tree_and_instant_alt_tab_unfreeze() {
             process_name: "language_server".into(),
             executable_path: None,
             session_id: 1,
-            start_time_utc: None,
+            start_time_utc: Some(start),
             cpu_total_time_ms: 0.0,
             working_set_mb: 310.0,
             has_visible_window: false,
@@ -2865,7 +2968,7 @@ fn test_work_to_game_freeze_process_tree_and_instant_alt_tab_unfreeze() {
             process_name: "node".into(),
             executable_path: None,
             session_id: 1,
-            start_time_utc: None,
+            start_time_utc: Some(start),
             cpu_total_time_ms: 0.0,
             working_set_mb: 180.0,
             has_visible_window: false,
@@ -2874,12 +2977,21 @@ fn test_work_to_game_freeze_process_tree_and_instant_alt_tab_unfreeze() {
             is_playing_audio: false,
         },
         RunningProcessSnapshot {
+            pid: 9106,
+            parent_pid: 9101,
+            process_name: "secondary_ui".into(),
+            session_id: 1,
+            start_time_utc: Some(start),
+            has_visible_window: true,
+            ..Default::default()
+        },
+        RunningProcessSnapshot {
             pid: 9104,
             parent_pid: 9101,
             process_name: "powershell".into(),
             executable_path: None,
             session_id: 1,
-            start_time_utc: None,
+            start_time_utc: Some(start),
             cpu_total_time_ms: 0.0,
             working_set_mb: 70.0,
             has_visible_window: false,
@@ -2893,7 +3005,7 @@ fn test_work_to_game_freeze_process_tree_and_instant_alt_tab_unfreeze() {
             process_name: "helper_audio".into(),
             executable_path: None,
             session_id: 1,
-            start_time_utc: None,
+            start_time_utc: Some(start),
             cpu_total_time_ms: 0.0,
             working_set_mb: 40.0,
             has_visible_window: false,
@@ -2920,7 +3032,7 @@ fn test_work_to_game_freeze_process_tree_and_instant_alt_tab_unfreeze() {
     assert!(mock.trimmed.lock().unwrap().contains(&9103));
 
     // The window owner stays responsive so Windows can focus it and wake both helpers.
-    let resumed = monitor.handle_foreground_change(9101);
+    let resumed = monitor.handle_foreground_change(9106);
     assert_eq!(resumed, 2);
     assert!(!mock.suspended.lock().unwrap().contains(&9101));
     assert!(!mock.suspended.lock().unwrap().contains(&9102));
@@ -2933,6 +3045,12 @@ fn test_work_to_game_freeze_process_tree_and_instant_alt_tab_unfreeze() {
     assert!(!mock.suspended.lock().unwrap().contains(&9102));
     assert!(!mock.suspended.lock().unwrap().contains(&9103));
 
+    // A poll keeps the group awake even after the hook cooldown expired.
+    *mock.fg_pid.lock().unwrap() = Some(9106);
+    *clock.lock().unwrap() += chrono::Duration::seconds(12);
+    assert_eq!(monitor.run_single_tick().frozen_work_apps_count, 0);
+    *mock.fg_pid.lock().unwrap() = Some(9000);
+
     // After the cooldown only the windowless helpers are suspended again.
     *clock.lock().unwrap() += chrono::Duration::seconds(12);
     let snap3 = monitor.run_single_tick();
@@ -2940,6 +3058,12 @@ fn test_work_to_game_freeze_process_tree_and_instant_alt_tab_unfreeze() {
     assert!(!mock.suspended.lock().unwrap().contains(&9101));
     assert!(mock.suspended.lock().unwrap().contains(&9102));
     assert!(mock.suspended.lock().unwrap().contains(&9103));
+
+    // The hook can race with PID reuse in a helper before the next poll.
+    mock.processes.lock().unwrap().iter_mut().find(|p| p.pid == 9103).unwrap()
+        .start_time_utc = Some(start + chrono::Duration::seconds(1));
+    assert_eq!(monitor.handle_foreground_change(9106), 1);
+    assert_eq!(mock.fast_resumed.lock().unwrap().iter().filter(|&&pid| pid == 9103).count(), 1);
 }
 
 #[test]
@@ -3444,6 +3568,7 @@ fn test_vram_freeze_stays_suspended_without_oscillation() {
             process_name: "heavyvram".into(),
             executable_path: Some(r"C:\Apps\heavyvram.exe".into()),
             session_id: 1,
+            start_time_utc: Some(Utc::now()),
             has_visible_window: false,
             ..Default::default()
         });
@@ -3621,10 +3746,31 @@ fn test_config_dpapi_password_and_export_redaction() {
     let dir = temp_test_dir("dpapi_cfg");
     let svc = ConfigService::new(Some(dir.clone()));
 
-    let cfg = AppConfig {
+    let local_id = r"gamebar:C:\Users\TestUser\Games\Game.exe";
+    let mut cfg = AppConfig {
+        torrent_web_ui_url: "https://games.example/api?key=SYNTHETIC_QUERY_MARKER".into(),
+        torrent_username: "SyntheticTestUser".into(),
         torrent_password: "super_secret_password".into(),
+        torrent_control_enabled: true,
+        manual_games: vec![GameEntry {
+            id: "manual:sample".into(),
+            name: "Sample Game".into(),
+            executable_path: Some(r"C:\Users\TestUser\Games\Game.exe".into()),
+            install_directory: Some(r"C:\Users\TestUser\Games".into()),
+            is_manual: true,
+            ..Default::default()
+        }],
         ..Default::default()
     };
+    cfg.enabled_discovered_game_ids.insert(local_id.into());
+    cfg.game_profiles.insert(local_id.into(), GameProfileMode::Competitive);
+    cfg.game_profile_overrides.insert(local_id.into(), GameProfileOverride {
+        mode: GameProfileMode::Competitive,
+        boost_game_priority: Some(true),
+        ..Default::default()
+    });
+    cfg.per_game_rules.insert(local_id.into(), vec![AppRule::new("sample", ThrottleAction::Idle, "")]);
+    cfg.game_profiles.insert("manual:sample".into(), GameProfileMode::Relaxed);
     svc.save(&cfg).expect("save should succeed");
 
     let raw_json = fs::read_to_string(dir.join("config.json")).unwrap();
@@ -3639,6 +3785,28 @@ fn test_config_dpapi_password_and_export_redaction() {
     let exported_json = fs::read_to_string(&export_path).unwrap();
     assert!(!exported_json.contains("super_secret_password"));
     assert!(!exported_json.contains("dpapi:"));
+    assert!(!exported_json.contains("SyntheticTestUser"));
+    assert!(!exported_json.contains("SYNTHETIC_QUERY_MARKER"));
+    assert!(!exported_json.contains("TestUser"));
+    assert!(!exported_json.contains("gamebar:"));
+    let exported: AppConfig = serde_json::from_str(&exported_json).unwrap();
+    assert_eq!(exported.torrent_web_ui_url, AppConfig::default().torrent_web_ui_url);
+    assert!(!exported.torrent_control_enabled);
+    assert_eq!(exported.manual_games[0].executable_names, ["game"]);
+    assert!(exported.manual_games[0].executable_path.is_none());
+    assert_eq!(exported.game_profiles.len(), 1);
+    assert!(exported.game_profile_overrides.is_empty());
+    assert!(exported.per_game_rules.is_empty());
+    assert!(exported.enabled_discovered_game_ids.is_empty());
+    assert_eq!(svc.load().torrent_web_ui_url, cfg.torrent_web_ui_url);
+
+    let profiles_path = dir.join("profiles.json");
+    svc.export_profiles_to(&profiles_path, &loaded).unwrap();
+    let profiles = ConfigService::read_profiles_import(&profiles_path, &AppConfig::default()).unwrap();
+    assert_eq!(profiles.game_profiles.len(), 1);
+    assert!(profiles.game_profiles.contains_key("manual:sample"));
+    assert!(profiles.per_game_rules.is_empty());
+    assert!(profiles.game_profile_overrides.is_empty());
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -3681,7 +3849,7 @@ fn test_discord_subpath_non_game_filter_and_disabled_game_no_fallback() {
         process_name: "game".into(),
         executable_path: Some(r"C:\Games\coolgame\game.exe".into()),
         session_id: 1,
-        start_time_utc: None,
+        start_time_utc: Some(Utc::now()),
         cpu_total_time_ms: 100.0,
         working_set_mb: 1200.0,
         has_visible_window: true,
@@ -4008,7 +4176,7 @@ fn test_foreground_change_respects_unthrottle_flag_and_failed_resume() {
             process_name: "code".into(),
             executable_path: Some(r"C:\Apps\Code.exe".into()),
             session_id: 1,
-            start_time_utc: None,
+            start_time_utc: Some(Utc::now()),
             cpu_total_time_ms: 50.0,
             working_set_mb: 400.0,
             has_visible_window: true,
@@ -4359,4 +4527,190 @@ fn test_hotkey_parser_variants() {
     assert_eq!(try_parse_hotkey("F9"), Some((0, VK_F9 as u32)));
     assert_eq!(try_parse_hotkey("Unknown+G"), None);
     assert_eq!(try_parse_hotkey(""), None);
+}
+
+#[test]
+fn test_failed_recovery_is_retained_and_retried_by_monitor() {
+    let dir = temp_test_dir("RecoveryRetry");
+    let recovery = RecoveryStateService::new(Some(dir.clone()));
+    let mock = Arc::new(MockProcessController::new());
+    let controller: Arc<dyn ProcessController> = mock.clone();
+    let now = Arc::new(Mutex::new(Utc::now()));
+    let clock = {
+        let now = Arc::clone(&now);
+        Arc::new(move || *now.lock().unwrap())
+    };
+    let pid = 9750;
+    mock.fail_restore.lock().unwrap().insert(pid);
+    recovery.save_state(&ActiveRecoveryState {
+        processes: vec![ModifiedProcessRecoveryRecord {
+            pid,
+            process_name: "background".into(),
+            was_suspended: true,
+            original_priority_class: NORMAL_PRIORITY_CLASS,
+            ..Default::default()
+        }],
+        original_power_plan_guid: Some("example".into()),
+        ..Default::default()
+    });
+    assert_eq!(
+        recovery.recover_from_crash(controller.as_ref(), None, None, None, None, None),
+        0
+    );
+    let pending = recovery.load_state().unwrap().unwrap();
+    assert!(pending.processes[0].was_suspended);
+    assert_eq!(pending.original_power_plan_guid.as_deref(), Some("example"));
+
+    let monitor = GameMonitorService::new(
+        controller,
+        AppConfig { monitoring_enabled: false, ..AppConfig::default() },
+        Vec::new(),
+        Some(clock),
+        MonitorDependencies { recovery_state_service: Some(recovery.clone()), ..Default::default() },
+    );
+    monitor.run_single_tick();
+    assert!(recovery.load_state().unwrap().unwrap().processes[0].was_suspended);
+    mock.fail_restore.lock().unwrap().remove(&pid);
+    *now.lock().unwrap() += chrono::Duration::seconds(6);
+    monitor.run_single_tick();
+    let pending = recovery.load_state().unwrap().unwrap();
+    assert!(pending.processes.is_empty());
+    assert_eq!(pending.original_power_plan_guid.as_deref(), Some("example"));
+    assert_eq!(*mock.restored.lock().unwrap(), vec![pid]);
+}
+
+#[test]
+fn test_game_exit_keeps_failed_process_restore_in_journal() {
+    let dir = temp_test_dir("ExitRecovery");
+    let recovery = RecoveryStateService::new(Some(dir));
+    let mock = Arc::new(MockProcessController::new());
+    let game = GameEntry {
+        id: "steam:exit-test".into(),
+        name: "Exit test".into(),
+        source: GameSource::Steam,
+        executable_names: vec!["exittest".into()],
+        is_enabled: true,
+        ..Default::default()
+    };
+    let cfg = AppConfig {
+        restore_delay_seconds: 0,
+        monitoring_enabled: true,
+        boost_active_game_priority: false,
+        pro_balance_enabled: false,
+        rules: vec![AppRule {
+            process_name: "testworker".into(),
+            action: ThrottleAction::Suspend,
+            ..AppRule::default()
+        }],
+        ..AppConfig::default()
+    };
+    let monitor = GameMonitorService::new(
+        mock.clone(), cfg, vec![game], None,
+        MonitorDependencies { recovery_state_service: Some(recovery.clone()), ..Default::default() },
+    );
+    let game_pid = 9760;
+    let worker_pid = 9761;
+    *mock.processes.lock().unwrap() = vec![
+        RunningProcessSnapshot { pid: game_pid, session_id: 1, process_name: "exittest".into(), has_visible_window: true, ..Default::default() },
+        RunningProcessSnapshot { pid: worker_pid, session_id: 1, process_name: "testworker".into(), ..Default::default() },
+    ];
+    assert!(monitor.run_single_tick().is_game_mode_active);
+    assert!(mock.suspended.lock().unwrap().contains(&worker_pid));
+    mock.fail_restore.lock().unwrap().insert(worker_pid);
+    mock.processes.lock().unwrap().retain(|process| process.pid != game_pid);
+    assert!(!monitor.run_single_tick().is_game_mode_active);
+    let pending = recovery.load_state().unwrap().unwrap();
+    assert!(pending.processes.iter().any(|process| process.pid == worker_pid && process.was_suspended));
+    mock.fail_restore.lock().unwrap().remove(&worker_pid);
+    monitor.restore_all();
+    assert!(!mock.suspended.lock().unwrap().contains(&worker_pid));
+    assert!(recovery.load_state().unwrap().is_none());
+}
+
+#[test]
+fn test_discovered_game_toggles_apply_without_rescan() {
+    let mock = Arc::new(MockProcessController::new());
+    let mut cfg = AppConfig {
+        monitoring_enabled: true, restore_delay_seconds: 0, ..AppConfig::default()
+    };
+    let game = GameEntry {
+        id: "steam:toggle-test".into(), name: "Toggle test".into(), source: GameSource::Steam,
+        executable_names: vec!["toggletest".into()], is_enabled: true, ..Default::default()
+    };
+    *mock.processes.lock().unwrap() = vec![RunningProcessSnapshot {
+        pid: 9770, session_id: 1, process_name: "toggletest".into(),
+        has_visible_window: true, ..Default::default()
+    }];
+    let monitor = GameMonitorService::new(
+        mock, cfg.clone(), vec![game.clone()], None, MonitorDependencies::default(),
+    );
+    assert!(monitor.run_single_tick().is_game_mode_active);
+    cfg.disabled_discovered_game_ids.insert(game.id.clone());
+    monitor.update_config(cfg.clone());
+    assert!(!monitor.run_single_tick().is_game_mode_active);
+    cfg.disabled_discovered_game_ids.clear();
+    monitor.update_config(cfg.clone());
+    assert!(monitor.run_single_tick().is_game_mode_active);
+    monitor.update_discovered_games(vec![GameEntry { is_enabled: false, ..game.clone() }]);
+    assert!(!monitor.run_single_tick().is_game_mode_active);
+    cfg.enabled_discovered_game_ids.insert(game.id);
+    monitor.update_config(cfg);
+    assert!(monitor.run_single_tick().is_game_mode_active);
+}
+
+#[test]
+fn test_utorrent_partial_pause_and_failed_resume_keep_confirmed_batch() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let mut pause_batches = 0;
+        let mut restore_batches = 0;
+        for stream in listener.incoming().take(8) {
+            let mut socket = stream.unwrap();
+            use std::io::BufRead;
+            let mut reader = std::io::BufReader::new(&mut socket);
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
+            let mut header = String::new();
+            loop {
+                header.clear();
+                if reader.read_line(&mut header).unwrap() == 0 || header == "\r\n" {
+                    break;
+                }
+            }
+            let (status, body) = if request_line.contains("token.html") {
+                (200, "<div id='token'>TOKEN</div>".into())
+            } else if request_line.contains("list=1") {
+                let rows = (0..30).map(|id| format!(r#"["HASH{id:02}",1]"#))
+                    .collect::<Vec<_>>().join(",");
+                (200, format!(r#"{{"torrents":[{rows}]}}"#))
+            } else if request_line.contains("action=pause") {
+                pause_batches += 1;
+                (if pause_batches == 1 { 200 } else { 503 }, "{}".into())
+            } else {
+                assert!(request_line.contains("action=unpause"));
+                assert_eq!(request_line.matches("hash=").count(), 25);
+                restore_batches += 1;
+                (if restore_batches == 1 { 503 } else { 200 }, "{}".into())
+            };
+            write!(socket, "HTTP/1.1 {status} Mock\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    let config = AppConfig {
+        torrent_control_enabled: true,
+        torrent_web_ui_url: address,
+        torrent_client_type: "uTorrent".into(),
+        torrent_action_mode: "PauseAll".into(),
+        ..AppConfig::default()
+    };
+    let mut service = TorrentControlService::default();
+    assert!(service.engage(&config));
+    let snapshot = service.recovery_snapshot().unwrap();
+    assert_eq!(snapshot.paused_hashes.len(), 25);
+    let mut restarted = TorrentControlService::default();
+    restarted.restore_from_snapshot(&snapshot, &config);
+    assert_eq!(restarted.recovery_snapshot().unwrap().paused_hashes, snapshot.paused_hashes);
+    assert!(restarted.restore(&config));
+    assert!(restarted.recovery_snapshot().is_none());
+    server.join().unwrap();
 }

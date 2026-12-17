@@ -29,14 +29,14 @@ impl DoNotDisturbService {
         }
     }
 
-    pub fn restore(&self, original_value: Option<u32>) {
-        if let Some(val) = original_value {
-            let _ = reg_write_dword(
+    pub fn restore(&self, original_value: Option<u32>) -> bool {
+        original_value.is_none_or(|value| {
+            reg_write_dword(
                 HKEY_CURRENT_USER,
                 PUSH_NOTIFICATIONS_KEY_PATH,
                 TOAST_ENABLED_VALUE_NAME,
-                val,
-            );
-        }
+                value,
+            )
+        })
     }
 }

@@ -19,24 +19,33 @@ jobs:
   build:
     if: github.actor == github.repository_owner
     runs-on: windows-latest
+    permissions:
+      contents: read
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       ver: ${{ steps.meta.outputs.ver }}
       prev_tag: ${{ steps.meta.outputs.prev_tag }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Compute release version
         id: meta
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $sortedTags = @(git tag -l "v*" | Where-Object { $_ -match '^v(\d+)\.(\d+)\.(\d+)$' } | Sort-Object { [version]($_ -replace '^v', '') })
-          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+          $releaseTagPattern = '\Av(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\z'
+          $sortedTags = @(git tag -l "v*" | Where-Object {
+            $_ -cmatch $releaseTagPattern -and [version]::TryParse($_.Substring(1), [ref]$null)
+          } | Sort-Object { [version]$_.Substring(1) })
+          if ($env:GITHUB_REF -like 'refs/tags/*') {
             $tag = $env:GITHUB_REF_NAME
+            if ($tag -cnotmatch $releaseTagPattern -or -not [version]::TryParse($tag.Substring(1), [ref]$null)) {
+              throw "Release tags must have the form vMAJOR.MINOR.PATCH."
+            }
             $prevTag = $sortedTags | Where-Object { $_ -ne $tag } | Select-Object -Last 1
           } else {
             $prevTag = $sortedTags | Select-Object -Last 1
@@ -56,19 +65,22 @@ jobs:
               $tag = "v1.0.0"
             }
           }
+          if ($tag -cnotmatch $releaseTagPattern -or -not [version]::TryParse($tag.Substring(1), [ref]$null)) {
+            throw "Could not compute a valid release version."
+          }
           $ver = $tag -replace '^v', ''
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "ver=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "prev_tag=$prevTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable-x86_64-pc-windows-gnu
           components: clippy
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Run tests
         run: cargo test --workspace --locked
@@ -81,78 +93,156 @@ jobs:
           GAMEFOCUS_VERSION: ${{ steps.meta.outputs.ver }}
         run: cargo build --release --locked --bin GameFocus
 
-      - name: Package artifacts
+      - name: Upload binaries for signing
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GameFocus-release-inputs
+          path: |
+            target/release/GameFocus.exe
+            target/release/WebView2Loader.dll
+          if-no-files-found: error
+          retention-days: 2
+
+      - name: Package CI artifacts
+        if: "!(startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')"
         shell: pwsh
+        env:
+          GAMEFOCUS_VERSION: ${{ steps.meta.outputs.ver }}
         run: |
-          $ErrorActionPreference = "Stop"
-          $ver = "${{ steps.meta.outputs.ver }}"
-          New-Item -ItemType Directory -Force -Path dist, stage | Out-Null
-          Copy-Item target/release/GameFocus.exe, target/release/WebView2Loader.dll, README.md, CHANGELOG.md stage/
-          Compress-Archive -Path stage/* -DestinationPath dist/GameFocus-windows-x64.zip -Force
+          . ./.github/scripts/package-release.ps1
+          New-GameFocusPackage -ver $env:GAMEFOCUS_VERSION
+          Write-GameFocusChecksums -ver $env:GAMEFOCUS_VERSION
 
-          function Find-Iscc {
-            $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
-            if ($cmd) { return $cmd.Source }
-            foreach ($candidate in @(
-              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
-              "C:\Program Files\Inno Setup 6\ISCC.exe",
-              "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
-            )) {
-              if ($candidate -and (Test-Path $candidate)) { return $candidate }
-            }
-            return $null
-          }
-
-          $distDir = (Resolve-Path "dist").Path
-          $iscc = Find-Iscc
-          $compiled = $false
-          if ($iscc) {
-            & $iscc "/DMyAppVersion=$ver" "/O$distDir" "installer\GameFocus.iss"
-            if ($LASTEXITCODE -eq 0) {
-              $compiled = $true
-            }
-          }
-          if (-not $compiled) {
-            choco upgrade innosetup -y --no-progress
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $iscc = Find-Iscc
-            if (-not $iscc) { throw "ISCC.exe not found after choco upgrade innosetup" }
-            & $iscc "/DMyAppVersion=$ver" "/O$distDir" "installer\GameFocus.iss"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-
-          $setupName = "GameFocus_Setup_$ver.exe"
-          if (-not (Test-Path "dist/$setupName")) {
-            throw "Installer was not generated: dist/$setupName"
-          }
-
-          $sums = foreach ($f in @($setupName, "GameFocus-windows-x64.zip")) {
-            $h = (Get-FileHash "dist/$f" -Algorithm SHA256).Hash
-            "$h  $f"
-          }
-          $sums | Set-Content -Path dist/SHA256SUMS.txt -Encoding ascii
-
-      - name: Upload workflow artifacts
-        uses: actions/upload-artifact@v4
+      - name: Upload CI artifacts
+        if: "!(startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')"
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: GameFocus-windows-x64
           path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  sign_release:
+    needs: build
+    if: github.actor == github.repository_owner && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
+    runs-on: windows-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout release packaging sources
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Download binaries to sign
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: GameFocus-release-inputs
+          path: target/release
+
+      - name: Require release signing configuration
+        shell: pwsh
+        env:
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          ARTIFACT_SIGNING_ENDPOINT: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
+          ARTIFACT_SIGNING_ACCOUNT: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
+          ARTIFACT_SIGNING_PROFILE: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
+        run: |
+          $names = @(
+            'AZURE_CLIENT_ID', 'AZURE_TENANT_ID', 'AZURE_SUBSCRIPTION_ID',
+            'ARTIFACT_SIGNING_ENDPOINT', 'ARTIFACT_SIGNING_ACCOUNT', 'ARTIFACT_SIGNING_PROFILE'
+          )
+          $missing = $names | Where-Object { [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_)) }
+          if ($missing) {
+            throw "Configure release signing variables in GitHub Actions: $($missing -join ', ')"
+          }
+
+      - name: Authenticate release signer
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign GameFocus executable
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2
+        with:
+          endpoint: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
+          files: ${{ github.workspace }}\target\release\GameFocus.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Package signed application
+        shell: pwsh
+        env:
+          GAMEFOCUS_VERSION: ${{ needs.build.outputs.ver }}
+        run: |
+          . ./.github/scripts/package-release.ps1
+          New-GameFocusPackage -ver $env:GAMEFOCUS_VERSION
+
+      - name: Sign installer
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2
+        with:
+          endpoint: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
+          files: ${{ github.workspace }}\dist\GameFocus_Setup_${{ needs.build.outputs.ver }}.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Verify release signatures
+        shell: pwsh
+        env:
+          GAMEFOCUS_VERSION: ${{ needs.build.outputs.ver }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = "dist/GameFocus_Setup_$env:GAMEFOCUS_VERSION.exe"
+          foreach ($file in @('stage/GameFocus.exe', $installer)) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $file
+            if ($signature.Status -ne 'Valid' -or -not $signature.TimeStamperCertificate) {
+              throw "Authenticode verification failed for ${file}: $($signature.StatusMessage)"
+            }
+          }
+
+      - name: Write signed artifact checksums
+        shell: pwsh
+        env:
+          GAMEFOCUS_VERSION: ${{ needs.build.outputs.ver }}
+        run: |
+          . ./.github/scripts/package-release.ps1
+          Write-GameFocusChecksums -ver $env:GAMEFOCUS_VERSION
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GameFocus-windows-x64
+          path: dist/
+          if-no-files-found: error
           retention-days: 14
 
   release:
-    needs: build
+    needs: [build, sign_release]
     if: github.actor == github.repository_owner && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
     runs-on: windows-latest
     permissions:
       contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Download workflow artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: GameFocus-windows-x64
           path: dist
@@ -161,10 +251,13 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GAMEFOCUS_TAG: ${{ needs.build.outputs.tag }}
+          GAMEFOCUS_VERSION: ${{ needs.build.outputs.ver }}
+          GAMEFOCUS_PREVIOUS_TAG: ${{ needs.build.outputs.prev_tag }}
         run: |
-          $tag = "${{ needs.build.outputs.tag }}"
-          $ver = "${{ needs.build.outputs.ver }}"
-          $prevTag = "${{ needs.build.outputs.prev_tag }}"
+          $tag = $env:GAMEFOCUS_TAG
+          $ver = $env:GAMEFOCUS_VERSION
+          $prevTag = $env:GAMEFOCUS_PREVIOUS_TAG
           $setupAsset = "dist/GameFocus_Setup_$ver.exe"
           $notes = @()
 

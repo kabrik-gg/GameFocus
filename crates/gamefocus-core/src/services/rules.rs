@@ -21,6 +21,12 @@ pub struct ResolvedThrottleDecision {
 
 pub struct RulesEngine;
 
+#[derive(Debug, Default)]
+pub(crate) struct WorkFreezeGroups {
+    pub eligible_processes: HashMap<u32, String>,
+    pub visible_windows: HashMap<u32, String>,
+}
+
 impl RulesEngine {
     pub fn protected_audio_comm_apps() -> &'static HashSet<&'static str> {
         static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
@@ -177,7 +183,7 @@ impl RulesEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn compute_work_freeze_tree_groups(
+    pub(crate) fn compute_work_freeze_tree_groups(
         processes: &[RunningProcessSnapshot],
         active_game_pids: &HashSet<u32>,
         active_game_dirs: &[String],
@@ -185,10 +191,7 @@ impl RulesEngine {
         config: &AppConfig,
         game_specific_rules: Option<&[AppRule]>,
         active_audio_names: &HashSet<String>,
-        recently_unfrozen_names: &HashSet<String>,
-        foreground_pid: Option<u32>,
-        foreground_name: Option<&str>,
-    ) -> HashMap<u32, String> {
+    ) -> WorkFreezeGroups {
         let by_pid: HashMap<u32, &RunningProcessSnapshot> =
             processes.iter().map(|p| (p.pid, p)).collect();
         let excluded_children = Self::tree_excluded_child_processes();
@@ -215,7 +218,7 @@ impl RulesEngine {
             if p.pid <= 4 || p.pid == current_pid || p.session_id == 0 {
                 return None;
             }
-            if active_game_pids.contains(&p.pid) || foreground_pid == Some(p.pid) {
+            if active_game_pids.contains(&p.pid) {
                 return None;
             }
             if ProtectedProcesses::is_hard_protected(&p.process_name) {
@@ -252,18 +255,21 @@ impl RulesEngine {
         let mut valid_root_pids: HashMap<u32, String> = HashMap::new();
         for p in processes {
             if let Some(norm) = is_eligible_node(p) {
-                if work_roots.contains(norm.as_str())
-                    && !recently_unfrozen_names.contains(&norm)
-                    && foreground_name != Some(norm.as_str())
-                {
+                if work_roots.contains(norm.as_str()) {
                     valid_root_pids.insert(p.pid, norm);
                 }
             }
         }
 
-        let mut groups = HashMap::new();
+        let mut groups = WorkFreezeGroups::default();
         for p in processes {
-            if is_eligible_node(p).is_none() {
+            let eligible = is_eligible_node(p).is_some();
+            let window_owner = config.unthrottle_foreground_app
+                && p.has_visible_window
+                && p.session_id != 0
+                && p.pid != current_pid
+                && !active_game_pids.contains(&p.pid);
+            if !eligible && !window_owner {
                 continue;
             }
             let mut matched_root: Option<String> = None;
@@ -297,7 +303,12 @@ impl RulesEngine {
                 cursor_pid = ppid;
             }
             if let Some(root_name) = matched_root {
-                groups.insert(p.pid, root_name);
+                if window_owner {
+                    groups.visible_windows.insert(p.pid, root_name.clone());
+                }
+                if eligible {
+                    groups.eligible_processes.insert(p.pid, root_name);
+                }
             }
         }
 

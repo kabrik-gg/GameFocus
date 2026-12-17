@@ -1507,6 +1507,82 @@ pub fn build_windows_cmdline(exe: &Path, args: &[&str]) -> String {
     parts.join(" ")
 }
 
+/// Creates a fresh, session-local event for the current user, elevated installers and SYSTEM.
+pub fn create_user_session_event(name: &str) -> Option<ScopedHandle> {
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+    use windows_sys::Win32::System::Threading::CreateEventExW;
+
+    if !name.starts_with(r"Local\") {
+        return None;
+    }
+    const WAIT_AND_SIGNAL: u32 = 0x00100002; // SYNCHRONIZE | EVENT_MODIFY_STATE
+    let sid = current_user_sid_string()?;
+    // The Medium label also allows the same user's unelevated launcher to signal an elevated copy.
+    let rights = format!("0x{WAIT_AND_SIGNAL:08x}");
+    let sddl = to_wide_null(&format!(
+        "D:P(A;;{rights};;;{sid})(A;;{rights};;;BA)(A;;{rights};;;SY)S:(ML;;NW;;;ME)"
+    ));
+    let mut descriptor = std::ptr::null_mut();
+    let descriptor_valid = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(), 1, &mut descriptor, std::ptr::null_mut(),
+        ) != 0
+    };
+    if !descriptor_valid {
+        return None;
+    }
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor,
+        bInheritHandle: 0,
+    };
+    let name = to_wide_null(name);
+    let handle = unsafe {
+        SetLastError(0);
+        let handle = ScopedHandle(CreateEventExW(&attributes, name.as_ptr(), 0, WAIT_AND_SIGNAL));
+        let already_exists = GetLastError() == ERROR_ALREADY_EXISTS;
+        LocalFree(descriptor);
+        if already_exists || !handle.is_valid() {
+            return None;
+        }
+        handle
+    };
+    Some(handle)
+}
+
+fn current_user_sid_string() -> Option<String> {
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        let token = ScopedHandle(token);
+        let mut bytes = 0;
+        GetTokenInformation(token.0, TokenUser, std::ptr::null_mut(), 0, &mut bytes);
+        if (bytes as usize) < std::mem::size_of::<TOKEN_USER>() {
+            return None;
+        }
+        let mut buffer = vec![0usize; (bytes as usize).div_ceil(std::mem::size_of::<usize>())];
+        if GetTokenInformation(token.0, TokenUser, buffer.as_mut_ptr().cast(), bytes, &mut bytes) == 0 {
+            return None;
+        }
+        let user = &*buffer.as_ptr().cast::<TOKEN_USER>();
+        let mut sid_text = std::ptr::null_mut();
+        if ConvertSidToStringSidW(user.User.Sid, &mut sid_text) == 0 {
+            return None;
+        }
+        let len = (0..).take_while(|&n| *sid_text.add(n) != 0).count();
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid_text, len));
+        LocalFree(sid_text.cast());
+        Some(sid)
+    }
+}
+
 fn is_current_process_elevated_raw() -> bool {
     use windows_sys::Win32::Security::{
         GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
@@ -1891,7 +1967,7 @@ pub fn atomic_write_file(dest: &Path, data: &[u8]) -> Result<(), String> {
         Ok(())
     } else {
         let _ = fs::remove_file(&tmp);
-        Err(format!("Не удалось атомарно записать {}", dest.display()))
+        Err(format!("Не удалось атомарно заменить файл {}", file_name))
     }
 }
 

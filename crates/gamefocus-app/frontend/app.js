@@ -16,6 +16,28 @@
     throw new Error("Tauri IPC недоступен");
   }
 
+  let configUpdateQueue = Promise.resolve();
+
+  function updateConfig(patch, reEvaluate = true) {
+    const next = configUpdateQueue.then(async () => {
+      const payload = await invokeCmd("update_config", { patch, reEvaluate });
+      applyConfigUpdate(payload);
+      return payload;
+    });
+    configUpdateQueue = next.catch(() => {});
+    return next;
+  }
+
+  function applyConfigUpdate(payload) {
+    if (!state.bootstrap || payload.config_revision < state.bootstrap.config_revision) return;
+    state.bootstrap.config = payload.config;
+    state.bootstrap.config_revision = payload.config_revision;
+    state.bootstrap.hotkey_ok = payload.hotkey_ok;
+    state.bootstrap.startup_synced = payload.startup_synced;
+    state.bootstrap.resolved_theme = payload.resolved_theme;
+    applyTheme(payload.resolved_theme);
+  }
+
   async function listenEvt(name, handler) {
     if (tauri?.event?.listen) {
       return await tauri.event.listen(name, (ev) => handler(ev.payload));
@@ -145,7 +167,7 @@
     ProBalanceCpuThresholdPercent: "Порог загрузки процессора одним фоновым процессом для срабатывания ProBalance.",
     PauseLiveWallpapersInGame: "Ставит Wallpaper Engine и Lively Wallpaper на паузу при запуске игры и включает обратно после выхода.",
     HighTimerResolutionInGame: "Переводит системный таймер Windows в 0.5 мс для стабильного frame-time во время игры.",
-    PreferHighPerfGpuForGames: "Прописывает в Windows принудительный запуск найденных игр на дискретной видеокарте (dGPU).",
+    PreferHighPerfGpuForGames: "Если у игры ещё нет предпочтения GPU, назначает дискретную видеокарту в Windows для следующих запусков. Настройка сохраняется после выхода из игры.",
     SwitchPowerPlanInGame: "Переключает схему электропитания Windows на производительную на время игры.",
     GamePowerPlanGuid: "Схема питания Windows, которая активируется автоматически при старте игры.",
     PauseBackgroundUpdatersInGame: "Приостанавливает фоновые апдейтеры браузеров, Office, Adobe и облачных дисков на время игры.",
@@ -161,7 +183,7 @@
     DeferDefenderScanInGame: "Откладывает плановую проверку Защитника Windows, пока запущена игра.",
     PrioritizeGameNetworkDscp: "Размечает сетевые пакеты игры тегом DSCP 46, давая им приоритет в очереди маршрутизатора.",
     ThrottleBackgroundNetworkInGame: "Урезает скорость фонового интернет-трафика выбранных процессов через Windows QoS.",
-    NetworkThrottleLimitKbps: "Максимальная скорость скачивания/отдачи (КБ/с) для ограниченных фоновых программ.",
+    NetworkThrottleLimitKbps: "Максимальная скорость отправки данных (КБ/с) для ограниченных фоновых программ.",
     PingSpikeGuardEnabled: "Через лёгкий ETW отлавливает фоновую загрузку во время игры и прижимает её, чтобы не рос пинг.",
     PingSpikeThresholdKbps: "Скорость сети фона и время задержки, после которых Ping-Spike Guard ограничивает процесс.",
     StutterBlameEnabled: "Фиксирует просадки кадров (ETW) и определяет, какой фоновый процесс вызвал фриз по CPU, диску или сети.",
@@ -174,7 +196,7 @@
     preset_max_fps: "Максимум ресурсов игре: Idle-фон, Work Freeze, заморозка VRAM, пауза служб и производительное питание.",
     test_hud: "Показывает пример игрового HUD-уведомления в правом верхнем углу экрана.",
     purge_standby: "Разово очищает неактивный Standby-кэш Windows и объединяет дубликаты страниц ОЗУ.",
-    cfg_export: "Сохраняет все настройки, правила и профили в один JSON-файл.",
+    cfg_export: "Сохраняет переносимые настройки, правила и профили. Адрес и данные входа торрент-клиента, пути игр и профили Game Bar, привязанные к путям, исключаются.",
     cfg_import: "Загружает полную конфигурацию GameFocus из ранее сохранённого JSON-файла.",
     prof_export: "Сохраняет только правила процессов и профили игр (без логинов и локальных путей).",
     prof_import: "Загружает правила и игровые профили из JSON, не трогая личные настройки ПК.",
@@ -1176,7 +1198,6 @@
     document.getElementById("btn-games-rescan").addEventListener("click", () =>
       runUiAction(async () => {
         const sync = await invokeCmd("rescan_games");
-        b.config = sync.config;
         b.discovered_games = sync.discovered_games;
         b.gpu_preferences = sync.gpu_preferences;
         showToast(`Найдено игр: ${sync.discovered_games.length}`);
@@ -1413,8 +1434,7 @@
       renderCurrentTab();
     });
     document.getElementById("rules-default-action").addEventListener("change", async (e) => {
-      cfg.DefaultAction = e.target.value;
-      b.config = (await invokeCmd("update_config", { config: cfg, reEvaluate: true })).config;
+      await runUiAction(() => updateConfig({ DefaultAction: e.target.value }));
     });
     ws.querySelectorAll("[data-rf]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -2277,7 +2297,7 @@
           <div class="settings-card-title">Живые обои, таймер и питание</div>
           ${toggleRow("PauseLiveWallpapersInGame", "Ставить живые обои на паузу (Wallpaper Engine / Lively)")}
           ${toggleRow("HighTimerResolutionInGame", "Высокое разрешение системного таймера (0.5 ms)")}
-          ${toggleRow("PreferHighPerfGpuForGames", "Предпочитать дискретную видеокарту (dGPU) для игр")}
+          ${toggleRow("PreferHighPerfGpuForGames", "Назначать dGPU играм без предпочтения GPU в Windows")}
           ${toggleRow("SwitchPowerPlanInGame", "Переключать схему электропитания во время игры")}
           ${
             cfg.SwitchPowerPlanInGame
@@ -2471,7 +2491,7 @@
                   </div>
                 </div>
                 <div style="display:grid; grid-template-columns:1.3fr 0.7fr 0.7fr auto; gap:6px;" ${tipAttr("TorrentWebUi")}>
-                  <input type="text" class="input-sm" style="width:100%;" id="cfg-torrent-url" value="${esc(cfg.TorrentWebUiUrl || "")}" placeholder="http://127.0.0.1:8080" />
+                  <input type="text" class="input-sm" style="width:100%;" id="cfg-torrent-url" value="${esc(cfg.TorrentWebUiUrl || "")}" placeholder="http://127.0.0.1:8080" title="Для подключения с логином или паролем вне этого компьютера используйте HTTPS." />
                   <input type="text" class="input-sm" style="width:100%;" id="cfg-torrent-user" value="${esc(cfg.TorrentUsername || "")}" placeholder="Логин" />
                   <input type="password" class="input-sm" style="width:100%;" id="cfg-torrent-pass" value="${cfg.TorrentPassword === "__GF_SAVED_SECRET__" ? "" : esc(cfg.TorrentPassword || "")}" placeholder="${cfg.TorrentPassword === "__GF_SAVED_SECRET__" ? "Пароль сохранён" : "Пароль"}" />
                   <button type="button" class="btn-sm" id="btn-test-torrent">Проверить</button>
@@ -2501,15 +2521,9 @@
       });
     });
 
-    const curCfg = () => state.bootstrap.config;
-
-    const saveConfig = async (reEvaluate = true, rerenderAfter = false) => {
+    const saveConfig = async (patch, reEvaluate = true, rerenderAfter = false) => {
       const prevScroll = ws.scrollTop;
-      const payload = await invokeCmd("update_config", { config: curCfg(), reEvaluate });
-      state.bootstrap.config = payload.config;
-      state.bootstrap.hotkey_ok = payload.hotkey_ok;
-      state.bootstrap.startup_synced = payload.startup_synced;
-      applyTheme(payload.resolved_theme);
+      await updateConfig(patch, reEvaluate);
       if (rerenderAfter && state.tab === "settings") {
         renderCurrentTab();
         ws.scrollTop = prevScroll;
@@ -2520,7 +2534,7 @@
       btn.addEventListener("click", () =>
         runUiAction(async () => {
           const kind = btn.getAttribute("data-set-preset");
-          const c = curCfg();
+          const c = {};
           const pickPerfPlan = () =>
             (
               plans.find((p) => (p.guid_string || "").toLowerCase().startsWith("e9a42b02")) ||
@@ -2602,7 +2616,7 @@
             if (perfGuid) c.GamePowerPlanGuid = perfGuid;
             showToast("Применён пресет «Максимум FPS»");
           }
-          await saveConfig(true, true);
+          await saveConfig(c, true, true);
         })
       );
     });
@@ -2610,56 +2624,48 @@
     ws.querySelectorAll("[data-cfg-bool]").forEach((cb) => {
       cb.addEventListener("change", () =>
         runUiAction(async () => {
-          curCfg()[cb.getAttribute("data-cfg-bool")] = cb.checked;
-          await saveConfig(true, true);
+          await saveConfig({ [cb.getAttribute("data-cfg-bool")]: cb.checked }, true, true);
         })
       );
     });
     ws.querySelectorAll("[data-cfg-num]").forEach((sel) => {
       sel.addEventListener("change", () =>
         runUiAction(async () => {
-          curCfg()[sel.getAttribute("data-cfg-num")] = Number(sel.value);
-          await saveConfig(true, false);
+          await saveConfig({ [sel.getAttribute("data-cfg-num")]: Number(sel.value) }, true, false);
         })
       );
     });
     ws.querySelectorAll("[data-cfg-val]").forEach((sel) => {
       sel.addEventListener("change", () =>
         runUiAction(async () => {
-          curCfg()[sel.getAttribute("data-cfg-val")] = sel.value;
-          await saveConfig(true, false);
+          await saveConfig({ [sel.getAttribute("data-cfg-val")]: sel.value }, true, false);
         })
       );
     });
 
     document.getElementById("cfg-power-plan")?.addEventListener("change", (e) =>
       runUiAction(async () => {
-        curCfg().GamePowerPlanGuid = e.target.value;
-        await saveConfig(true, false);
+        await saveConfig({ GamePowerPlanGuid: e.target.value }, true, false);
       })
     );
     document.getElementById("cfg-battery-plan")?.addEventListener("change", (e) =>
       runUiAction(async () => {
-        curCfg().BatteryPowerPlanGuid = e.target.value;
-        await saveConfig(true, false);
+        await saveConfig({ BatteryPowerPlanGuid: e.target.value }, true, false);
       })
     );
     document.getElementById("cfg-torrent-url")?.addEventListener("change", (e) =>
       runUiAction(async () => {
-        curCfg().TorrentWebUiUrl = e.target.value.trim();
-        await saveConfig(false, false);
+        await saveConfig({ TorrentWebUiUrl: e.target.value.trim() }, false, false);
       })
     );
     document.getElementById("cfg-torrent-user")?.addEventListener("change", (e) =>
       runUiAction(async () => {
-        curCfg().TorrentUsername = e.target.value;
-        await saveConfig(false, false);
+        await saveConfig({ TorrentUsername: e.target.value }, false, false);
       })
     );
     document.getElementById("cfg-torrent-pass")?.addEventListener("change", (e) =>
       runUiAction(async () => {
-        curCfg().TorrentPassword = e.target.value;
-        await saveConfig(false, false);
+        await saveConfig({ TorrentPassword: e.target.value }, false, false);
       })
     );
 
@@ -2681,14 +2687,14 @@
     });
     document.getElementById("btn-test-torrent")?.addEventListener("click", () =>
       runUiAction(async () => {
-        const c = curCfg();
+        const c = {};
         const urlEl = document.getElementById("cfg-torrent-url");
         const userEl = document.getElementById("cfg-torrent-user");
         const passEl = document.getElementById("cfg-torrent-pass");
         if (urlEl) c.TorrentWebUiUrl = urlEl.value.trim();
         if (userEl) c.TorrentUsername = userEl.value;
         if (passEl && passEl.value) c.TorrentPassword = passEl.value;
-        await saveConfig(false, false);
+        await saveConfig(c, false, false);
         const res = await invokeCmd("test_torrent_connection");
         showToast(res.message);
       })
@@ -2720,10 +2726,7 @@
       runUiAction(async () => {
         state.isRecordingHotkey = false;
         state.hotkeyHint = "";
-        const c = curCfg();
-        c.GlobalHotkeyPreset = "Ctrl+Alt+G";
-        c.GlobalHotkeyEnabled = true;
-        await saveConfig(false, true);
+        await saveConfig({ GlobalHotkeyPreset: "Ctrl+Alt+G", GlobalHotkeyEnabled: true }, false, true);
       });
     });
 
@@ -3293,12 +3296,7 @@
         }
         state.isRecordingHotkey = false;
         state.hotkeyHint = "";
-        const cfg = state.bootstrap.config;
-        cfg.GlobalHotkeyPreset = parsed.preset;
-        cfg.GlobalHotkeyEnabled = true;
-        const payload = await invokeCmd("update_config", { config: cfg, reEvaluate: false });
-        state.bootstrap.config = payload.config;
-        state.bootstrap.hotkey_ok = payload.hotkey_ok;
+        await runUiAction(() => updateConfig({ GlobalHotkeyPreset: parsed.preset, GlobalHotkeyEnabled: true }, false));
         renderCurrentTab();
         return;
       }
@@ -3323,9 +3321,9 @@
       }
     });
 
-    await listenEvt("config-updated", (cfg) => {
-      if (!state.bootstrap) return;
-      state.bootstrap.config = cfg;
+    await listenEvt("config-updated", (payload) => {
+      if (!state.bootstrap || payload.config_revision < state.bootstrap.config_revision) return;
+      applyConfigUpdate(payload);
       if (state.tab === "overview") {
         patchOverviewDynamic();
         renderChrome();
@@ -3338,7 +3336,6 @@
 
     await listenEvt("games-updated", (payload) => {
       if (!state.bootstrap) return;
-      state.bootstrap.config = payload.config;
       state.bootstrap.discovered_games = payload.discovered_games;
       state.bootstrap.gpu_preferences = payload.gpu_preferences;
       if (state.tab === "games") renderCurrentTab();

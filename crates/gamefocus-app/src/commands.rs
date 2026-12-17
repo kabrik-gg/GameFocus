@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, MutexGuard};
 
 use gamefocus_core::models::{
     file_stem_or_name, generate_hex_id, AppConfig, AppRule, GameEntry, GameProfileMode,
@@ -46,9 +46,38 @@ pub struct ActionFeedback {
     pub discord_stats: Option<DiscordDatabaseStats>,
 }
 
-fn persist_and_apply_config(
+#[derive(Debug, Clone, Serialize)]
+pub struct DiscoveredGamesPayload {
+    pub discovered_games: Vec<GameEntry>,
+    pub gpu_preferences: HashMap<String, bool>,
+}
+
+pub(crate) fn publish_discovered_games(
     app: &AppHandle,
     state: &AppState,
+    mut games: Vec<GameEntry>,
+) -> DiscoveredGamesPayload {
+    let _transaction = state.config_transaction.lock().unwrap_or_else(|e| e.into_inner());
+    let config = state.current_config();
+    if !config.discover_game_bar_games {
+        games.retain(|game| game.source != GameSource::GameBar);
+    }
+    state.monitor.update_discovered_games(games.clone());
+    AppState::sync_discovered_game_flags(&config, &mut games);
+    state.inner.lock().unwrap_or_else(|e| e.into_inner()).discovered_games = games.clone();
+    state.monitor.trigger_immediate_tick_async();
+    let payload = DiscoveredGamesPayload {
+        gpu_preferences: state.compute_gpu_preferences(&config, &games),
+        discovered_games: games,
+    };
+    emit_if_window_open(app, "games-updated", &payload);
+    payload
+}
+
+pub(crate) fn persist_and_apply_config(
+    app: &AppHandle,
+    state: &AppState,
+    _transaction: &MutexGuard<'_, ()>,
     mut new_cfg: AppConfig,
     re_evaluate: bool,
 ) -> Result<(AppConfig, String, bool, bool), String> {
@@ -78,13 +107,15 @@ fn persist_and_apply_config(
 
     let resolved_theme = resolve_theme_mode(new_cfg.theme_preference).to_string();
 
-    {
+    let config_revision = {
         let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
         AppState::sync_discovered_game_flags(&new_cfg, &mut guard.discovered_games);
         guard.config = new_cfg.clone();
         guard.startup_synced = startup_synced;
         guard.hotkey_ok = hotkey_ok;
-    }
+        guard.config_revision += 1;
+        guard.config_revision
+    };
 
     state.monitor.update_config(new_cfg.clone());
     if re_evaluate {
@@ -92,7 +123,13 @@ fn persist_and_apply_config(
     }
 
     let redacted = redact_config_for_ui(&new_cfg);
-    emit_if_window_open(app, "config-updated", &redacted);
+    emit_if_window_open(app, "config-updated", serde_json::json!({
+        "config": &redacted,
+        "config_revision": config_revision,
+        "resolved_theme": &resolved_theme,
+        "hotkey_ok": hotkey_ok,
+        "startup_synced": startup_synced,
+    }));
     Ok((redacted, resolved_theme, hotkey_ok, startup_synced))
 }
 
@@ -115,39 +152,33 @@ pub fn get_monitor_snapshot(state: State<'_, AppState>) -> MonitorSnapshot {
 pub fn update_config(
     app: AppHandle,
     state: State<'_, AppState>,
-    config: AppConfig,
+    patch: serde_json::Map<String, serde_json::Value>,
     re_evaluate: Option<bool>,
 ) -> Result<BootstrapPayload, String> {
-    let _ = persist_and_apply_config(&app, &state, config, re_evaluate.unwrap_or(true))?;
+    let transaction = state.config_transaction.lock().unwrap_or_else(|e| e.into_inner());
+    let config = ConfigService::apply_patch(&state.current_config(), patch)?;
+    persist_and_apply_config(&app, &state, &transaction, config, re_evaluate.unwrap_or(true))?;
     Ok(state.build_bootstrap_payload())
 }
 
 #[tauri::command]
-pub fn toggle_force_mode(state: State<'_, AppState>) -> bool {
+pub fn toggle_force_mode(app: AppHandle, state: State<'_, AppState>) -> Result<bool, String> {
+    toggle_force_mode_impl(&app, &state)
+}
+
+pub(crate) fn toggle_force_mode_impl(app: &AppHandle, state: &AppState) -> Result<bool, String> {
+    let transaction = state.config_transaction.lock().unwrap_or_else(|e| e.into_inner());
     let new_val = !state.monitor.is_force_game_mode();
-    state.monitor.set_force_game_mode(new_val);
     if new_val {
-        let mut cfg = {
-            state
-                .inner
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .config
-                .clone()
-        };
-        if !cfg.monitoring_enabled {
-            cfg.monitoring_enabled = true;
-            let _ = state.config_service.save(&cfg);
-            state
-                .inner
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .config = cfg.clone();
-            state.monitor.update_config(cfg);
+        let mut config = state.current_config();
+        if !config.monitoring_enabled {
+            config.monitoring_enabled = true;
+            persist_and_apply_config(app, state, &transaction, config, false)?;
         }
     }
+    state.monitor.set_force_game_mode(new_val);
     state.monitor.trigger_immediate_tick_async();
-    new_val
+    Ok(new_val)
 }
 
 #[tauri::command]
@@ -168,14 +199,14 @@ pub fn toggle_monitoring(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<AppConfig, String> {
-    let mut cfg = state
-        .inner
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .config
-        .clone();
+    toggle_monitoring_impl(&app, &state)
+}
+
+pub(crate) fn toggle_monitoring_impl(app: &AppHandle, state: &AppState) -> Result<AppConfig, String> {
+    let transaction = state.config_transaction.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cfg = state.current_config();
     cfg.monitoring_enabled = !cfg.monitoring_enabled;
-    let (saved, _, _, _) = persist_and_apply_config(&app, &state, cfg, true)?;
+    let (saved, _, _, _) = persist_and_apply_config(app, state, &transaction, cfg, true)?;
     Ok(saved)
 }
 
@@ -191,12 +222,8 @@ pub fn accept_suggested_game(
         return Err("Некорректный путь исполняемого файла".to_string());
     }
 
-    let mut cfg = state
-        .inner
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .config
-        .clone();
+    let transaction = state.config_transaction.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cfg = state.current_config();
     let already_exists = cfg.manual_games.iter().any(|g| {
         g.executable_path
             .as_deref()
@@ -226,7 +253,7 @@ pub fn accept_suggested_game(
         });
     }
 
-    let (saved, _, _, _) = persist_and_apply_config(&app, &state, cfg, true)?;
+    let (saved, _, _, _) = persist_and_apply_config(&app, &state, &transaction, cfg, true)?;
     let discovered = state
         .inner
         .lock()
@@ -248,16 +275,12 @@ pub fn dismiss_suggested_game(
     process_name: String,
 ) -> Result<AppConfig, String> {
     let norm = AppRule::normalize_process_name(Some(&process_name));
-    let mut cfg = state
-        .inner
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .config
-        .clone();
+    let transaction = state.config_transaction.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cfg = state.current_config();
     if !norm.is_empty() {
         cfg.dismissed_suggested_games.insert(norm);
     }
-    let (saved, _, _, _) = persist_and_apply_config(&app, &state, cfg, true)?;
+    let (saved, _, _, _) = persist_and_apply_config(&app, &state, &transaction, cfg, true)?;
     Ok(saved)
 }
 
@@ -272,12 +295,8 @@ pub fn whitelist_process(
     if norm.is_empty() {
         return Err("Пустое имя процесса".to_string());
     }
-    let mut cfg = state
-        .inner
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .config
-        .clone();
+    let transaction = state.config_transaction.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cfg = state.current_config();
     if let Some(existing) = cfg
         .rules
         .iter_mut()
@@ -291,7 +310,7 @@ pub fn whitelist_process(
             note.as_deref().unwrap_or("Добавлено из обзора"),
         ));
     }
-    let (saved, _, _, _) = persist_and_apply_config(&app, &state, cfg, true)?;
+    let (saved, _, _, _) = persist_and_apply_config(&app, &state, &transaction, cfg, true)?;
     state
         .monitor
         .log_external_message(&format!("{}.exe добавлен в белый список", norm));
@@ -305,37 +324,19 @@ pub fn exempt_process_for_session(state: State<'_, AppState>, pid: u32) {
 }
 
 #[tauri::command]
-pub async fn rescan_games(app: AppHandle) -> Result<GamesSyncPayload, String> {
+pub async fn rescan_games(app: AppHandle) -> Result<DiscoveredGamesPayload, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let cfg = state
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .config
-            .clone();
-        let mut list = state.discovery_service.discover_games_with_options(
-            Some(&cfg.disabled_discovered_game_ids),
-            Some(&cfg.enabled_discovered_game_ids),
-            cfg.discover_game_bar_games,
+        let list = state.discovery_service.discover_games_with_options(
+            None,
+            None,
+            state.current_config().discover_game_bar_games,
         );
-        AppState::sync_discovered_game_flags(&cfg, &mut list);
-        {
-            let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.discovered_games = list.clone();
-        }
-        state.monitor.update_discovered_games(list.clone());
-        state.monitor.trigger_immediate_tick_async();
-        state
-            .monitor
-            .log_external_message(&format!("Поиск игр завершён: найдено {}", list.len()));
-        let gpu_preferences = state.compute_gpu_preferences(&cfg, &list);
-        let payload = GamesSyncPayload {
-            config: redact_config_for_ui(&cfg),
-            discovered_games: list,
-            gpu_preferences,
-        };
-        emit_if_window_open(&app, "games-updated", &payload);
+        let payload = publish_discovered_games(&app, &state, list);
+        state.monitor.log_external_message(&format!(
+            "Поиск игр завершён: найдено {}",
+            payload.discovered_games.len()
+        ));
         payload
     })
     .await
@@ -386,12 +387,8 @@ fn add_manual_game_internal(
         return Err(format!("Процесс {}.exe защищён и не может быть игрой", norm));
     }
 
-    let mut cfg = state
-        .inner
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .config
-        .clone();
+    let transaction = state.config_transaction.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cfg = state.current_config();
     let exists = cfg.manual_games.iter().any(|g| {
         g.executable_path
             .as_deref()
@@ -420,7 +417,7 @@ fn add_manual_game_internal(
             .log_external_message(&format!("Добавлена игра вручную: {}", name));
     }
 
-    let (saved, _, _, _) = persist_and_apply_config(app, state, cfg, true)?;
+    let (saved, _, _, _) = persist_and_apply_config(app, state, &transaction, cfg, true)?;
     let discovered = state
         .inner
         .lock()
@@ -443,12 +440,8 @@ pub fn set_game_enabled(
     is_manual: bool,
     enabled: bool,
 ) -> Result<GamesSyncPayload, String> {
-    let mut cfg = state
-        .inner
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .config
-        .clone();
+    let transaction = state.config_transaction.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cfg = state.current_config();
     if is_manual {
         if let Some(g) = cfg.manual_games.iter_mut().find(|g| g.id == id) {
             g.is_enabled = enabled;
@@ -460,7 +453,7 @@ pub fn set_game_enabled(
         cfg.enabled_discovered_game_ids.remove(&id);
         cfg.disabled_discovered_game_ids.insert(id);
     }
-    let (saved, _, _, _) = persist_and_apply_config(&app, &state, cfg, true)?;
+    let (saved, _, _, _) = persist_and_apply_config(&app, &state, &transaction, cfg, true)?;
     let discovered = state
         .inner
         .lock()
@@ -482,12 +475,8 @@ pub fn set_game_profile(
     id: String,
     profile: GameProfileMode,
 ) -> Result<AppConfig, String> {
-    let mut cfg = state
-        .inner
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .config
-        .clone();
+    let transaction = state.config_transaction.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cfg = state.current_config();
     if profile == GameProfileMode::Default {
         cfg.game_profiles.remove(&id);
     } else {
@@ -499,7 +488,7 @@ pub fn set_game_profile(
             cfg.game_profile_overrides.remove(&id);
         }
     }
-    let (saved, _, _, _) = persist_and_apply_config(&app, &state, cfg, true)?;
+    let (saved, _, _, _) = persist_and_apply_config(&app, &state, &transaction, cfg, true)?;
     Ok(saved)
 }
 
@@ -510,12 +499,8 @@ pub fn set_game_profile_override(
     id: String,
     profile_override: GameProfileOverride,
 ) -> Result<AppConfig, String> {
-    let mut cfg = state
-        .inner
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .config
-        .clone();
+    let transaction = state.config_transaction.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cfg = state.current_config();
     if profile_override.is_empty() {
         cfg.game_profile_overrides.remove(&id);
         cfg.game_profiles.remove(&id);
@@ -527,7 +512,7 @@ pub fn set_game_profile_override(
         }
         cfg.game_profile_overrides.insert(id, profile_override);
     }
-    let (saved, _, _, _) = persist_and_apply_config(&app, &state, cfg, true)?;
+    let (saved, _, _, _) = persist_and_apply_config(&app, &state, &transaction, cfg, true)?;
     Ok(saved)
 }
 
@@ -550,17 +535,13 @@ pub fn remove_manual_game(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<GamesSyncPayload, String> {
-    let mut cfg = state
-        .inner
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .config
-        .clone();
+    let transaction = state.config_transaction.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cfg = state.current_config();
     cfg.manual_games.retain(|g| g.id != id);
     cfg.game_profiles.remove(&id);
     cfg.game_profile_overrides.remove(&id);
     cfg.per_game_rules.remove(&id);
-    let (saved, _, _, _) = persist_and_apply_config(&app, &state, cfg, true)?;
+    let (saved, _, _, _) = persist_and_apply_config(&app, &state, &transaction, cfg, true)?;
     let discovered = state
         .inner
         .lock()
@@ -589,12 +570,8 @@ pub fn apply_rule_preset(
         _ => return Err("Неизвестный пресет правил".to_string()),
     };
     let preset = RulesEngine::preset_rules(kind);
-    let mut cfg = state
-        .inner
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .config
-        .clone();
+    let transaction = state.config_transaction.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cfg = state.current_config();
     let existing: HashSet<String> = cfg
         .rules
         .iter()
@@ -608,7 +585,7 @@ pub fn apply_rule_preset(
             added += 1;
         }
     }
-    let (saved, _, _, _) = persist_and_apply_config(&app, &state, cfg, true)?;
+    let (saved, _, _, _) = persist_and_apply_config(&app, &state, &transaction, cfg, true)?;
     let msg = if added > 0 {
         format!("Пресет добавлен ({} новых правил)", added)
     } else {
@@ -636,12 +613,8 @@ pub fn add_or_update_rule(
     if norm.is_empty() {
         return Err("Введите имя процесса".to_string());
     }
-    let mut cfg = state
-        .inner
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .config
-        .clone();
+    let transaction = state.config_transaction.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cfg = state.current_config();
     let list = if let Some(gid) = scope_game_id.filter(|s| !s.trim().is_empty()) {
         cfg.per_game_rules.entry(gid).or_default()
     } else {
@@ -658,7 +631,7 @@ pub fn add_or_update_rule(
     } else {
         list.push(AppRule::new(&norm, action, note.trim()));
     }
-    let (saved, _, _, _) = persist_and_apply_config(&app, &state, cfg, true)?;
+    let (saved, _, _, _) = persist_and_apply_config(&app, &state, &transaction, cfg, true)?;
     Ok(saved)
 }
 
@@ -670,12 +643,8 @@ pub fn remove_rule(
     process_name: String,
 ) -> Result<AppConfig, String> {
     let norm = AppRule::normalize_process_name(Some(&process_name));
-    let mut cfg = state
-        .inner
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .config
-        .clone();
+    let transaction = state.config_transaction.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cfg = state.current_config();
     if let Some(gid) = scope_game_id.filter(|s| !s.trim().is_empty()) {
         if let Some(list) = cfg.per_game_rules.get_mut(&gid) {
             list.retain(|r| AppRule::normalize_process_name(Some(&r.process_name)) != norm);
@@ -687,7 +656,7 @@ pub fn remove_rule(
         cfg.rules
             .retain(|r| AppRule::normalize_process_name(Some(&r.process_name)) != norm);
     }
-    let (saved, _, _, _) = persist_and_apply_config(&app, &state, cfg, true)?;
+    let (saved, _, _, _) = persist_and_apply_config(&app, &state, &transaction, cfg, true)?;
     Ok(saved)
 }
 
@@ -885,8 +854,9 @@ pub async fn import_config_dialog(app: AppHandle) -> Result<ActionFeedback, Stri
             });
         };
         let state = app.state::<AppState>();
-        let loaded = state.config_service.import_from(&path)?;
-        let (saved, _, _, _) = persist_and_apply_config(&app, &state, loaded, true)?;
+        let loaded = ConfigService::read_import(&path)?;
+        let transaction = state.config_transaction.lock().unwrap_or_else(|e| e.into_inner());
+        let (saved, _, _, _) = persist_and_apply_config(&app, &state, &transaction, loaded, true)?;
         Ok(ActionFeedback {
             ok: true,
             message: "Настройки успешно импортированы".to_string(),
@@ -904,7 +874,8 @@ pub fn reset_defaults(
     state: State<'_, AppState>,
 ) -> Result<BootstrapPayload, String> {
     let defaults = AppConfig::create_default();
-    let _ = persist_and_apply_config(&app, &state, defaults, true)?;
+    let transaction = state.config_transaction.lock().unwrap_or_else(|e| e.into_inner());
+    persist_and_apply_config(&app, &state, &transaction, defaults, true)?;
     Ok(state.build_bootstrap_payload())
 }
 
@@ -1032,14 +1003,9 @@ pub async fn import_profiles_dialog(app: AppHandle) -> Result<ActionFeedback, St
             });
         };
         let state = app.state::<AppState>();
-        let current = state
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .config
-            .clone();
-        let loaded = state.config_service.import_profiles_from(&path, &current)?;
-        let (saved, _, _, _) = persist_and_apply_config(&app, &state, loaded, true)?;
+        let transaction = state.config_transaction.lock().unwrap_or_else(|e| e.into_inner());
+        let loaded = ConfigService::read_profiles_import(&path, &state.current_config())?;
+        let (saved, _, _, _) = persist_and_apply_config(&app, &state, &transaction, loaded, true)?;
         Ok(ActionFeedback {
             ok: true,
             message: "Профили и правила успешно импортированы".to_string(),
@@ -1123,14 +1089,10 @@ pub async fn apply_diagnostic_action(
         let state = app.state::<AppState>();
         let pps = PowerPlanService;
         if action_id == "timer_resolution" {
-            let mut cfg = state
-                .inner
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .config
-                .clone();
+            let transaction = state.config_transaction.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cfg = state.current_config();
             cfg.high_timer_resolution_in_game = enable;
-            let (saved, _, _, _) = persist_and_apply_config(&app, &state, cfg, true)?;
+            let (saved, _, _, _) = persist_and_apply_config(&app, &state, &transaction, cfg, true)?;
             let msg = if enable {
                 "Автопереключение системного таймера 0.5 мс в играх включено".to_string()
             } else {
@@ -1178,12 +1140,8 @@ pub fn add_rules_batch(
     action: ThrottleAction,
     note: String,
 ) -> Result<ActionFeedback, String> {
-    let mut cfg = state
-        .inner
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .config
-        .clone();
+    let transaction = state.config_transaction.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cfg = state.current_config();
     let mut added = 0usize;
     let note_clean = if note.trim().is_empty() {
         "Из итогов сессии".to_string()
@@ -1212,7 +1170,7 @@ pub fn add_rules_batch(
         }
     }
 
-    let (saved, _, _, _) = persist_and_apply_config(&app, &state, cfg, true)?;
+    let (saved, _, _, _) = persist_and_apply_config(&app, &state, &transaction, cfg, true)?;
     let msg = if added > 0 {
         state.monitor.log_external_message(&format!(
             "Добавлено правил по итогам сессии: {}",

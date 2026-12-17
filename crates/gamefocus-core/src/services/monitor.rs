@@ -27,7 +27,7 @@ use crate::services::network_qos::NetworkQoSService;
 use crate::services::power_plan::PowerPlanService;
 use crate::services::power_status::{PowerStatusInfo, PowerStatusService};
 use crate::services::process_controller::{
-    ProcessController, RestoreProcessRequest, RunningProcessSnapshot, ThrottleOptions,
+    ProcessController, RunningProcessSnapshot, ThrottleOptions,
 };
 use crate::services::protected::ProtectedProcesses;
 use crate::services::recovery::{
@@ -73,25 +73,31 @@ pub struct EffectiveGameSettings {
 
 #[derive(Debug, Default)]
 struct FrozenFastIndex {
-    pid_to_name: HashMap<u32, String>,
+    suspended: HashMap<u32, (String, DateTime<Utc>)>,
+    window_groups: HashMap<u32, (String, DateTime<Utc>)>,
     pids_by_name: HashMap<String, HashSet<u32>>,
     fast_resumed_pids: HashSet<u32>,
     alt_tab_unfrozen_until_by_name: HashMap<String, DateTime<Utc>>,
 }
 
 impl FrozenFastIndex {
-    fn insert_suspended(&mut self, pid: u32, process_name: &str) {
+    fn insert_suspended(&mut self, process: &RunningProcessSnapshot, process_name: &str) {
+        let Some(start_time) = process.start_time_utc else {
+            return;
+        };
+        let pid = process.pid;
         let norm = AppRule::normalize_process_name(Some(process_name));
         if norm.is_empty() {
             return;
         }
         self.fast_resumed_pids.remove(&pid);
-        self.pid_to_name.insert(pid, norm.clone());
+        self.remove_pid(pid);
+        self.suspended.insert(pid, (norm.clone(), start_time));
         self.pids_by_name.entry(norm).or_default().insert(pid);
     }
 
     fn remove_pid(&mut self, pid: u32) {
-        if let Some(name) = self.pid_to_name.remove(&pid) {
+        if let Some((name, _)) = self.suspended.remove(&pid) {
             if let Some(set) = self.pids_by_name.get_mut(&name) {
                 set.remove(&pid);
                 if set.is_empty() {
@@ -102,10 +108,18 @@ impl FrozenFastIndex {
     }
 
     fn clear_all(&mut self) {
-        self.pid_to_name.clear();
+        self.suspended.clear();
+        self.window_groups.clear();
         self.pids_by_name.clear();
         self.fast_resumed_pids.clear();
         self.alt_tab_unfrozen_until_by_name.clear();
+    }
+
+    fn keep_group_awake(&mut self, group: &str, now: DateTime<Utc>) {
+        let until = now + chrono::Duration::seconds(10);
+        self.alt_tab_unfrozen_until_by_name.entry(group.to_owned())
+            .and_modify(|previous| *previous = (*previous).max(until))
+            .or_insert(until);
     }
 
     fn recently_unfrozen_names(&mut self, now: DateTime<Utc>) -> HashSet<String> {
@@ -246,6 +260,8 @@ struct EngineState {
     grace_deadline_utc: Option<DateTime<Utc>>,
     original_power_plan_guid: Option<String>,
     applied_power_plan_guid: Option<String>,
+    pending_qos_restore: bool,
+    last_restore_retry_utc: Option<DateTime<Utc>>,
     original_toast_enabled: Option<u32>,
     stopped_update_services: Vec<String>,
     defender_disabled_by_us: bool,
@@ -285,6 +301,7 @@ pub struct GameMonitorService {
     shared: Mutex<SharedState>,
     engine: Mutex<EngineState>,
     frozen_fast_index: Mutex<FrozenFastIndex>,
+    pending_process_restores: Mutex<Vec<ModifiedProcessRecoveryRecord>>,
     callbacks: Mutex<MonitorCallbacks>,
     stop_flag: AtomicBool,
     unthrottle_foreground_app: AtomicBool,
@@ -307,6 +324,10 @@ impl GameMonitorService {
             .take()
             .unwrap_or_else(|| Arc::new(DiscordGameDatabase::empty()));
         let unthrottle_fg = initial_config.unthrottle_foreground_app;
+        // The startup recovery passes any unfinished rollback to the monitor.
+        let startup_pending = deps.recovery_state_service.as_ref()
+            .and_then(|service| service.load_state().ok().flatten())
+            .unwrap_or_default();
 
         Arc::new(Self {
             process_controller,
@@ -329,11 +350,13 @@ impl GameMonitorService {
                 notified_suggested_names: HashSet::new(),
                 was_game_mode_active: false,
                 grace_deadline_utc: None,
-                original_power_plan_guid: None,
+                original_power_plan_guid: startup_pending.original_power_plan_guid,
                 applied_power_plan_guid: None,
-                original_toast_enabled: None,
-                stopped_update_services: Vec::new(),
-                defender_disabled_by_us: false,
+                pending_qos_restore: startup_pending.network_qos_applied,
+                last_restore_retry_utc: None,
+                original_toast_enabled: startup_pending.original_toast_enabled,
+                stopped_update_services: startup_pending.stopped_services,
+                defender_disabled_by_us: startup_pending.defender_scan_disabled,
                 last_standby_purge_utc: None,
                 fullscreen_candidate_name: None,
                 fullscreen_candidate_since_utc: None,
@@ -350,8 +373,16 @@ impl GameMonitorService {
                 recent_stutters: Vec::new(),
                 stutter_hits_by_name: HashMap::new(),
                 stutter_auto_escalated_names: HashSet::new(),
-                wallpaper_pause_state: WallpaperPauseState::default(),
-                display_apply_result: DisplayApplyResult::default(),
+                wallpaper_pause_state: WallpaperPauseState {
+                    wallpaper_engine_exe: startup_pending.paused_wallpaper_engine_exe,
+                    lively_exe: startup_pending.paused_lively_exe,
+                },
+                display_apply_result: DisplayApplyResult {
+                    original_hz: startup_pending.original_display_hz,
+                    secondary_disabled: startup_pending.secondary_monitors_disabled,
+                    original_topology: startup_pending.original_display_topology,
+                    ..DisplayApplyResult::default()
+                },
                 last_on_battery: None,
                 pending_enter_hud_toast: None,
                 last_gpu_usage_by_pid: HashMap::new(),
@@ -365,6 +396,7 @@ impl GameMonitorService {
             }),
             callbacks: Mutex::new(MonitorCallbacks::default()),
             frozen_fast_index: Mutex::new(FrozenFastIndex::default()),
+            pending_process_restores: Mutex::new(startup_pending.processes),
             stop_flag: AtomicBool::new(false),
             unthrottle_foreground_app: AtomicBool::new(unthrottle_fg),
             wake_signal: (Mutex::new(false), Condvar::new()),
@@ -445,73 +477,53 @@ impl GameMonitorService {
             return 0;
         }
 
-        let (initial_name, nothing_suspended) = {
-            let guard = lock_unpoisoned(&self.frozen_fast_index);
-            (
-                guard.pid_to_name.get(&fg_pid).cloned(),
-                guard.pid_to_name.is_empty(),
-            )
-        };
-        if nothing_suspended {
-            return 0;
-        }
-
         let now = (self.utc_now)();
-        let (to_resume, label_for_log): (Vec<u32>, Option<String>) = {
-            let mut guard = lock_unpoisoned(&self.frozen_fast_index);
-            let direct_group = guard.pid_to_name.get(&fg_pid).cloned();
-            let resolved_group = direct_group
-                .or(initial_name)
-                .or_else(|| self.process_controller.query_process_name_by_pid(fg_pid));
-            let mut pids = HashSet::new();
-            if guard.pid_to_name.contains_key(&fg_pid) {
-                pids.insert(fg_pid);
+        let (resumed, label) = {
+            let mut index = lock_unpoisoned(&self.frozen_fast_index);
+            if index.suspended.is_empty() {
+                return 0;
             }
-            if let Some(ref name) = resolved_group {
-                if let Some(group) = guard.pids_by_name.get(name) {
-                    pids.extend(group.iter().copied());
+
+            let group = index.window_groups.get(&fg_pid).or_else(|| index.suspended.get(&fg_pid));
+            let label = if let Some((name, start_time)) = group {
+                if self.process_controller.query_process_start_time(fg_pid) != Some(*start_time) {
+                    return 0;
                 }
-                guard
-                    .alt_tab_unfrozen_until_by_name
-                    .insert(name.clone(), now + chrono::Duration::seconds(10));
+                name.clone()
+            } else if let Some(name) = self.process_controller.query_process_name_by_pid(fg_pid) {
+                name
+            } else {
+                return 0;
+            };
+            index.keep_group_awake(&label, now);
+            let pids = index.pids_by_name.get(&label).cloned().unwrap_or_default();
+            let mut resumed = 0;
+            for pid in pids {
+                let (_, start_time) = index.suspended[&pid];
+                if self.process_controller.resume_process_fast(pid, start_time) {
+                    index.remove_pid(pid);
+                    index.fast_resumed_pids.insert(pid);
+                    resumed += 1;
+                }
             }
-            (pids.into_iter().collect(), resolved_group)
+            (resumed, label)
         };
-
-        if to_resume.is_empty() {
-            return 0;
-        }
-
-        let mut actually_resumed = Vec::new();
-        for pid in to_resume {
-            if self.process_controller.resume_process_fast(pid) {
-                actually_resumed.push(pid);
-            }
-        }
-
-        if !actually_resumed.is_empty() {
-            {
-                let mut guard = lock_unpoisoned(&self.frozen_fast_index);
-                for &pid in &actually_resumed {
-                    guard.remove_pid(pid);
-                    guard.fast_resumed_pids.insert(pid);
-                }
-            }
-            let label = label_for_log.unwrap_or_else(|| format!("PID {}", fg_pid));
+        if resumed != 0 {
             self.log_external_message(&format!(
                 "Work Freeze: {}.exe разморожен по Alt+Tab ({} проц.)",
                 label,
-                actually_resumed.len()
+                resumed
             ));
             self.notify_wake();
         }
-        actually_resumed.len()
+        resumed
     }
 
     pub fn update_config(&self, new_config: AppConfig) {
         self.unthrottle_foreground_app
             .store(new_config.unthrottle_foreground_app, Ordering::Relaxed);
         let mut s = lock_unpoisoned(&self.shared);
+        Self::apply_monitoring_enabled(&mut s, new_config.monitoring_enabled);
         s.config = new_config;
     }
 
@@ -567,6 +579,10 @@ impl GameMonitorService {
 
     pub fn set_monitoring_enabled(&self, enabled: bool) {
         let mut s = lock_unpoisoned(&self.shared);
+        Self::apply_monitoring_enabled(&mut s, enabled);
+    }
+
+    fn apply_monitoring_enabled(s: &mut SharedState, enabled: bool) {
         if s.config.monitoring_enabled == enabled {
             return;
         }
@@ -629,6 +645,7 @@ impl GameMonitorService {
 
     pub fn restore_all(&self) {
         let cfg = lock_unpoisoned(&self.shared).config.clone();
+        self.retry_process_restores();
         let mut eng = lock_unpoisoned(&self.engine);
         self.restore_all_internal(
             &mut eng,
@@ -649,6 +666,11 @@ impl GameMonitorService {
     pub fn run_single_tick(&self) -> MonitorSnapshot {
         let mut eng = lock_unpoisoned(&self.engine);
         let now = (self.utc_now)();
+        let retry_due = eng.last_restore_retry_utc.is_none_or(|last| (now - last).num_seconds() >= 5);
+        if retry_due {
+            eng.last_restore_retry_utc = Some(now);
+            self.retry_process_restores();
+        }
 
         let (config_snapshot, all_games, discord_db, force_mode, temp_pause_until) = {
             let mut s = lock_unpoisoned(&self.shared);
@@ -659,6 +681,9 @@ impl GameMonitorService {
                 }
             }
             let mut combined = s.discovered_games.clone();
+            for game in &mut combined {
+                game.is_enabled = crate::services::discovery::discovered_game_enabled(&s.config, game);
+            }
             combined.extend(s.config.manual_games.clone());
             (
                 s.config.clone(),
@@ -692,6 +717,7 @@ impl GameMonitorService {
                 || eng.original_toast_enabled.is_some()
                 || !eng.stopped_update_services.is_empty()
                 || eng.defender_disabled_by_us
+                || eng.pending_qos_restore
                 || eng.wallpaper_pause_state.is_active()
                 || eng.display_apply_result.is_managed()
                 || eng
@@ -710,7 +736,7 @@ impl GameMonitorService {
                     .as_ref()
                     .is_some_and(|t| t.is_controlled());
 
-            if needs_restore {
+            if needs_restore && (eng.was_game_mode_active || retry_due) {
                 let msg = if temp_pause_until.is_some() {
                     "Временная пауза — процессы восстановлены"
                 } else {
@@ -723,6 +749,7 @@ impl GameMonitorService {
                 }
             }
 
+            self.persist_recovery_state(&eng);
             eng.grace_deadline_utc = None;
             eng.was_game_mode_active = false;
             eng.high_cpu_since_utc_by_pid.clear();
@@ -1032,6 +1059,9 @@ impl GameMonitorService {
             eng.live_one_percent_low_fps = None;
             eng.live_stutter_count = 0;
 
+            if retry_due && !eng.was_game_mode_active {
+                self.restore_system_settings(&mut eng, &config_snapshot);
+            }
             self.record_idle_baseline(&mut eng, &running_processes, &cpu_percent_by_pid, avail_mem_mb);
             self.restore_all_boosted_games(&mut eng);
             if config_snapshot.pro_balance_enabled {
@@ -1219,11 +1249,11 @@ impl GameMonitorService {
                             .or_else(|| pps.get_active_plan());
                         if let Some(orig) = base_plan {
                             if orig.eq_ignore_ascii_case(guid) {
-                                if let Some(prev) = eng.original_power_plan_guid.take() {
-                                    let _ = pps.set_active_plan(&prev);
+                                if eng.original_power_plan_guid.is_some() && pps.set_active_plan(&orig) {
+                                    eng.original_power_plan_guid = None;
+                                    eng.applied_power_plan_guid = None;
+                                    recovery_dirty = true;
                                 }
-                                eng.applied_power_plan_guid = None;
-                                recovery_dirty = true;
                             } else if pps.set_active_plan(guid) {
                                 eng.original_power_plan_guid = Some(orig);
                                 eng.applied_power_plan_guid = Some(guid.to_string());
@@ -1233,9 +1263,9 @@ impl GameMonitorService {
                         }
                     }
                 }
-            } else if let Some(orig) = eng.original_power_plan_guid.take() {
+            } else if eng.original_power_plan_guid.as_deref().is_some_and(|orig| pps.set_active_plan(orig)) {
+                eng.original_power_plan_guid = None;
                 eng.applied_power_plan_guid = None;
-                let _ = pps.set_active_plan(&orig);
                 recovery_dirty = true;
                 self.log_external_message("Схема питания восстановлена");
             }
@@ -1260,8 +1290,8 @@ impl GameMonitorService {
                         self.log_external_message("Включён режим «Не беспокоить» для уведомлений");
                     }
                 }
-            } else if let Some(orig_dnd) = eng.original_toast_enabled.take() {
-                dnd.restore(Some(orig_dnd));
+            } else if eng.original_toast_enabled.is_some() && dnd.restore(eng.original_toast_enabled) {
+                eng.original_toast_enabled = None;
                 recovery_dirty = true;
                 self.log_external_message("Режим уведомлений восстановлен");
             }
@@ -1301,11 +1331,10 @@ impl GameMonitorService {
                     .cloned()
                     .collect();
                 if !wu_services.is_empty() {
-                    wsc.restore_services(&wu_services);
-                    eng.stopped_update_services
-                        .retain(|s| s.eq_ignore_ascii_case("WSearch"));
-                    recovery_dirty = true;
-                    self.log_external_message("Службы обновлений Windows восстановлены");
+                    let pending = wsc.restore_services(&wu_services);
+                    eng.stopped_update_services.retain(|name| name.eq_ignore_ascii_case("WSearch"));
+                    recovery_dirty |= pending.len() < wu_services.len();
+                    eng.stopped_update_services.extend(pending);
                 }
             }
 
@@ -1338,11 +1367,10 @@ impl GameMonitorService {
                     .cloned()
                     .collect();
                 if !search_services.is_empty() {
-                    wsc.restore_services(&search_services);
-                    eng.stopped_update_services
-                        .retain(|s| !s.eq_ignore_ascii_case("WSearch"));
-                    recovery_dirty = true;
-                    self.log_external_message("Индексация Windows Search восстановлена");
+                    let pending = wsc.restore_services(&search_services);
+                    eng.stopped_update_services.retain(|name| !name.eq_ignore_ascii_case("WSearch"));
+                    recovery_dirty |= pending.len() < search_services.len();
+                    eng.stopped_update_services.extend(pending);
                 }
             }
         }
@@ -1354,8 +1382,7 @@ impl GameMonitorService {
                     recovery_dirty = true;
                     self.log_external_message("Плановая проверка Защитника Windows отложена");
                 }
-            } else if eng.defender_disabled_by_us {
-                dc.restore_scheduled_scan(true);
+            } else if eng.defender_disabled_by_us && dc.restore_scheduled_scan(true) {
                 eng.defender_disabled_by_us = false;
                 recovery_dirty = true;
                 self.log_external_message("Плановая проверка Защитника Windows восстановлена");
@@ -1368,8 +1395,7 @@ impl GameMonitorService {
                     recovery_dirty = true;
                     self.log_external_message("Торрент-клиент переведён в игровой режим");
                 }
-            } else if tc.is_controlled() {
-                tc.restore(config);
+            } else if tc.is_controlled() && tc.restore(config) {
                 recovery_dirty = true;
                 self.log_external_message("Состояние торрент-клиента восстановлено");
             }
@@ -1398,9 +1424,7 @@ impl GameMonitorService {
                 }
             }
         } else if eng.wallpaper_pause_state.is_active() {
-            let prev = std::mem::take(&mut eng.wallpaper_pause_state);
-            wd.resume_live_wallpapers(&prev);
-            self.log_external_message("Воспроизведение живых обоев возобновлено");
+            eng.wallpaper_pause_state = wd.resume_live_wallpapers(&eng.wallpaper_pause_state);
         }
 
         let want_hz = config.maximize_display_refresh_rate_in_game;
@@ -1426,33 +1450,27 @@ impl GameMonitorService {
                     self.log_external_message("Дополнительные мониторы отключены на время игры");
                 }
             }
-            if !want_single && eng.display_apply_result.secondary_disabled {
-                wd.restore_display_settings_with_topology(
-                    None,
-                    true,
-                    eng.display_apply_result.original_topology,
-                );
+            if !want_single && eng.display_apply_result.secondary_disabled
+                && wd.restore_display_settings_with_topology(None, true, eng.display_apply_result.original_topology)
+            {
                 eng.display_apply_result.secondary_disabled = false;
                 eng.display_apply_result.original_topology = None;
                 self.log_external_message("Дополнительные мониторы включены обратно");
             }
-            if !want_hz && eng.display_apply_result.original_hz.is_some() {
-                let orig = eng.display_apply_result.original_hz.take();
+            if !want_hz && eng.display_apply_result.original_hz.is_some()
+                && wd.restore_display_settings_with_topology(eng.display_apply_result.original_hz, false, None)
+            {
+                eng.display_apply_result.original_hz = None;
                 eng.display_apply_result.applied_hz = None;
-                wd.restore_display_settings_with_topology(orig, false, None);
                 self.log_external_message("Исходная частота обновления экрана восстановлена");
             }
         } else {
             eng.display_probe_key = None;
-            if eng.display_apply_result.is_managed() {
-                let prev = eng.display_apply_result;
+            let previous = eng.display_apply_result;
+            if previous.is_managed() && wd.restore_display_settings_with_topology(
+                previous.original_hz, previous.secondary_disabled, previous.original_topology,
+            ) {
                 eng.display_apply_result = DisplayApplyResult::default();
-                wd.restore_display_settings_with_topology(
-                    prev.original_hz,
-                    prev.secondary_disabled,
-                    prev.original_topology,
-                );
-                self.log_external_message("Параметры экрана восстановлены");
             }
         }
     }
@@ -1483,7 +1501,7 @@ impl GameMonitorService {
         }
 
         for game in active_games {
-            if ProtectedProcesses::is_hard_protected(&game.process_name) {
+            if self.process_restore_pending(game.pid) || ProtectedProcesses::is_hard_protected(&game.process_name) {
                 continue;
             }
             if let Some(existing) = eng.boosted_games_by_pid.get(&game.pid) {
@@ -1527,9 +1545,7 @@ impl GameMonitorService {
         };
         for game in active_games {
             if let Some(exe) = game.executable_path.as_deref().filter(|s| !s.trim().is_empty()) {
-                if !gpu.is_high_performance_enabled(Some(exe))
-                    && gpu.set_high_performance(Some(exe), true)
-                {
+                if gpu.prefer_high_performance_if_unset(exe) {
                     self.log_external_message(&format!(
                         "Назначен высокопроизводительный GPU для {}",
                         game.name
@@ -1599,37 +1615,6 @@ impl GameMonitorService {
             }
         });
 
-        // Reconcile any PIDs already resumed immediately via the EVENT_SYSTEM_FOREGROUND fast hook,
-        // prune dead PIDs from the fast index, and collect recently Alt-Tab-unfrozen app names.
-        let alive_pids: HashSet<u32> = running_processes.iter().map(|p| p.pid).collect();
-        eng.session_exempt_pids.retain(|pid| alive_pids.contains(pid));
-
-        let (fast_resumed_to_restore, recently_unfrozen_names) = {
-            let mut idx = lock_unpoisoned(&self.frozen_fast_index);
-            let dead_pids: Vec<u32> = idx
-                .pid_to_name
-                .keys()
-                .copied()
-                .filter(|pid| !alive_pids.contains(pid))
-                .collect();
-            for dp in dead_pids {
-                idx.remove_pid(dp);
-            }
-            if let Some(ref fg_name) = foreground_name {
-                idx.alt_tab_unfrozen_until_by_name
-                    .insert(fg_name.clone(), now + chrono::Duration::seconds(10));
-            }
-            let drained: Vec<u32> = idx.fast_resumed_pids.drain().collect();
-            let recent = idx.recently_unfrozen_names(now);
-            (drained, recent)
-        };
-
-        for pid in fast_resumed_to_restore {
-            if let Some(state) = eng.throttled_by_pid.remove(&pid) {
-                self.restore_tracked_process_internal(&state, false);
-            }
-        }
-
         // Collect all normalized process names with at least one active WASAPI audio/capture session,
         // protecting multi-process apps (e.g. Chrome/Edge/Electron tabs & audio utility subprocesses).
         let active_audio_names: HashSet<String> = running_processes
@@ -1663,17 +1648,56 @@ impl GameMonitorService {
                 config,
                 Some(&per_game_rules),
                 &active_audio_names,
-                &recently_unfrozen_names,
-                foreground_pid,
-                foreground_name.as_deref(),
             )
         } else {
-            HashMap::new()
+            Default::default()
         };
+
+        // Reconcile any PIDs already resumed immediately via the EVENT_SYSTEM_FOREGROUND fast hook,
+        // prune dead PIDs from the fast index, and collect recently Alt-Tab-unfrozen app names.
+        let alive_pids: HashSet<u32> = running_processes.iter().map(|p| p.pid).collect();
+        eng.session_exempt_pids.retain(|pid| alive_pids.contains(pid));
+
+        let (fast_resumed_to_restore, recently_unfrozen_names) = {
+            let mut idx = lock_unpoisoned(&self.frozen_fast_index);
+            let live_identities: HashMap<_, _> = running_processes
+                .iter()
+                .map(|p| (p.pid, p.start_time_utc))
+                .collect();
+            let stale_pids: Vec<_> = idx.suspended.iter()
+                .filter(|(pid, (_, start_time))| live_identities.get(pid) != Some(&Some(*start_time)))
+                .map(|(&pid, _)| pid)
+                .collect();
+            for pid in stale_pids {
+                idx.remove_pid(pid);
+            }
+            idx.window_groups = running_processes.iter().filter(|p| p.has_visible_window)
+                .filter_map(|p| Some((p.pid, (work_freeze_tree.visible_windows.get(&p.pid)?.clone(), p.start_time_utc?))))
+                .collect();
+            let foreground_group = foreground_pid.and_then(|pid| {
+                work_freeze_tree.visible_windows.get(&pid)
+                    .or_else(|| work_freeze_tree.eligible_processes.get(&pid))
+            });
+            if let Some(fg_name) = foreground_group.or(foreground_name.as_ref()) {
+                idx.keep_group_awake(fg_name, now);
+            }
+            let drained: Vec<u32> = idx.fast_resumed_pids.drain().collect();
+            let recent = idx.recently_unfrozen_names(now);
+            (drained, recent)
+        };
+
+        for pid in fast_resumed_to_restore {
+            if let Some(state) = eng.throttled_by_pid.remove(&pid) {
+                self.restore_tracked_process_internal(&state, false);
+            }
+        }
 
         let mut newly_throttled = 0usize;
 
         for proc_snap in running_processes {
+            if self.process_restore_pending(proc_snap.pid) {
+                continue;
+            }
             let cpu_pct = cpu_percent_by_pid.get(&proc_snap.pid).copied().unwrap_or(0.0);
 
             if eng.session_exempt_pids.contains(&proc_snap.pid) {
@@ -1689,7 +1713,9 @@ impl GameMonitorService {
                     .as_deref()
                     .is_some_and(|fg_n| fg_n == proc_snap.process_name)
                     && !active_game_pids.contains(&proc_snap.pid));
-            if is_fg_match {
+            let is_unfrozen_group = work_freeze_tree.eligible_processes.get(&proc_snap.pid)
+                .is_some_and(|group| recently_unfrozen_names.contains(group));
+            if is_fg_match || is_unfrozen_group {
                 if let Some(fg_state) = eng.throttled_by_pid.remove(&proc_snap.pid) {
                     self.restore_tracked_process(&fg_state);
                 }
@@ -1713,7 +1739,7 @@ impl GameMonitorService {
             let mut target_action = decision.action;
             let mut reason_tag = decision.reason_tag.clone();
 
-            if let Some(group_root) = work_freeze_tree.get(&proc_snap.pid) {
+            if let Some(group_root) = work_freeze_tree.eligible_processes.get(&proc_snap.pid) {
                 let has_explicit_rule = per_game_rules
                     .iter()
                     .chain(config.rules.iter())
@@ -1728,7 +1754,7 @@ impl GameMonitorService {
                     }
                 }
             }
-            let freeze_group_key = work_freeze_tree
+            let freeze_group_key = work_freeze_tree.eligible_processes
                 .get(&proc_snap.pid)
                 .map(String::as_str)
                 .unwrap_or(&proc_snap.process_name);
@@ -1845,6 +1871,10 @@ impl GameMonitorService {
                             || tracked.cpu_sets_restricted != cpu_set_ids.is_some()));
 
                 if options_changed {
+                    let mut idx = lock_unpoisoned(&self.frozen_fast_index);
+                    if idx.fast_resumed_pids.contains(&proc_snap.pid) {
+                        continue;
+                    }
                     let known_orig_cpu_sets = if tracked.cpu_sets_modified {
                         Some(tracked.original_cpu_set_ids.clone())
                     } else {
@@ -1888,9 +1918,8 @@ impl GameMonitorService {
                         tracked.is_pro_balance = false;
                         tracked.reason_tag = reason_tag.clone();
 
-                        let mut idx = lock_unpoisoned(&self.frozen_fast_index);
                         if reapplied.is_suspended {
-                            idx.insert_suspended(proc_snap.pid, freeze_group_key);
+                            idx.insert_suspended(proc_snap, freeze_group_key);
                         } else {
                             idx.remove_pid(proc_snap.pid);
                         }
@@ -1933,8 +1962,9 @@ impl GameMonitorService {
                 continue;
             }
 
-            if target_action == ThrottleAction::Suspend {
-                let idx = lock_unpoisoned(&self.frozen_fast_index);
+            let mut suspension_index = (target_action == ThrottleAction::Suspend)
+                .then(|| lock_unpoisoned(&self.frozen_fast_index));
+            if let Some(idx) = suspension_index.as_ref() {
                 let unfrozen_now = idx.fast_resumed_pids.contains(&proc_snap.pid)
                     || idx
                         .alt_tab_unfrozen_until_by_name
@@ -1965,9 +1995,10 @@ impl GameMonitorService {
                 continue;
             }
 
-            if applied.is_suspended {
-                lock_unpoisoned(&self.frozen_fast_index)
-                    .insert_suspended(proc_snap.pid, freeze_group_key);
+            if let Some(mut idx) = suspension_index.take() {
+                if applied.is_suspended {
+                    idx.insert_suspended(proc_snap, freeze_group_key);
+                }
             }
 
             let mut state = TrackedThrottleState {
@@ -2535,7 +2566,7 @@ impl GameMonitorService {
                                     tracked.reason_tag = "Stutter Guard".to_string();
                                     if reapplied.is_suspended {
                                         lock_unpoisoned(&self.frozen_fast_index)
-                                            .insert_suspended(ep.pid, &norm_culprit);
+                                            .insert_suspended(ep, &norm_culprit);
                                         let freed = self.process_controller.trim_working_set(ep.pid);
                                         tracked.last_trim_utc = Some(now);
                                         if freed > 0.05 {
@@ -2571,7 +2602,7 @@ impl GameMonitorService {
                                     let mut trimmed_at = None;
                                     if applied.is_suspended {
                                         lock_unpoisoned(&self.frozen_fast_index)
-                                            .insert_suspended(ep.pid, &norm_culprit);
+                                            .insert_suspended(ep, &norm_culprit);
                                         let freed = self.process_controller.trim_working_set(ep.pid);
                                         trimmed_at = Some(now);
                                         if freed > 0.05 {
@@ -2712,9 +2743,9 @@ impl GameMonitorService {
             let _ = qos.apply_policies(&targets, effective.network_throttle_limit_kbps);
         }
 
-        if !effective.prioritize_game_network_dscp {
+        if !effective.prioritize_game_network_dscp || game_exes.is_empty() {
             qos.clear_game_dscp_policies();
-        } else if !game_exes.is_empty() {
+        } else {
             let _ = qos.apply_game_dscp_policies(&game_exes, 46);
         }
     }
@@ -2930,6 +2961,9 @@ impl GameMonitorService {
             .retain(|pid, _| running_by_pid.contains_key(pid));
 
         for proc_snap in running_processes {
+            if self.process_restore_pending(proc_snap.pid) {
+                continue;
+            }
             let cpu_pct = cpu_percent_by_pid.get(&proc_snap.pid).copied().unwrap_or(0.0);
             let in_hidden_game_dir = proc_snap.executable_path.as_deref().is_some_and(|p| {
                 !p.trim().is_empty()
@@ -3095,78 +3129,8 @@ impl GameMonitorService {
 
         self.restore_all_boosted_games(eng);
 
-        if let Some(ref mut trs) = eng.deps.timer_resolution_service {
-            if trs.is_active() {
-                trs.restore();
-            }
-        }
-
-        eng.applied_power_plan_guid = None;
-        if let Some(orig_guid) = eng.original_power_plan_guid.take() {
-            if let Some(ref pps) = eng.deps.power_plan_service {
-                pps.set_active_plan(&orig_guid);
-                self.log_external_message("Схема питания восстановлена");
-            }
-        }
-
-        if let Some(orig_toast) = eng.original_toast_enabled.take() {
-            if let Some(ref dnd) = eng.deps.dnd_service {
-                dnd.restore(Some(orig_toast));
-                self.log_external_message("Режим «Не беспокоить» отключён");
-            }
-        }
-
-        if !eng.stopped_update_services.is_empty() {
-            let to_start = std::mem::take(&mut eng.stopped_update_services);
-            if let Some(ref wsc) = eng.deps.windows_services_control {
-                wsc.restore_services(&to_start);
-                self.log_external_message("Службы обновлений Windows запущены обратно");
-            }
-        }
-
-        if eng.defender_disabled_by_us {
-            eng.defender_disabled_by_us = false;
-            if let Some(ref dc) = eng.deps.defender_control {
-                dc.restore_scheduled_scan(true);
-                self.log_external_message("Плановая проверка Защитника Windows снова включена");
-            }
-        }
-
-        if let Some(ref mut qos) = eng.deps.network_qos_service {
-            if qos.has_active_policies() {
-                qos.clear_policies();
-                self.log_external_message("Сетевые ограничения (QoS) сняты");
-            }
-        }
-
-        if let Some(ref mut tc) = eng.deps.torrent_control_service {
-            if tc.is_controlled() {
-                tc.restore(config);
-                self.log_external_message("Состояние торрент-клиента восстановлено");
-            }
-        }
-
-        if eng.wallpaper_pause_state.is_active() {
-            let prev_wp = std::mem::take(&mut eng.wallpaper_pause_state);
-            if let Some(wd) = eng.deps.wallpaper_display_service {
-                wd.resume_live_wallpapers(&prev_wp);
-                self.log_external_message("Воспроизведение живых обоев возобновлено");
-            }
-        }
-
-        eng.display_probe_key = None;
-        if eng.display_apply_result.is_managed() {
-            let prev_disp = eng.display_apply_result;
-            eng.display_apply_result = DisplayApplyResult::default();
-            if let Some(wd) = eng.deps.wallpaper_display_service {
-                wd.restore_display_settings_with_topology(
-                    prev_disp.original_hz,
-                    prev_disp.secondary_disabled,
-                    prev_disp.original_topology,
-                );
-                self.log_external_message("Параметры экрана восстановлены");
-            }
-        }
+        let settings_restored = self.restore_system_settings(eng, config);
+        let complete = settings_restored && lock_unpoisoned(&self.pending_process_restores).is_empty();
 
         if let Some(ref etw) = eng.deps.etw_telemetry {
             if etw.is_active() {
@@ -3209,17 +3173,18 @@ impl GameMonitorService {
         eng.pending_enter_hud_toast = None;
         eng.last_on_battery = None;
 
-        if let Some(ref rs) = eng.deps.recovery_state_service {
-            rs.clear_state();
+        self.persist_recovery_state(eng);
+        if !complete {
+            self.log_external_message("Восстановление не завершено. Оставшиеся операции будут повторены");
         }
 
         if let Some(reason) = reason_log.filter(|s| !s.trim().is_empty()) {
-            if restored_count > 0 {
+            if complete && restored_count > 0 {
                 self.log_external_message(&format!("{} ({})", reason, restored_count));
             }
         }
 
-        if emit_notification {
+        if emit_notification && complete {
             eng.pending_events.push(PendingMonitorEvent::Notification(
                 "GameFocus".to_string(),
                 "Игровой режим завершён, процессы восстановлены".to_string(),
@@ -3241,6 +3206,54 @@ impl GameMonitorService {
                 false,
             ));
         }
+    }
+
+    fn restore_system_settings(&self, eng: &mut EngineState, config: &AppConfig) -> bool {
+        let timer_restored = eng.deps.timer_resolution_service.as_mut().is_none_or(|service| service.restore());
+        if let Some(original) = eng.original_power_plan_guid.as_deref() {
+            if eng.deps.power_plan_service.as_ref().is_some_and(|service| service.set_active_plan(original)) {
+                eng.original_power_plan_guid = None;
+                eng.applied_power_plan_guid = None;
+            }
+        }
+        if eng.original_toast_enabled.is_some() && eng.deps.dnd_service.as_ref().is_some_and(|service| service.restore(eng.original_toast_enabled)) {
+            eng.original_toast_enabled = None;
+        }
+        if let Some(service) = &eng.deps.windows_services_control {
+            eng.stopped_update_services = service.restore_services(&eng.stopped_update_services);
+        }
+        if eng.defender_disabled_by_us && eng.deps.defender_control.as_ref().is_some_and(|service| service.restore_scheduled_scan(true)) {
+            eng.defender_disabled_by_us = false;
+        }
+        if let Some(service) = &mut eng.deps.network_qos_service {
+            if eng.pending_qos_restore || service.has_active_policies() {
+                eng.pending_qos_restore = !service.clear_policies();
+            }
+        }
+        if let Some(service) = &mut eng.deps.torrent_control_service {
+            if service.is_controlled() {
+                service.restore(config);
+            }
+        }
+        if let Some(service) = &eng.deps.wallpaper_display_service {
+            eng.wallpaper_pause_state = service.resume_live_wallpapers(&eng.wallpaper_pause_state);
+            let display = eng.display_apply_result;
+            if display.is_managed() && service.restore_display_settings_with_topology(
+                display.original_hz, display.secondary_disabled, display.original_topology,
+            ) {
+                eng.display_apply_result = DisplayApplyResult::default();
+            }
+        }
+        eng.display_probe_key = None;
+        timer_restored
+            && eng.original_power_plan_guid.is_none()
+            && eng.original_toast_enabled.is_none()
+            && eng.stopped_update_services.is_empty()
+            && !eng.defender_disabled_by_us
+            && !eng.pending_qos_restore
+            && !eng.wallpaper_pause_state.is_active()
+            && !eng.display_apply_result.is_managed()
+            && !eng.deps.torrent_control_service.as_ref().is_some_and(|service| service.is_controlled())
     }
 
     fn finalize_active_session(&self, eng: &mut EngineState) {
@@ -3338,19 +3351,42 @@ impl GameMonitorService {
         state: &TrackedThrottleState,
         was_suspended: bool,
     ) -> bool {
-        lock_unpoisoned(&self.frozen_fast_index).remove_pid(state.pid);
-        self.process_controller
-            .restore_process(&RestoreProcessRequest {
-                pid: state.pid,
-                expected_start_time_utc: state.start_time_utc,
-                original_priority_class: state.original_priority_class,
-                original_power_throttling: state.original_power_throttling,
-                original_io_priority: state.original_io_priority,
-                original_memory_priority: state.original_memory_priority,
-                restore_cpu_sets: state.cpu_sets_modified,
-                original_cpu_set_ids: state.original_cpu_set_ids.clone(),
-                was_suspended,
-            })
+        let mut index = lock_unpoisoned(&self.frozen_fast_index);
+        let already_resumed = index.fast_resumed_pids.remove(&state.pid);
+        index.remove_pid(state.pid);
+        drop(index);
+        self.restore_process_record(ModifiedProcessRecoveryRecord {
+            pid: state.pid,
+            process_name: state.process_name.clone(),
+            start_time_utc: state.start_time_utc,
+            original_priority_class: state.original_priority_class,
+            original_power_throttling: state.original_power_throttling,
+            original_io_priority: state.original_io_priority,
+            original_memory_priority: state.original_memory_priority,
+            cpu_sets_modified: state.cpu_sets_modified,
+            original_cpu_set_ids: state.original_cpu_set_ids.clone(),
+            was_suspended: was_suspended && !already_resumed,
+            ..Default::default()
+        })
+    }
+
+    fn restore_process_record(&self, mut record: ModifiedProcessRecoveryRecord) -> bool {
+        if record.try_restore(self.process_controller.as_ref()) {
+            return true;
+        }
+        lock_unpoisoned(&self.pending_process_restores).push(record);
+        false
+    }
+
+    fn retry_process_restores(&self) {
+        lock_unpoisoned(&self.pending_process_restores)
+            .retain_mut(|record| !record.try_restore(self.process_controller.as_ref()));
+    }
+
+    fn process_restore_pending(&self, pid: u32) -> bool {
+        lock_unpoisoned(&self.pending_process_restores)
+            .iter()
+            .any(|record| record.pid == pid)
     }
 
     fn restore_all_boosted_games(&self, eng: &mut EngineState) {
@@ -3364,19 +3400,14 @@ impl GameMonitorService {
         let Some(state) = eng.boosted_games_by_pid.remove(&pid) else {
             return;
         };
-        let _ = self
-            .process_controller
-            .restore_process(&RestoreProcessRequest {
-                pid: state.pid,
-                expected_start_time_utc: state.start_time_utc,
-                original_priority_class: state.original_priority_class,
-                original_power_throttling: state.original_power_throttling,
-                original_io_priority: None,
-                original_memory_priority: None,
-                restore_cpu_sets: false,
-                original_cpu_set_ids: Vec::new(),
-                was_suspended: false,
-            });
+        self.restore_process_record(ModifiedProcessRecoveryRecord {
+            pid: state.pid,
+            process_name: "game".to_string(),
+            start_time_utc: state.start_time_utc,
+            original_priority_class: state.original_priority_class,
+            original_power_throttling: state.original_power_throttling,
+            ..Default::default()
+        });
     }
 
     fn persist_recovery_state(&self, eng: &EngineState) {
@@ -3394,34 +3425,21 @@ impl GameMonitorService {
             .as_ref()
             .and_then(|tc| tc.recovery_snapshot());
 
-        if eng.throttled_by_pid.is_empty()
-            && eng.boosted_games_by_pid.is_empty()
-            && eng.original_power_plan_guid.is_none()
-            && eng.original_toast_enabled.is_none()
-            && eng.stopped_update_services.is_empty()
-            && !eng.defender_disabled_by_us
-            && !eng.wallpaper_pause_state.is_active()
-            && !eng.display_apply_result.is_managed()
-            && !has_net_qos
-            && torrent_recovery.is_none()
-        {
-            rs.clear_state();
-            return;
-        }
-
-        let mut processes = Vec::new();
+        let mut processes = lock_unpoisoned(&self.pending_process_restores).clone();
+        let already_resumed = lock_unpoisoned(&self.frozen_fast_index).fast_resumed_pids.clone();
         for t in eng.throttled_by_pid.values() {
             processes.push(ModifiedProcessRecoveryRecord {
                 pid: t.pid,
                 process_name: t.process_name.clone(),
                 start_time_utc: t.start_time_utc,
                 original_priority_class: t.original_priority_class,
+                original_power_throttling: t.original_power_throttling,
                 original_io_priority: t.original_io_priority,
                 original_memory_priority: t.original_memory_priority,
                 original_affinity_mask: None,
                 cpu_sets_modified: t.cpu_sets_modified,
                 original_cpu_set_ids: t.original_cpu_set_ids.clone(),
-                was_suspended: t.is_suspended,
+                was_suspended: t.is_suspended && !already_resumed.contains(&t.pid),
             });
         }
         for b in eng.boosted_games_by_pid.values() {
@@ -3430,6 +3448,7 @@ impl GameMonitorService {
                 process_name: "game".to_string(),
                 start_time_utc: b.start_time_utc,
                 original_priority_class: b.original_priority_class,
+                original_power_throttling: b.original_power_throttling,
                 original_io_priority: None,
                 original_memory_priority: None,
                 original_affinity_mask: None,
@@ -3439,19 +3458,25 @@ impl GameMonitorService {
             });
         }
 
-        rs.save_state(&ActiveRecoveryState {
+        let state = ActiveRecoveryState {
             original_power_plan_guid: eng.original_power_plan_guid.clone(),
             original_toast_enabled: eng.original_toast_enabled,
             stopped_services: eng.stopped_update_services.clone(),
             defender_scan_disabled: eng.defender_disabled_by_us,
-            network_qos_applied: has_net_qos,
+            network_qos_applied: has_net_qos || eng.pending_qos_restore,
             paused_wallpaper_engine_exe: eng.wallpaper_pause_state.wallpaper_engine_exe.clone(),
             paused_lively_exe: eng.wallpaper_pause_state.lively_exe.clone(),
             original_display_hz: eng.display_apply_result.original_hz,
             secondary_monitors_disabled: eng.display_apply_result.secondary_disabled,
+            original_display_topology: eng.display_apply_result.original_topology,
             torrent_recovery,
             processes,
-        });
+        };
+        if state.has_pending() {
+            rs.save_state(&state);
+        } else {
+            rs.clear_state();
+        }
     }
 
     fn update_cpu_samples(
@@ -3949,7 +3974,7 @@ impl GameMonitorService {
                 .deps
                 .network_qos_service
                 .as_ref()
-                .is_some_and(|n| n.has_active_policies()),
+                .is_some_and(|n| n.has_confirmed_background_limit()),
             is_game_dscp_active: eng
                 .deps
                 .network_qos_service

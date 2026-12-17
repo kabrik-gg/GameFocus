@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use windows_sys::Win32::Foundation::{BOOL, FILETIME, HWND, LPARAM, RECT};
+use windows_sys::Win32::Foundation::{GetLastError, BOOL, ERROR_INVALID_PARAMETER, FILETIME, HANDLE, HWND, LPARAM, RECT, STILL_ACTIVE};
 use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -12,7 +12,7 @@ use windows_sys::Win32::System::ProcessStatus::{
 };
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, GetPriorityClass, GetProcessIoCounters,
+    GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, GetPriorityClass, GetProcessIoCounters,
     GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, SetPriorityClass, TerminateProcess,
     IO_COUNTERS,
 };
@@ -130,10 +130,16 @@ pub trait ProcessController: Send + Sync {
 
     fn apply_game_boost(&self, pid: u32, boost_priority: bool) -> BoostApplyResult;
     fn trim_working_set(&self, pid: u32) -> f64;
-    fn resume_process_fast(&self, pid: u32) -> bool;
+    fn resume_process_fast(&self, pid: u32, start_time_utc: DateTime<Utc>) -> bool;
     fn query_process_name_by_pid(&self, pid: u32) -> Option<String>;
+    fn query_process_start_time(&self, pid: u32) -> Option<DateTime<Utc>>;
     fn kill_process(&self, pid: u32, expected_start_time_utc: Option<DateTime<Utc>>) -> bool;
     fn restore_process(&self, request: &RestoreProcessRequest) -> bool;
+
+    /// Returns only operations still required after this attempt.
+    fn restore_process_remaining(&self, request: &RestoreProcessRequest) -> Option<RestoreProcessRequest> {
+        (!self.restore_process(request)).then(|| request.clone())
+    }
 }
 
 pub struct Win32ProcessController {
@@ -265,22 +271,17 @@ impl Win32ProcessController {
 
             let original_memory_priority =
                 known_original_memory_priority.or_else(|| get_memory_priority(handle));
-            let mut memory_priority_lowered = false;
-            if lower_memory_priority {
-                memory_priority_lowered = set_memory_priority(handle, MEMORY_PRIORITY_VERY_LOW);
-            } else if let Some(orig_mem) = original_memory_priority {
-                let _ = set_memory_priority(handle, orig_mem);
-            }
-
-            let suspended = already_suspended || nt_suspend_process(handle) == 0;
-            if !suspended {
-                if memory_priority_lowered {
-                    if let Some(orig_mem) = original_memory_priority {
-                        let _ = set_memory_priority(handle, orig_mem);
-                    }
-                }
+            if !already_suspended && nt_suspend_process(handle) != 0 {
                 return ThrottleApplyResult::default();
             }
+            let memory_priority_lowered = if lower_memory_priority && original_memory_priority.is_some() {
+                set_memory_priority(handle, MEMORY_PRIORITY_VERY_LOW)
+            } else {
+                if let Some(original) = original_memory_priority {
+                    let _ = set_memory_priority(handle, original);
+                }
+                false
+            };
 
             ThrottleApplyResult {
                 success: true,
@@ -298,6 +299,15 @@ impl Win32ProcessController {
             }
         }
     }
+}
+
+unsafe fn process_start_time(handle: HANDLE) -> Option<DateTime<Utc>> {
+    let (mut creation, mut exit, mut kernel, mut user): (FILETIME, FILETIME, FILETIME, FILETIME) =
+        unsafe { std::mem::zeroed() };
+    if unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) } == 0 {
+        return None;
+    }
+    filetime_to_utc(creation)
 }
 
 impl ProcessController for Win32ProcessController {
@@ -550,13 +560,9 @@ impl ProcessController for Win32ProcessController {
             }
             let _guard = ScopedHandle(handle);
 
-            if was_suspended {
-                let _ = nt_resume_process(handle);
-            }
-
             let original_priority =
                 known_original_priority.unwrap_or_else(|| GetPriorityClass(handle));
-            if original_priority == 0 {
+            if original_priority == 0 || (was_suspended && nt_resume_process(handle) != 0) {
                 return ThrottleApplyResult::default();
             }
 
@@ -618,7 +624,7 @@ impl ProcessController for Win32ProcessController {
                 let _ = set_process_default_cpu_sets(handle, orig_ids);
             }
 
-            if !priority_applied && !eco_applied {
+            if !was_suspended && !priority_applied && !eco_applied && !io_lowered && !memory_priority_lowered && !cpu_sets_restricted {
                 return ThrottleApplyResult::default();
             }
 
@@ -716,14 +722,25 @@ impl ProcessController for Win32ProcessController {
         }
     }
 
-    fn resume_process_fast(&self, pid: u32) -> bool {
+    fn resume_process_fast(&self, pid: u32, start_time_utc: DateTime<Utc>) -> bool {
         unsafe {
-            let handle = OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid);
+            let handle = OpenProcess(PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if handle.is_null() {
                 return false;
             }
             let _guard = ScopedHandle(handle);
-            nt_resume_process(handle) == 0
+            process_start_time(handle) == Some(start_time_utc) && nt_resume_process(handle) == 0
+        }
+    }
+
+    fn query_process_start_time(&self, pid: u32) -> Option<DateTime<Utc>> {
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return None;
+            }
+            let _guard = ScopedHandle(handle);
+            process_start_time(handle)
         }
     }
 
@@ -777,82 +794,73 @@ impl ProcessController for Win32ProcessController {
     }
 
     fn restore_process(&self, request: &RestoreProcessRequest) -> bool {
+        self.restore_process_remaining(request).is_none()
+    }
+
+    fn restore_process_remaining(&self, request: &RestoreProcessRequest) -> Option<RestoreProcessRequest> {
+        let mut pending = request.clone();
         unsafe {
-            let mut access = PROCESS_SET_INFORMATION
-                | PROCESS_SET_LIMITED_INFORMATION
-                | PROCESS_QUERY_LIMITED_INFORMATION;
-            if request.was_suspended {
-                access |= PROCESS_SUSPEND_RESUME;
-            }
-            let mut has_set_info = true;
-            let mut handle = OpenProcess(access, 0, request.pid);
+            let query_access = PROCESS_QUERY_LIMITED_INFORMATION;
+            let resume_access = if request.was_suspended { PROCESS_SUSPEND_RESUME } else { 0 };
+            let mut handle = OpenProcess(
+                query_access | resume_access | PROCESS_SET_INFORMATION | PROCESS_SET_LIMITED_INFORMATION,
+                0,
+                request.pid,
+            );
             if handle.is_null() {
-                let mut fallback_access =
-                    PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION;
-                if request.was_suspended {
-                    fallback_access |= PROCESS_SUSPEND_RESUME;
-                }
-                handle = OpenProcess(fallback_access, 0, request.pid);
+                handle = OpenProcess(query_access | resume_access | PROCESS_SET_INFORMATION, 0, request.pid);
             }
-            if handle.is_null() && request.was_suspended {
-                handle = OpenProcess(
-                    PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION,
-                    0,
-                    request.pid,
-                );
-                has_set_info = false;
+            let can_set = !handle.is_null();
+            if handle.is_null() {
+                handle = OpenProcess(query_access | resume_access, 0, request.pid);
             }
             if handle.is_null() {
-                return false;
+                return (GetLastError() != ERROR_INVALID_PARAMETER).then_some(pending);
             }
             let _guard = ScopedHandle(handle);
+            let mut exit_code = 0;
+            if GetExitCodeProcess(handle, &mut exit_code) != 0 && exit_code != STILL_ACTIVE as u32 {
+                return None;
+            }
 
             if let Some(expected) = request.expected_start_time_utc {
-                let (mut creation, mut exit, mut kernel, mut user) = (
-                    std::mem::zeroed(),
-                    std::mem::zeroed(),
-                    std::mem::zeroed(),
-                    std::mem::zeroed(),
-                );
-                if GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) != 0 {
-                    if let Some(actual) = filetime_to_utc(creation) {
-                        if (actual - expected).num_milliseconds().abs() > 2000 {
-                            return false;
-                        }
-                    }
+                match process_start_time(handle) {
+                    Some(actual) if actual != expected => return None,
+                    None => return Some(pending),
+                    _ => {}
                 }
             }
 
-            let resumed = if request.was_suspended {
-                nt_resume_process(handle) == 0
-            } else {
-                true
-            };
-
-            if !has_set_info {
-                return resumed;
+            if pending.was_suspended && nt_resume_process(handle) == 0 {
+                pending.was_suspended = false;
             }
-
-            let restored_prio = request.original_priority_class == 0
-                || SetPriorityClass(handle, request.original_priority_class) != 0;
-
-            let mut restore_throttling = request.original_power_throttling.unwrap_or_default();
-            restore_throttling.version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-            let restored_eco = set_power_throttling_state(handle, &restore_throttling);
-
-            if let Some(orig_io) = request.original_io_priority {
-                let _ = nt_set_io_priority(handle, orig_io);
+            if can_set {
+                if pending.original_priority_class != 0 && SetPriorityClass(handle, pending.original_priority_class) != 0 {
+                    pending.original_priority_class = 0;
+                }
+                if let Some(mut state) = pending.original_power_throttling {
+                    state.version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+                    if set_power_throttling_state(handle, &state) {
+                        pending.original_power_throttling = None;
+                    }
+                }
+                if pending.original_io_priority.is_some_and(|value| nt_set_io_priority(handle, value)) {
+                    pending.original_io_priority = None;
+                }
+                if pending.original_memory_priority.is_some_and(|value| set_memory_priority(handle, value)) {
+                    pending.original_memory_priority = None;
+                }
+                if pending.restore_cpu_sets && set_process_default_cpu_sets(handle, &pending.original_cpu_set_ids) {
+                    pending.restore_cpu_sets = false;
+                    pending.original_cpu_set_ids.clear();
+                }
             }
-
-            if let Some(orig_mem) = request.original_memory_priority {
-                let _ = set_memory_priority(handle, orig_mem);
-            }
-
-            if request.restore_cpu_sets {
-                let _ = set_process_default_cpu_sets(handle, &request.original_cpu_set_ids);
-            }
-
-            resumed || restored_prio || restored_eco
         }
+        (pending.was_suspended
+            || pending.original_priority_class != 0
+            || pending.original_power_throttling.is_some()
+            || pending.original_io_priority.is_some()
+            || pending.original_memory_priority.is_some()
+            || pending.restore_cpu_sets).then_some(pending)
     }
 }

@@ -3,18 +3,15 @@ use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use windows_sys::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED};
-use windows_sys::Win32::System::Threading::OpenProcess;
 
 use crate::models::AppConfig;
-use crate::native::win32::{atomic_write_file, ScopedHandle, PROCESS_QUERY_LIMITED_INFORMATION};
+use crate::native::win32::{atomic_write_file, ProcessPowerThrottlingState};
 use crate::services::config::default_app_data_dir;
 use crate::services::defender::DefenderControlService;
 use crate::services::dnd::DoNotDisturbService;
 use crate::services::network_qos::NetworkQoSService;
 use crate::services::power_plan::PowerPlanService;
 use crate::services::process_controller::{ProcessController, RestoreProcessRequest};
-use crate::services::startup::StartupService;
 use crate::services::torrent::{TorrentControlService, TorrentRecoverySnapshot};
 use crate::services::wallpaper_display::{WallpaperDisplayService, WallpaperPauseState};
 use crate::services::windows_services::WindowsServicesControlService;
@@ -26,6 +23,7 @@ pub struct ModifiedProcessRecoveryRecord {
     pub process_name: String,
     pub start_time_utc: Option<DateTime<Utc>>,
     pub original_priority_class: u32,
+    pub original_power_throttling: Option<ProcessPowerThrottlingState>,
     pub original_io_priority: Option<i32>,
     pub original_memory_priority: Option<u32>,
     pub original_affinity_mask: Option<u64>,
@@ -46,21 +44,52 @@ pub struct ActiveRecoveryState {
     pub paused_lively_exe: Option<String>,
     pub original_display_hz: Option<u32>,
     pub secondary_monitors_disabled: bool,
+    pub original_display_topology: Option<u32>,
     pub torrent_recovery: Option<TorrentRecoverySnapshot>,
     pub processes: Vec<ModifiedProcessRecoveryRecord>,
 }
 
-fn is_pid_potentially_alive(pid: u32) -> bool {
-    if pid <= 4 {
-        return false;
+impl ActiveRecoveryState {
+    pub fn has_pending(&self) -> bool {
+        self.original_power_plan_guid.is_some()
+            || self.original_toast_enabled.is_some()
+            || !self.stopped_services.is_empty()
+            || self.defender_scan_disabled
+            || self.network_qos_applied
+            || self.paused_wallpaper_engine_exe.is_some()
+            || self.paused_lively_exe.is_some()
+            || self.original_display_hz.is_some()
+            || self.secondary_monitors_disabled
+            || self.torrent_recovery.is_some()
+            || !self.processes.is_empty()
     }
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if !h.is_null() {
-            let _guard = ScopedHandle(h);
+}
+
+impl ModifiedProcessRecoveryRecord {
+    /// Returns true once all changes are restored or the original process is gone.
+    pub fn try_restore(&mut self, controller: &dyn ProcessController) -> bool {
+        let request = RestoreProcessRequest {
+            pid: self.pid,
+            expected_start_time_utc: self.start_time_utc,
+            original_priority_class: self.original_priority_class,
+            original_power_throttling: self.original_power_throttling,
+            original_io_priority: self.original_io_priority,
+            original_memory_priority: self.original_memory_priority,
+            restore_cpu_sets: self.cpu_sets_modified,
+            original_cpu_set_ids: self.original_cpu_set_ids.clone(),
+            was_suspended: self.was_suspended,
+        };
+        let Some(remaining) = controller.restore_process_remaining(&request) else {
             return true;
-        }
-        GetLastError() == ERROR_ACCESS_DENIED
+        };
+        self.original_priority_class = remaining.original_priority_class;
+        self.original_power_throttling = remaining.original_power_throttling;
+        self.original_io_priority = remaining.original_io_priority;
+        self.original_memory_priority = remaining.original_memory_priority;
+        self.cpu_sets_modified = remaining.restore_cpu_sets;
+        self.original_cpu_set_ids = remaining.original_cpu_set_ids;
+        self.was_suspended = remaining.was_suspended;
+        false
     }
 }
 
@@ -74,6 +103,14 @@ impl RecoveryStateService {
         let dir = config_directory.unwrap_or_else(default_app_data_dir);
         Self {
             state_file_path: dir.join("active_state.json"),
+        }
+    }
+
+    pub fn load_state(&self) -> Result<Option<ActiveRecoveryState>, String> {
+        match fs::read(&self.state_file_path) {
+            Ok(raw) => serde_json::from_slice(&raw).map(Some).map_err(|err| err.to_string()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.to_string()),
         }
     }
 
@@ -145,106 +182,60 @@ impl RecoveryStateService {
         wallpaper_display: Option<&WallpaperDisplayService>,
         torrent_control: Option<(&mut TorrentControlService, &AppConfig)>,
     ) -> usize {
-        if !self.state_file_path.exists() {
+        let Ok(Some(mut state)) = self.load_state() else {
             return 0;
+        };
+        let process_count = state.processes.len();
+        state.processes.retain_mut(|record| !record.try_restore(process_controller));
+        let recovered = process_count - state.processes.len();
+
+        if let Some(guid) = state.original_power_plan_guid.as_deref() {
+            if power_plan_service.is_some_and(|service| service.set_active_plan(guid)) {
+                state.original_power_plan_guid = None;
+            }
         }
-
-        let is_elevated = StartupService::is_current_process_elevated();
-        let mut recovered = 0usize;
-        let mut remaining = ActiveRecoveryState::default();
-        let mut has_remaining = false;
-
-        if let Ok(json) = fs::read_to_string(&self.state_file_path) {
-            if let Ok(state) = serde_json::from_str::<ActiveRecoveryState>(&json) {
-                for proc_rec in state.processes {
-                    let req = RestoreProcessRequest {
-                        pid: proc_rec.pid,
-                        expected_start_time_utc: proc_rec.start_time_utc,
-                        original_priority_class: proc_rec.original_priority_class,
-                        original_power_throttling: None,
-                        original_io_priority: proc_rec.original_io_priority,
-                        original_memory_priority: proc_rec.original_memory_priority,
-                        restore_cpu_sets: proc_rec.cpu_sets_modified,
-                        original_cpu_set_ids: proc_rec.original_cpu_set_ids.clone(),
-                        was_suspended: proc_rec.was_suspended,
-                    };
-                    if process_controller.restore_process(&req) {
-                        recovered += 1;
-                    } else if !is_elevated && is_pid_potentially_alive(proc_rec.pid) {
-                        remaining.processes.push(proc_rec);
-                        has_remaining = true;
-                    }
-                }
-
-                if let (Some(pps), Some(guid)) =
-                    (power_plan_service, state.original_power_plan_guid.as_deref())
-                {
-                    if !guid.trim().is_empty() {
-                        pps.set_active_plan(guid);
-                    }
-                }
-
-                if let (Some(dnd), Some(toast)) = (dnd_service, state.original_toast_enabled) {
-                    dnd.restore(Some(toast));
-                }
-
-                if !state.stopped_services.is_empty() {
-                    if is_elevated {
-                        if let Some(sc) = services_control {
-                            sc.restore_services(&state.stopped_services);
-                        }
-                    } else {
-                        remaining.stopped_services = state.stopped_services;
-                        has_remaining = true;
-                    }
-                }
-
-                if state.defender_scan_disabled {
-                    if is_elevated {
-                        if let Some(dc) = defender_control {
-                            dc.restore_scheduled_scan(true);
-                        }
-                    } else {
-                        remaining.defender_scan_disabled = true;
-                        has_remaining = true;
-                    }
-                }
-
-                if state.network_qos_applied {
-                    if is_elevated {
-                        if let Some(nq) = network_qos {
-                            nq.clear_policies();
-                        }
-                    } else {
-                        remaining.network_qos_applied = true;
-                        has_remaining = true;
-                    }
-                }
-
-                if let Some(wd) = wallpaper_display {
-                    let wp = WallpaperPauseState {
-                        wallpaper_engine_exe: state.paused_wallpaper_engine_exe,
-                        lively_exe: state.paused_lively_exe,
-                    };
-                    if wp.is_active() {
-                        wd.resume_live_wallpapers(&wp);
-                    }
-                    if state.original_display_hz.is_some() || state.secondary_monitors_disabled {
-                        wd.restore_display_settings(
-                            state.original_display_hz,
-                            state.secondary_monitors_disabled,
-                        );
-                    }
-                }
-
-                if let (Some((tc, cfg)), Some(tr)) = (torrent_control, state.torrent_recovery) {
-                    tc.restore_from_snapshot(&tr, cfg);
-                }
+        if state.original_toast_enabled.is_some()
+            && dnd_service.is_some_and(|service| service.restore(state.original_toast_enabled))
+        {
+            state.original_toast_enabled = None;
+        }
+        if let Some(service) = services_control {
+            state.stopped_services = service.restore_services(&state.stopped_services);
+        }
+        if state.defender_scan_disabled
+            && defender_control.is_some_and(|service| service.restore_scheduled_scan(true))
+        {
+            state.defender_scan_disabled = false;
+        }
+        if state.network_qos_applied && network_qos.is_some_and(NetworkQoSService::clear_policies) {
+            state.network_qos_applied = false;
+        }
+        if let Some(service) = wallpaper_display {
+            let paused = WallpaperPauseState {
+                wallpaper_engine_exe: state.paused_wallpaper_engine_exe.take(),
+                lively_exe: state.paused_lively_exe.take(),
+            };
+            let remaining = service.resume_live_wallpapers(&paused);
+            state.paused_wallpaper_engine_exe = remaining.wallpaper_engine_exe;
+            state.paused_lively_exe = remaining.lively_exe;
+            if service.restore_display_settings_with_topology(
+                state.original_display_hz,
+                state.secondary_monitors_disabled,
+                state.original_display_topology,
+            ) {
+                state.original_display_hz = None;
+                state.secondary_monitors_disabled = false;
+                state.original_display_topology = None;
             }
         }
 
-        if has_remaining {
-            self.save_state(&remaining);
+        if let (Some((service, config)), Some(snapshot)) = (torrent_control, state.torrent_recovery.as_ref()) {
+            service.restore_from_snapshot(snapshot, config);
+            state.torrent_recovery = service.recovery_snapshot();
+        }
+
+        if state.has_pending() {
+            self.save_state(&state);
         } else {
             self.clear_state();
         }

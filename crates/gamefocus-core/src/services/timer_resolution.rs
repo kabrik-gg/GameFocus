@@ -28,13 +28,18 @@ impl TimerResolutionService {
         false
     }
 
-    pub fn restore(&mut self) {
-        if let Some(res) = self.applied_resolution.take() {
-            unsafe {
-                let _ = nt_set_timer_resolution(res, false);
-            }
+    pub fn restore(&mut self) -> bool {
+        let Some(resolution) = self.applied_resolution else {
+            return true;
+        };
+        if unsafe { nt_set_timer_resolution(resolution, false).is_some() } {
+            self.applied_resolution = None;
+            true
+        } else {
+            false
         }
     }
+
 }
 
 impl Drop for TimerResolutionService {

@@ -786,6 +786,26 @@ impl GameDiscoveryService {
     }
 }
 
+pub fn default_discovered_game_enabled(game: &GameEntry) -> bool {
+    if game.is_manual {
+        return game.is_enabled;
+    }
+    game.id.strip_prefix("steam:").is_none_or(|app_id| {
+        !ProtectedProcesses::is_default_disabled_steam_app(app_id, &game.name)
+    })
+}
+
+pub fn discovered_game_enabled(config: &crate::models::AppConfig, game: &GameEntry) -> bool {
+    if game.is_manual {
+        return game.is_enabled;
+    }
+    if set_contains_ci(Some(&config.disabled_discovered_game_ids), &game.id) {
+        false
+    } else {
+        game.is_enabled || set_contains_ci(Some(&config.enabled_discovered_game_ids), &game.id)
+    }
+}
+
 fn set_contains_ci(set: Option<&HashSet<String>>, value: &str) -> bool {
     let Some(s) = set else {
         return false;

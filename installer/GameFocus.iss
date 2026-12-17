@@ -56,6 +56,10 @@ russian.ConfirmUninstallPrompt=Вы действительно хотите уд
 english.ConfirmUninstallPrompt=Are you sure you want to uninstall GameFocus from this computer?
 russian.UninstallCompletedMsg=GameFocus успешно удалён с компьютера.
 english.UninstallCompletedMsg=GameFocus has been uninstalled from this computer.
+russian.WaitForGameFocus=Закройте GameFocus через трей и повторите попытку.
+english.WaitForGameFocus=Close GameFocus from the tray, wait for settings to be restored, and try again.
+russian.UninstallFailed=Не удалось удалить GameFocus.
+english.UninstallFailed=GameFocus could not be uninstalled.
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:TaskDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
@@ -125,42 +129,35 @@ begin
   Result := (GetInnoUninstallExe() <> '') or HasLegacyInstall();
 end;
 
-procedure StopRunningGameFocus(ExplicitAppExe: string);
+function OpenGameFocusEvent(Access: Cardinal; Inherit: Boolean; Name: string): THandle;
+  external 'OpenEventW@kernel32.dll stdcall';
+function SetGameFocusEvent(Handle: THandle): Boolean;
+  external 'SetEvent@kernel32.dll stdcall';
+function CloseGameFocusHandle(Handle: THandle): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+function StopRunningGameFocus(): Boolean;
 var
-  ResultCode: Integer;
-  InnoDir, InnoExe, LocalExe: string;
-  Signaled: Boolean;
+  ExitEvent: THandle;
+  Attempt: Integer;
 begin
-  Signaled := False;
-  if (ExplicitAppExe <> '') and FileExists(ExplicitAppExe) then
+  { Use the same shutdown event as GameFocus --exit without launching an existing file. }
+  ExitEvent := OpenGameFocusEvent(2, False, 'Local\GameFocus_Exit_Event');
+  if ExitEvent <> 0 then
   begin
-    Exec(ExplicitAppExe, '--exit', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Signaled := True;
+    SetGameFocusEvent(ExitEvent);
+    CloseGameFocusHandle(ExitEvent);
   end;
-
-  InnoDir := GetInnoInstallDir();
-  if InnoDir <> '' then
+  for Attempt := 1 to 100 do
   begin
-    InnoExe := AddBackslash(InnoDir) + 'GameFocus.exe';
-    if (CompareText(ExplicitAppExe, InnoExe) <> 0) and FileExists(InnoExe) then
+    if not CheckForMutexes('Local\GameFocus_SingleInstance_Mutex') then
     begin
-      Exec(InnoExe, '--exit', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-      Signaled := True;
+      Result := True;
+      Exit;
     end;
+    Sleep(200);
   end;
-
-  LocalExe := ExpandConstant('{localappdata}\Programs\GameFocus\GameFocus.exe');
-  if (CompareText(ExplicitAppExe, LocalExe) <> 0) and FileExists(LocalExe) then
-  begin
-    Exec(LocalExe, '--exit', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Signaled := True;
-  end;
-
-  if Signaled then
-    Sleep(2500);
-
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM GameFocus.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(300);
+  Result := False;
 end;
 
 procedure CleanupLegacyInstall();
@@ -181,16 +178,30 @@ begin
   RegDeleteValue(HKCU, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'GameFocus');
 end;
 
-procedure PerformFullUninstall();
+function PerformFullUninstall(): Boolean;
 var
   UninstExe, DataDir: string;
   ResultCode: Integer;
 begin
-  StopRunningGameFocus('');
+  Result := False;
+  if not StopRunningGameFocus() then
+  begin
+    MsgBox(CustomMessage('WaitForGameFocus'), mbError, MB_OK);
+    Exit;
+  end;
 
   UninstExe := GetInnoUninstallExe();
   if UninstExe <> '' then
-    Exec(UninstExe, '/VERYSILENT /NORESTART', '', SW_SHOW, ewWaitUntilTerminated, ResultCode);
+  begin
+    { Only delegate to the uninstaller from the standard protected installation. }
+    if (CompareText(ExtractFileDir(UninstExe), ExpandConstant('{commonpf64}\GameFocus')) <> 0) or
+       (not Exec(UninstExe, '/VERYSILENT /NORESTART', '', SW_SHOW, ewWaitUntilTerminated, ResultCode)) or
+       (ResultCode <> 0) then
+    begin
+      MsgBox(CustomMessage('UninstallFailed'), mbError, MB_OK);
+      Exit;
+    end;
+  end;
 
   CleanupLegacyInstall();
 
@@ -202,6 +213,7 @@ begin
     if MsgBox(CustomMessage('RemoveUserDataPrompt'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
       DelTree(DataDir, True, True, True);
   end;
+  Result := True;
 end;
 
 procedure InitializeWizard();
@@ -234,7 +246,11 @@ begin
       Result := False;
       Exit;
     end;
-    PerformFullUninstall();
+    if not PerformFullUninstall() then
+    begin
+      Result := False;
+      Exit;
+    end;
     MsgBox(CustomMessage('UninstallCompletedMsg'), mbInformation, MB_OK);
     UninstallCompleted := True;
     WizardForm.Close;
@@ -253,15 +269,20 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
-  StopRunningGameFocus(ExpandConstant('{app}\GameFocus.exe'));
+  if not StopRunningGameFocus() then
+  begin
+    Result := CustomMessage('WaitForGameFocus');
+    Exit;
+  end;
   CleanupLegacyInstall();
   Result := '';
 end;
 
 function InitializeUninstall(): Boolean;
 begin
-  StopRunningGameFocus(ExpandConstant('{app}\GameFocus.exe'));
-  Result := True;
+  Result := StopRunningGameFocus();
+  if not Result then
+    MsgBox(CustomMessage('WaitForGameFocus'), mbError, MB_OK);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

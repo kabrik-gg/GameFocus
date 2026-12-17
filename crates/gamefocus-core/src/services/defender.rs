@@ -63,16 +63,19 @@ impl DefenderControlService {
         disabled_ok
     }
 
-    pub fn restore_scheduled_scan(&self, was_disabled_by_us: bool) {
-        if !was_disabled_by_us || !StartupService::is_current_process_elevated() {
-            return;
+    pub fn restore_scheduled_scan(&self, was_disabled_by_us: bool) -> bool {
+        if !was_disabled_by_us {
+            return true;
+        }
+        if !StartupService::is_current_process_elevated() {
+            return false;
         }
 
         let schtasks = system32_executable("schtasks.exe");
-        let _ = run_hidden_command(
+        run_hidden_command(
             &schtasks,
             &["/Change", "/TN", DEFENDER_SCHEDULED_SCAN_TASK, "/ENABLE"],
             3500,
-        );
+        ).0
     }
 }

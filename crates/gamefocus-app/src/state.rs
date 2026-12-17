@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -43,6 +43,7 @@ const LOW_RAM_WEBVIEW_ARGS: &str = "--disable-gpu --renderer-process-limit=1 --d
 
 pub struct MutableAppState {
     pub config: AppConfig,
+    pub config_revision: u64,
     pub discovered_games: Vec<GameEntry>,
     pub latest_snapshot: MonitorSnapshot,
     pub cached_sessions: Vec<GameSessionRecord>,
@@ -54,6 +55,7 @@ pub struct MutableAppState {
 
 pub struct AppState {
     pub inner: Mutex<MutableAppState>,
+    pub config_transaction: Mutex<()>,
     pub config_service: ConfigService,
     pub startup_service: StartupService,
     pub discovery_service: GameDiscoveryService,
@@ -77,6 +79,7 @@ pub struct AppState {
 #[derive(Debug, Clone, Serialize)]
 pub struct BootstrapPayload {
     pub config: AppConfig,
+    pub config_revision: u64,
     pub snapshot: MonitorSnapshot,
     pub discovered_games: Vec<GameEntry>,
     pub gpu_preferences: HashMap<String, bool>,
@@ -94,6 +97,10 @@ pub struct BootstrapPayload {
 }
 
 impl AppState {
+    pub fn current_config(&self) -> AppConfig {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).config.clone()
+    }
+
     pub fn compute_gpu_preferences(
         &self,
         config: &AppConfig,
@@ -116,23 +123,12 @@ impl AppState {
     }
 
     pub fn sync_discovered_game_flags(config: &AppConfig, discovered: &mut [GameEntry]) {
-        let enabled_ids: HashSet<&str> = config
-            .enabled_discovered_game_ids
-            .iter()
-            .map(String::as_str)
-            .collect();
-        let disabled_ids: HashSet<&str> = config
-            .disabled_discovered_game_ids
-            .iter()
-            .map(String::as_str)
-            .collect();
-
-        for g in discovered.iter_mut() {
-            if enabled_ids.contains(g.id.as_str()) {
-                g.is_enabled = true;
-            } else if disabled_ids.contains(g.id.as_str()) {
-                g.is_enabled = false;
-            }
+        use gamefocus_core::services::discovery::{
+            default_discovered_game_enabled, discovered_game_enabled,
+        };
+        for game in discovered {
+            game.is_enabled = default_discovered_game_enabled(game);
+            game.is_enabled = discovered_game_enabled(config, game);
         }
     }
 
@@ -143,6 +139,7 @@ impl AppState {
         let resolved_theme = resolve_theme_mode(guard.config.theme_preference).to_string();
         BootstrapPayload {
             config: redact_config_for_ui(&guard.config),
+            config_revision: guard.config_revision,
             snapshot: guard.latest_snapshot.clone(),
             discovered_games: guard.discovered_games.clone(),
             gpu_preferences,

@@ -217,13 +217,19 @@ impl WallpaperDisplayService {
         applied
     }
 
-    pub fn resume_live_wallpapers(&self, state: &WallpaperPauseState) {
-        if let Some(ref we) = state.wallpaper_engine_exe {
-            let _ = spawn_wallpaper_cli(we, WallpaperAppKind::WallpaperEngine, &["-control", "play"]);
+    pub fn resume_live_wallpapers(&self, state: &WallpaperPauseState) -> WallpaperPauseState {
+        let mut pending = state.clone();
+        if pending.wallpaper_engine_exe.as_deref().is_some_and(|exe| {
+            spawn_wallpaper_cli(exe, WallpaperAppKind::WallpaperEngine, &["-control", "play"])
+        }) {
+            pending.wallpaper_engine_exe = None;
         }
-        if let Some(ref lively) = state.lively_exe {
-            let _ = spawn_wallpaper_cli(lively, WallpaperAppKind::Lively, &["app", "--pause", "false"]);
+        if pending.lively_exe.as_deref().is_some_and(|exe| {
+            spawn_wallpaper_cli(exe, WallpaperAppKind::Lively, &["app", "--pause", "false"])
+        }) {
+            pending.lively_exe = None;
         }
+        pending
     }
 
     pub fn apply_display_settings(
@@ -315,8 +321,8 @@ impl WallpaperDisplayService {
         res
     }
 
-    pub fn restore_display_settings(&self, original_hz: Option<u32>, secondary_disabled: bool) {
-        self.restore_display_settings_with_topology(original_hz, secondary_disabled, None);
+    pub fn restore_display_settings(&self, original_hz: Option<u32>, secondary_disabled: bool) -> bool {
+        self.restore_display_settings_with_topology(original_hz, secondary_disabled, None)
     }
 
     pub fn restore_display_settings_with_topology(
@@ -324,48 +330,34 @@ impl WallpaperDisplayService {
         original_hz: Option<u32>,
         secondary_disabled: bool,
         original_topology: Option<u32>,
-    ) {
+    ) -> bool {
         if secondary_disabled {
             let topo = original_topology
                 .map(|t| t & SDC_TOPOLOGY_SUPPLIED)
                 .filter(|&t| t != 0)
                 .unwrap_or(SDC_TOPOLOGY_EXTEND);
-            unsafe {
-                let _ = set_display_config(
-                    0,
-                    std::ptr::null(),
-                    0,
-                    std::ptr::null(),
-                    topo | SDC_APPLY,
-                );
+            if !unsafe {
+                set_display_config(0, std::ptr::null(), 0, std::ptr::null(), topo | SDC_APPLY) == Some(0)
+            } {
+                return false;
             }
         }
 
-        if let Some(hz) = original_hz {
-            unsafe {
-                let _ = ChangeDisplaySettingsExW(
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null(),
-                );
-                let mut cur_dm: DEVMODEW = std::mem::zeroed();
-                cur_dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
-                if EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut cur_dm) != 0
-                    && cur_dm.dmDisplayFrequency != hz
-                {
-                    cur_dm.dmFields = DM_DISPLAYFREQUENCY;
-                    cur_dm.dmDisplayFrequency = hz;
-                    let _ = ChangeDisplaySettingsExW(
-                        std::ptr::null(),
-                        &cur_dm,
-                        std::ptr::null_mut(),
-                        0,
-                        std::ptr::null(),
-                    );
-                }
+        let Some(hz) = original_hz else { return true };
+        unsafe {
+            let mut mode: DEVMODEW = std::mem::zeroed();
+            mode.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+            if EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut mode) == 0 {
+                return false;
             }
+            if mode.dmDisplayFrequency == hz {
+                return true;
+            }
+            mode.dmFields = DM_DISPLAYFREQUENCY;
+            mode.dmDisplayFrequency = hz;
+            ChangeDisplaySettingsExW(
+                std::ptr::null(), &mode, std::ptr::null_mut(), 0, std::ptr::null(),
+            ) == DISP_CHANGE_SUCCESSFUL
         }
     }
 }
