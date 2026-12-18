@@ -54,41 +54,58 @@
     }
   }
 
-  function confirmAction(title, message, okLabel = "Подтвердить") {
-    return new Promise((resolve) => {
-      const modal = document.getElementById("confirm-modal");
-      const titleEl = document.getElementById("confirm-modal-title");
-      const textEl = document.getElementById("confirm-modal-text");
-      const okBtn = document.getElementById("btn-confirm-ok");
-      const cancelBtn = document.getElementById("btn-confirm-cancel");
-      if (!modal || !okBtn || !cancelBtn) {
-        resolve(true);
-        return;
-      }
-      if (titleEl) titleEl.textContent = title || "Подтверждение";
-      if (textEl) textEl.textContent = message || "";
-      okBtn.textContent = okLabel;
-      modal.classList.remove("hidden");
+  let confirmationPending = false;
 
-      const finish = (accepted) => {
-        modal.classList.add("hidden");
-        okBtn.removeEventListener("click", onOk);
-        cancelBtn.removeEventListener("click", onCancel);
-        window.removeEventListener("keydown", onKey, true);
-        resolve(accepted);
-      };
-      const onOk = () => finish(true);
-      const onCancel = () => finish(false);
-      const onKey = (ev) => {
-        if (ev.key === "Escape") {
-          ev.preventDefault();
-          ev.stopPropagation();
-          finish(false);
+  function confirmAction(title, message, okLabel = "Подтвердить") {
+    const modal = document.getElementById("confirm-modal");
+    const titleEl = document.getElementById("confirm-modal-title");
+    const textEl = document.getElementById("confirm-modal-text");
+    const okBtn = document.getElementById("btn-confirm-ok");
+    const cancelBtn = document.getElementById("btn-confirm-cancel");
+    if (!(modal instanceof HTMLDialogElement) || modal.open || confirmationPending ||
+        ![titleEl, textEl, okBtn, cancelBtn].every((element) => modal.contains(element))) {
+      return Promise.resolve(false);
+    }
+    const form = okBtn.form;
+    if (!form || form !== cancelBtn.form || form.method !== "dialog") {
+      return Promise.resolve(false);
+    }
+
+    confirmationPending = true;
+    const trigger = document.activeElement;
+    titleEl.textContent = title || "Подтверждение";
+    textEl.textContent = message || "";
+    okBtn.textContent = okLabel;
+    modal.returnValue = "";
+    return new Promise((resolve) => {
+      const trapTab = (event) => {
+        if (event.key !== "Tab") return;
+        event.preventDefault();
+        const current = document.activeElement;
+        if (current === okBtn || current === cancelBtn) {
+          (current === okBtn ? cancelBtn : okBtn).focus();
+        } else {
+          (event.shiftKey ? okBtn : cancelBtn).focus();
         }
       };
-      okBtn.addEventListener("click", onOk);
-      cancelBtn.addEventListener("click", onCancel);
-      window.addEventListener("keydown", onKey, true);
+      const finish = () => {
+        modal.removeEventListener("keydown", trapTab);
+        const focusTarget = trigger?.isConnected ? trigger : document.getElementById(trigger?.id);
+        if (focusTarget instanceof HTMLElement) focusTarget.focus({ preventScroll: true });
+        confirmationPending = false;
+        resolve(modal.returnValue === "confirm");
+      };
+      modal.addEventListener("close", finish, { once: true });
+      modal.addEventListener("keydown", trapTab);
+      try {
+        modal.showModal();
+        cancelBtn.focus();
+      } catch {
+        modal.removeEventListener("close", finish);
+        modal.removeEventListener("keydown", trapTab);
+        confirmationPending = false;
+        resolve(false);
+      }
     });
   }
 

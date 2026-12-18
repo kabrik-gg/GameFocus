@@ -1,6 +1,10 @@
 function New-GameFocusPackage {
     param([Parameter(Mandatory)][string] $ver)
     $ErrorActionPreference = 'Stop'
+    $appVersion = (Get-Item -LiteralPath 'target/release/GameFocus.exe').VersionInfo
+    if ($appVersion.FileVersion -ne $ver -or $appVersion.ProductVersion -ne $ver) {
+        throw 'GameFocus.exe version does not match the release version.'
+    }
     New-Item -ItemType Directory -Force -Path dist, stage | Out-Null
     Copy-Item target/release/GameFocus.exe, target/release/WebView2Loader.dll, README.md, CHANGELOG.md stage/
     Compress-Archive -Path stage/* -DestinationPath dist/GameFocus-windows-x64.zip -Force
@@ -39,6 +43,10 @@ function New-GameFocusPackage {
     $setupName = "GameFocus_Setup_$ver.exe"
     if (-not (Test-Path "dist/$setupName")) {
       throw "Installer was not generated: dist/$setupName"
+    }
+    $setupVersion = (Get-Item -LiteralPath "dist/$setupName").VersionInfo
+    if ([version]$setupVersion.FileVersion -ne [version]"$ver.0") {
+        throw 'Installer version does not match the release version.'
     }
 }
 

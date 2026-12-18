@@ -38,12 +38,17 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $releaseTagPattern = '\Av(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\z'
+          function Test-ReleaseTag([string] $candidate) {
+            if ($candidate -cnotmatch $releaseTagPattern) { return $false }
+            $parts = $candidate.Substring(1).Split('.')
+            return -not ($parts | Where-Object { -not [uint16]::TryParse($_, [ref]$null) })
+          }
           $sortedTags = @(git tag -l "v*" | Where-Object {
-            $_ -cmatch $releaseTagPattern -and [version]::TryParse($_.Substring(1), [ref]$null)
+            Test-ReleaseTag $_
           } | Sort-Object { [version]$_.Substring(1) })
           if ($env:GITHUB_REF -like 'refs/tags/*') {
             $tag = $env:GITHUB_REF_NAME
-            if ($tag -cnotmatch $releaseTagPattern -or -not [version]::TryParse($tag.Substring(1), [ref]$null)) {
+            if (-not (Test-ReleaseTag $tag)) {
               throw "Release tags must have the form vMAJOR.MINOR.PATCH."
             }
             $prevTag = $sortedTags | Where-Object { $_ -ne $tag } | Select-Object -Last 1
@@ -65,7 +70,7 @@ jobs:
               $tag = "v1.0.0"
             }
           }
-          if ($tag -cnotmatch $releaseTagPattern -or -not [version]::TryParse($tag.Substring(1), [ref]$null)) {
+          if (-not (Test-ReleaseTag $tag)) {
             throw "Could not compute a valid release version."
           }
           $ver = $tag -replace '^v', ''
@@ -94,7 +99,7 @@ jobs:
         run: cargo build --release --locked --bin GameFocus
 
       - name: Upload binaries for signing
-        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        if: (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') && vars.ARTIFACT_SIGNING_ENABLED == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: GameFocus-release-inputs
@@ -105,7 +110,7 @@ jobs:
           retention-days: 2
 
       - name: Package CI artifacts
-        if: "!(startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')"
+        if: "!((startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') && vars.ARTIFACT_SIGNING_ENABLED == 'true')"
         shell: pwsh
         env:
           GAMEFOCUS_VERSION: ${{ steps.meta.outputs.ver }}
@@ -115,7 +120,7 @@ jobs:
           Write-GameFocusChecksums -ver $env:GAMEFOCUS_VERSION
 
       - name: Upload CI artifacts
-        if: "!(startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')"
+        if: "!((startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') && vars.ARTIFACT_SIGNING_ENABLED == 'true')"
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: GameFocus-windows-x64
@@ -125,7 +130,7 @@ jobs:
 
   sign_release:
     needs: build
-    if: github.actor == github.repository_owner && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
+    if: github.actor == github.repository_owner && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') && vars.ARTIFACT_SIGNING_ENABLED == 'true'
     runs-on: windows-latest
     permissions:
       contents: read
@@ -230,7 +235,12 @@ jobs:
 
   release:
     needs: [build, sign_release]
-    if: github.actor == github.repository_owner && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
+    if: >-
+      always() && !cancelled() && github.actor == github.repository_owner &&
+      (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') &&
+      needs.build.result == 'success' &&
+      ((vars.ARTIFACT_SIGNING_ENABLED == 'true' && needs.sign_release.result == 'success') ||
+       (vars.ARTIFACT_SIGNING_ENABLED != 'true' && needs.sign_release.result == 'skipped'))
     runs-on: windows-latest
     permissions:
       contents: write
@@ -254,12 +264,36 @@ jobs:
           GAMEFOCUS_TAG: ${{ needs.build.outputs.tag }}
           GAMEFOCUS_VERSION: ${{ needs.build.outputs.ver }}
           GAMEFOCUS_PREVIOUS_TAG: ${{ needs.build.outputs.prev_tag }}
+          GAMEFOCUS_SIGNED: ${{ needs.sign_release.result == 'success' }}
         run: |
           $tag = $env:GAMEFOCUS_TAG
           $ver = $env:GAMEFOCUS_VERSION
           $prevTag = $env:GAMEFOCUS_PREVIOUS_TAG
+          $ErrorActionPreference = 'Stop'
+          $tagRef = "refs/tags/$tag"
+          $peeledRef = $tagRef + '^{}'
+          $remoteRows = @(git ls-remote --tags origin $tagRef $peeledRef)
+          if ($LASTEXITCODE -ne 0) { throw 'Could not verify the remote release tag.' }
+          $remoteRefs = @{}
+          foreach ($row in $remoteRows) {
+            $sha, $ref = $row -split "\t", 2
+            $remoteRefs[$ref] = $sha
+          }
+          $remoteSha = $remoteRefs[$peeledRef]
+          if (-not $remoteSha) { $remoteSha = $remoteRefs[$tagRef] }
+          if ($remoteSha -and $remoteSha -cne $env:GITHUB_SHA) {
+            throw 'The release tag points to a different commit.'
+          }
+          if (-not $remoteSha -and $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch') {
+            throw 'The remote release tag is missing.'
+          }
           $setupAsset = "dist/GameFocus_Setup_$ver.exe"
           $notes = @()
+
+          if ($env:GAMEFOCUS_SIGNED -ne 'true') {
+            $notes += "Эта сборка выпущена без подписи Authenticode. Сверьте SHA-256 скачанного файла с SHA256SUMS.txt."
+            $notes += ""
+          }
 
           if (Test-Path CHANGELOG.md) {
             $lines = Get-Content CHANGELOG.md -Encoding UTF8
@@ -301,13 +335,9 @@ jobs:
 
           ($notes -join "`n") | Set-Content -Path release_notes.md -Encoding utf8
 
-          gh release view $tag *> $null
-          if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag $setupAsset dist/GameFocus-windows-x64.zip dist/SHA256SUMS.txt --clobber
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            gh release edit $tag --notes-file release_notes.md
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } else {
-            gh release create $tag $setupAsset dist/GameFocus-windows-x64.zip dist/SHA256SUMS.txt --target $env:GITHUB_SHA --title "GameFocus $tag" --notes-file release_notes.md
+          if (-not $remoteSha) {
+            gh api --method POST "repos/$env:GITHUB_REPOSITORY/git/refs" -f "ref=$tagRef" -f "sha=$env:GITHUB_SHA" --silent
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+          gh release create $tag $setupAsset dist/GameFocus-windows-x64.zip dist/SHA256SUMS.txt --verify-tag --title "GameFocus $tag" --notes-file release_notes.md
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

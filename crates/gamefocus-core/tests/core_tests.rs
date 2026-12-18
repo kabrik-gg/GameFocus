@@ -758,7 +758,7 @@ fn test_recovery_state_service() {
             ..Default::default()
         }],
         ..Default::default()
-    });
+    }).unwrap();
     assert!(rec.state_file_path.exists());
 
     let loaded = rec.load_state().unwrap().unwrap();
@@ -778,6 +778,44 @@ fn test_recovery_state_service() {
     assert!(legacy.original_display_topology.is_none());
     assert!(legacy.processes[0].original_power_throttling.is_none());
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_recovery_journal_skips_unchanged_writes_and_retries_failed_writes() {
+    let dir = temp_test_dir("recovery_write_retry");
+    let recovery = RecoveryStateService::new(Some(dir.clone()));
+    let record = |pid| ModifiedProcessRecoveryRecord {
+        pid,
+        was_suspended: true,
+        ..Default::default()
+    };
+    let mut state = ActiveRecoveryState {
+        processes: vec![record(42), record(43)],
+        ..Default::default()
+    };
+    fs::create_dir_all(&recovery.state_file_path).unwrap();
+    assert!(recovery.save_state(&state).is_err());
+    fs::remove_dir(&recovery.state_file_path).unwrap();
+    recovery.save_state(&state).unwrap();
+    assert_eq!(recovery.load_state().unwrap(), Some(state.clone()));
+
+    let file = std::fs::OpenOptions::new().write(true)
+        .open(&recovery.state_file_path).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000)).unwrap();
+    let original_time = file.metadata().unwrap().modified().unwrap();
+    drop(file);
+    state.processes.reverse();
+    recovery.clone().save_state(&state).unwrap();
+    assert_eq!(fs::metadata(&recovery.state_file_path).unwrap().modified().unwrap(), original_time);
+
+    state.processes[0].was_suspended = false;
+    recovery.save_state(&state).unwrap();
+    assert_ne!(fs::metadata(&recovery.state_file_path).unwrap().modified().unwrap(), original_time);
+    assert!(!recovery.load_state().unwrap().unwrap().processes[1].was_suspended);
+    recovery.clear_state().unwrap();
+    recovery.clear_state().unwrap();
+    assert!(!recovery.state_file_path.exists());
+    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -4552,7 +4590,7 @@ fn test_failed_recovery_is_retained_and_retried_by_monitor() {
         }],
         original_power_plan_guid: Some("example".into()),
         ..Default::default()
-    });
+    }).unwrap();
     assert_eq!(
         recovery.recover_from_crash(controller.as_ref(), None, None, None, None, None),
         0

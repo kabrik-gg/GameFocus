@@ -3473,9 +3473,9 @@ impl GameMonitorService {
             processes,
         };
         if state.has_pending() {
-            rs.save_state(&state);
+            let _ = rs.save_state(&state);
         } else {
-            rs.clear_state();
+            let _ = rs.clear_state();
         }
     }
 

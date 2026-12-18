@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -16,7 +17,7 @@ use crate::services::torrent::{TorrentControlService, TorrentRecoverySnapshot};
 use crate::services::wallpaper_display::{WallpaperDisplayService, WallpaperPauseState};
 use crate::services::windows_services::WindowsServicesControlService;
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct ModifiedProcessRecoveryRecord {
     pub pid: u32,
@@ -32,7 +33,7 @@ pub struct ModifiedProcessRecoveryRecord {
     pub was_suspended: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct ActiveRecoveryState {
     pub original_power_plan_guid: Option<String>,
@@ -93,9 +94,18 @@ impl ModifiedProcessRecoveryRecord {
     }
 }
 
+#[derive(Debug, Default)]
+enum WrittenRecoveryState {
+    #[default]
+    Unknown,
+    Missing,
+    Saved(Box<ActiveRecoveryState>),
+}
+
 #[derive(Debug, Clone)]
 pub struct RecoveryStateService {
     pub state_file_path: PathBuf,
+    written: Arc<Mutex<WrittenRecoveryState>>,
 }
 
 impl RecoveryStateService {
@@ -103,6 +113,7 @@ impl RecoveryStateService {
         let dir = config_directory.unwrap_or_else(default_app_data_dir);
         Self {
             state_file_path: dir.join("active_state.json"),
+            written: Arc::default(),
         }
     }
 
@@ -114,16 +125,33 @@ impl RecoveryStateService {
         }
     }
 
-    pub fn save_state(&self, state: &ActiveRecoveryState) {
-        if let Ok(json) = serde_json::to_string_pretty(state) {
-            let _ = atomic_write_file(&self.state_file_path, json.as_bytes());
+    pub fn save_state(&self, state: &ActiveRecoveryState) -> Result<(), String> {
+        let mut state = state.clone();
+        state.processes.sort_by_key(|record| (record.pid, record.start_time_utc));
+        let mut written = self.written.lock().unwrap_or_else(|error| error.into_inner());
+        if matches!(&*written, WrittenRecoveryState::Saved(previous) if **previous == state)
+            && self.state_file_path.is_file()
+        {
+            return Ok(());
         }
+        let json = serde_json::to_vec_pretty(&state).map_err(|error| error.to_string())?;
+        atomic_write_file(&self.state_file_path, &json)?;
+        *written = WrittenRecoveryState::Saved(Box::new(state));
+        Ok(())
     }
 
-    pub fn clear_state(&self) {
-        if self.state_file_path.exists() {
-            let _ = fs::remove_file(&self.state_file_path);
+    pub fn clear_state(&self) -> Result<(), String> {
+        let mut written = self.written.lock().unwrap_or_else(|error| error.into_inner());
+        if matches!(*written, WrittenRecoveryState::Missing) {
+            return Ok(());
         }
+        match fs::remove_file(&self.state_file_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+        }
+        *written = WrittenRecoveryState::Missing;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -235,9 +263,9 @@ impl RecoveryStateService {
         }
 
         if state.has_pending() {
-            self.save_state(&state);
+            let _ = self.save_state(&state);
         } else {
-            self.clear_state();
+            let _ = self.clear_state();
         }
         recovered
     }
