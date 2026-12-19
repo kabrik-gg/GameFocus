@@ -105,7 +105,9 @@ pub fn parse_kernel_network_event(
 #[derive(Debug)]
 pub struct FrameTimeAnalyzer {
     qpc_freq: f64,
-    last_present_qpc_by_pid: HashMap<u32, i64>,
+    last_present_qpc_by_stream: HashMap<(u32, u16, u64), i64>,
+    last_dxgi42_qpc_by_swapchain: HashMap<(u32, u64), i64>,
+    last_any_present_qpc: Option<i64>,
     ema_ms: Option<f64>,
     recent_frames_ms: VecDeque<f64>,
     session_histogram: [u64; HISTOGRAM_BUCKETS],
@@ -120,7 +122,9 @@ impl FrameTimeAnalyzer {
     pub fn new(qpc_freq: f64) -> Self {
         Self {
             qpc_freq: qpc_freq.max(1.0),
-            last_present_qpc_by_pid: HashMap::new(),
+            last_present_qpc_by_stream: HashMap::new(),
+            last_dxgi42_qpc_by_swapchain: HashMap::new(),
+            last_any_present_qpc: None,
             ema_ms: None,
             recent_frames_ms: VecDeque::with_capacity(LIVE_FRAME_WINDOW),
             session_histogram: [0; HISTOGRAM_BUCKETS],
@@ -133,7 +137,30 @@ impl FrameTimeAnalyzer {
     }
 
     pub fn record_present_qpc(&mut self, pid: u32, qpc: i64) {
-        let Some(prev) = self.last_present_qpc_by_pid.insert(pid, qpc) else {
+        self.record_present_qpc_for_stream(pid, 42, 0, qpc);
+    }
+
+    pub fn record_present_qpc_for_stream(
+        &mut self,
+        pid: u32,
+        event_id: u16,
+        swapchain_ptr: u64,
+        qpc: i64,
+    ) {
+        if event_id == 42 {
+            self.last_dxgi42_qpc_by_swapchain
+                .insert((pid, swapchain_ptr), qpc);
+        } else if event_id == 55 {
+            if let Some(&last_42) = self.last_dxgi42_qpc_by_swapchain.get(&(pid, swapchain_ptr)) {
+                if qpc >= last_42 && ((qpc - last_42) as f64) / self.qpc_freq < 2.0 {
+                    return;
+                }
+            }
+        }
+        self.last_any_present_qpc = Some(qpc);
+
+        let key = (pid, event_id, swapchain_ptr);
+        let Some(prev) = self.last_present_qpc_by_stream.insert(key, qpc) else {
             return;
         };
         if qpc <= prev {
@@ -141,7 +168,7 @@ impl FrameTimeAnalyzer {
         }
 
         let dt_ms = ((qpc - prev) as f64) * 1000.0 / self.qpc_freq;
-        if !(0.5..=10_000.0).contains(&dt_ms) {
+        if !(0.5..=2000.0).contains(&dt_ms) {
             return;
         }
 
@@ -160,22 +187,28 @@ impl FrameTimeAnalyzer {
             }
         }
 
-        if dt_ms <= 2000.0 {
-            let next_ema = match self.ema_ms {
-                Some(prev_ema) => prev_ema * 0.95 + dt_ms * 0.05,
-                None => dt_ms,
-            };
-            self.ema_ms = Some(next_ema);
+        let next_ema = match self.ema_ms {
+            Some(prev_ema) => prev_ema * 0.95 + dt_ms * 0.05,
+            None => dt_ms,
+        };
+        self.ema_ms = Some(next_ema);
 
-            if self.recent_frames_ms.len() >= LIVE_FRAME_WINDOW {
-                self.recent_frames_ms.pop_front();
+        if self.recent_frames_ms.len() >= LIVE_FRAME_WINDOW {
+            self.recent_frames_ms.pop_front();
+        }
+        self.recent_frames_ms.push_back(dt_ms);
+
+        let bucket = (dt_ms.round() as usize).min(HISTOGRAM_BUCKETS - 1);
+        self.session_histogram[bucket] = self.session_histogram[bucket].saturating_add(1);
+        self.session_total_frames = self.session_total_frames.saturating_add(1);
+        self.session_total_ms += dt_ms;
+    }
+
+    pub fn expire_stale_live_window(&mut self, now_qpc: i64) {
+        if let Some(last) = self.last_any_present_qpc {
+            if now_qpc > last && ((now_qpc - last) as f64) / self.qpc_freq > 2.5 {
+                self.recent_frames_ms.clear();
             }
-            self.recent_frames_ms.push_back(dt_ms);
-
-            let bucket = (dt_ms.round() as usize).min(HISTOGRAM_BUCKETS - 1);
-            self.session_histogram[bucket] = self.session_histogram[bucket].saturating_add(1);
-            self.session_total_frames = self.session_total_frames.saturating_add(1);
-            self.session_total_ms += dt_ms;
         }
     }
 
@@ -437,7 +470,7 @@ fn enable_filtered_frame_provider(
     provider_guid: &GUID,
     event_ids: &[u16],
     game_pids: &[u32],
-) {
+) -> bool {
     let extra_ids = event_ids.len().saturating_sub(1);
     let filter_bytes_len = size_of::<EVENT_FILTER_EVENT_ID>() + extra_ids * size_of::<u16>();
     let mut filter_buf = vec![0u64; filter_bytes_len.div_ceil(size_of::<u64>())];
@@ -482,7 +515,7 @@ fn enable_filtered_frame_provider(
     };
 
     unsafe {
-        let _ = (api.enable_trace_ex2)(
+        (api.enable_trace_ex2)(
             session_handle,
             provider_guid,
             EVENT_CONTROL_CODE_ENABLE_PROVIDER,
@@ -491,7 +524,7 @@ fn enable_filtered_frame_provider(
             0,
             0,
             &params,
-        );
+        ) == 0
     }
 }
 
@@ -530,8 +563,8 @@ unsafe extern "system" fn etw_event_record_callback(record: *mut EVENT_RECORD) {
         return;
     }
 
-    let is_present = (guid_eq(provider, &DXGI_PROVIDER_GUID) && matches!(event_id, 42 | 55))
-        || (guid_eq(provider, &D3D9_PROVIDER_GUID) && event_id == 1);
+    let is_dxgi = guid_eq(provider, &DXGI_PROVIDER_GUID) && matches!(event_id, 42 | 55);
+    let is_present = is_dxgi || (guid_eq(provider, &D3D9_PROVIDER_GUID) && event_id == 1);
     if !is_present {
         return;
     }
@@ -545,8 +578,20 @@ unsafe extern "system" fn etw_event_record_callback(record: *mut EVENT_RECORD) {
         return;
     }
 
+    let swapchain_ptr = if is_dxgi && !rec.UserData.is_null() && rec.UserDataLength >= 8 {
+        let bytes = std::slice::from_raw_parts(rec.UserData as *const u8, 8);
+        u64::from_le_bytes(bytes.try_into().unwrap_or([0; 8]))
+    } else {
+        0
+    };
+
     if let Ok(mut analyzer) = shared.frame_analyzer.lock() {
-        analyzer.record_present_qpc(header_pid, rec.EventHeader.TimeStamp);
+        analyzer.record_present_qpc_for_stream(
+            header_pid,
+            event_id,
+            swapchain_ptr,
+            rec.EventHeader.TimeStamp,
+        );
     }
 }
 
@@ -607,6 +652,7 @@ impl EtwTelemetryBackend for Win32EtwTelemetryBackend {
             return false;
         }
 
+        let mut any_provider_enabled = false;
         if track_network {
             const KERNEL_NETWORK_KEYWORDS_IPV4_IPV6: u64 = 0x10 | 0x20;
             let err = unsafe {
@@ -621,35 +667,40 @@ impl EtwTelemetryBackend for Win32EtwTelemetryBackend {
                     std::ptr::null(),
                 )
             };
-            if err != 0 && !track_frames {
-                let mut cleanup_buf = alloc_properties_buffer(&session_wide);
-                unsafe {
-                    let _ = (api.control_trace_w)(
-                        session_handle,
-                        std::ptr::null(),
-                        cleanup_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES,
-                        EVENT_TRACE_CONTROL_STOP,
-                    );
-                }
-                return false;
+            if err == 0 {
+                any_provider_enabled = true;
             }
         }
 
         if track_frames {
-            enable_filtered_frame_provider(
+            let dxgi_ok = enable_filtered_frame_provider(
                 api,
                 session_handle,
                 &DXGI_PROVIDER_GUID,
                 &DXGI_PRESENT_IDS,
                 game_pids,
             );
-            enable_filtered_frame_provider(
+            let d3d9_ok = enable_filtered_frame_provider(
                 api,
                 session_handle,
                 &D3D9_PROVIDER_GUID,
                 &D3D9_PRESENT_IDS,
                 game_pids,
             );
+            any_provider_enabled |= dxgi_ok || d3d9_ok;
+        }
+
+        if !any_provider_enabled {
+            let mut cleanup_buf = alloc_properties_buffer(&session_wide);
+            unsafe {
+                let _ = (api.control_trace_w)(
+                    session_handle,
+                    std::ptr::null(),
+                    cleanup_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES,
+                    EVENT_TRACE_CONTROL_STOP,
+                );
+            }
+            return false;
         }
 
         let shared = Arc::new(EtwSharedState::new(
@@ -716,19 +767,16 @@ impl EtwTelemetryBackend for Win32EtwTelemetryBackend {
             return false;
         }
 
-        if let Ok(mut guard) = self.active.lock() {
-            *guard = Some(ActiveSession {
-                session_handle,
-                trace_handle,
-                track_frames,
-                last_filtered_pids: game_pids.to_vec(),
-                shared,
-                consumer_thread,
-            });
-            return true;
-        }
-
-        false
+        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(ActiveSession {
+            session_handle,
+            trace_handle,
+            track_frames,
+            last_filtered_pids: game_pids.to_vec(),
+            shared,
+            consumer_thread,
+        });
+        true
     }
 
     fn update_game_pids(&self, game_pids: &[u32]) {
@@ -792,6 +840,13 @@ impl EtwTelemetryBackend for Win32EtwTelemetryBackend {
             .frame_analyzer
             .lock()
             .map(|mut analyzer| {
+                let mut now_qpc = 0i64;
+                if unsafe {
+                    windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut now_qpc)
+                } != 0
+                {
+                    analyzer.expire_stale_live_window(now_qpc);
+                }
                 let (live_fps, live_1pct) = analyzer.live_metrics();
                 let (sess_fps, sess_1pct) = analyzer.session_metrics();
                 let spikes = analyzer.take_stutter_spikes();

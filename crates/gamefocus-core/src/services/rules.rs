@@ -22,7 +22,7 @@ pub struct ResolvedThrottleDecision {
 pub struct RulesEngine;
 
 #[derive(Debug, Default)]
-pub(crate) struct WorkFreezeGroups {
+pub struct WorkFreezeGroups {
     pub eligible_processes: HashMap<u32, String>,
     pub visible_windows: HashMap<u32, String>,
 }
@@ -183,7 +183,7 @@ impl RulesEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn compute_work_freeze_tree_groups(
+    pub fn compute_work_freeze_tree_groups(
         processes: &[RunningProcessSnapshot],
         active_game_pids: &HashSet<u32>,
         active_game_dirs: &[String],
@@ -274,7 +274,12 @@ impl RulesEngine {
             }
             let mut matched_root: Option<String> = None;
             let mut cursor_pid = p.pid;
+            let mut ancestor_is_game = false;
             for _ in 0..8 {
+                if active_game_pids.contains(&cursor_pid) {
+                    ancestor_is_game = true;
+                    break;
+                }
                 if let Some(root_name) = valid_root_pids.get(&cursor_pid) {
                     matched_root = Some(root_name.clone());
                 }
@@ -302,12 +307,14 @@ impl RulesEngine {
                 }
                 cursor_pid = ppid;
             }
-            if let Some(root_name) = matched_root {
-                if window_owner {
-                    groups.visible_windows.insert(p.pid, root_name.clone());
-                }
-                if eligible {
-                    groups.eligible_processes.insert(p.pid, root_name);
+            if !ancestor_is_game {
+                if let Some(root_name) = matched_root {
+                    if window_owner {
+                        groups.visible_windows.insert(p.pid, root_name.clone());
+                    }
+                    if eligible {
+                        groups.eligible_processes.insert(p.pid, root_name);
+                    }
                 }
             }
         }
@@ -330,6 +337,9 @@ impl RulesEngine {
                 "browser",
                 "waterfox",
                 "zen",
+                "arc",
+                "thorium",
+                "floorp",
             ]
             .into_iter()
             .collect()
@@ -363,6 +373,17 @@ impl RulesEngine {
                 "photos",
                 "video.ui",
                 "wmplayer",
+                "microsoft.media.player",
+                "powerpnt",
+                "soffice",
+                "simpress",
+                "acrobat",
+                "acrord32",
+                "msrdc",
+                "rustdesk",
+                "zoom",
+                "ms-teams",
+                "teams",
             ]
             .into_iter()
             .collect()
@@ -626,18 +647,55 @@ impl RulesEngine {
         true
     }
 
+    fn normalize_windows_path_for_prefix(raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let mut s = trimmed.replace('/', "\\");
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            s = format!(r"\\{rest}");
+        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+            s = rest.to_string();
+        }
+        let mut prefix: Option<String> = None;
+        let mut parts: Vec<String> = Vec::new();
+        for comp in std::path::Path::new(&s).components() {
+            match comp {
+                std::path::Component::Prefix(p) => {
+                    prefix = Some(p.as_os_str().to_string_lossy().to_lowercase());
+                }
+                std::path::Component::RootDir => {}
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    parts.pop();
+                }
+                std::path::Component::Normal(seg) => {
+                    parts.push(seg.to_string_lossy().to_lowercase());
+                }
+            }
+        }
+        let mut out = String::new();
+        if let Some(p) = prefix {
+            out.push_str(&p);
+            out.push('\\');
+        } else if s.starts_with('\\') {
+            out.push('\\');
+        }
+        out.push_str(&parts.join("\\"));
+        let normalized = out.trim_end_matches('\\').to_string();
+        (!normalized.is_empty()).then_some(normalized)
+    }
+
     pub fn is_path_inside_directory(file_path: &str, directory_path: &str) -> bool {
-        if file_path.trim().is_empty() || directory_path.trim().is_empty() {
+        let (Some(file_norm), Some(dir_norm)) = (
+            Self::normalize_windows_path_for_prefix(file_path),
+            Self::normalize_windows_path_for_prefix(directory_path),
+        ) else {
             return false;
-        }
-        let dir_slash = directory_path.replace('/', "\\");
-        let dir_norm = dir_slash.trim_end_matches('\\');
-        if dir_norm.is_empty() {
-            return false;
-        }
-        let prefix = format!("{}\\", dir_norm.to_lowercase());
-        let file_lower = file_path.replace('/', "\\").to_lowercase();
-        file_lower.starts_with(&prefix)
+        };
+        let prefix = format!("{dir_norm}\\");
+        file_norm.starts_with(&prefix)
     }
 
     pub fn preset_rules(kind: RulePresetKind) -> Vec<AppRule> {

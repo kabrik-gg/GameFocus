@@ -1,6 +1,6 @@
 use windows_sys::Win32::System::Registry::HKEY_CURRENT_USER;
 
-use crate::native::win32::{reg_read_dword, reg_write_dword};
+use crate::native::win32::{notify_policy_setting_change, reg_read_dword, reg_write_dword};
 
 const PUSH_NOTIFICATIONS_KEY_PATH: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\PushNotifications";
 const TOAST_ENABLED_VALUE_NAME: &str = "ToastEnabled";
@@ -23,6 +23,7 @@ impl DoNotDisturbService {
             TOAST_ENABLED_VALUE_NAME,
             0,
         ) {
+            notify_policy_setting_change();
             Some(original)
         } else {
             None
@@ -30,13 +31,19 @@ impl DoNotDisturbService {
     }
 
     pub fn restore(&self, original_value: Option<u32>) -> bool {
-        original_value.is_none_or(|value| {
-            reg_write_dword(
-                HKEY_CURRENT_USER,
-                PUSH_NOTIFICATIONS_KEY_PATH,
-                TOAST_ENABLED_VALUE_NAME,
-                value,
-            )
-        })
+        let Some(value) = original_value else {
+            return true;
+        };
+        if reg_write_dword(
+            HKEY_CURRENT_USER,
+            PUSH_NOTIFICATIONS_KEY_PATH,
+            TOAST_ENABLED_VALUE_NAME,
+            value,
+        ) {
+            notify_policy_setting_change();
+            true
+        } else {
+            false
+        }
     }
 }

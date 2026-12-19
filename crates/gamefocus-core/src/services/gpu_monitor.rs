@@ -263,16 +263,30 @@ unsafe fn read_counter_array<F>(
         return;
     }
 
-    let words = (buf_size as usize).div_ceil(8);
-    let mut aligned_buf: Vec<u64> = vec![0u64; words];
-    let status2 = get_arr_fn(
-        counter,
-        format,
-        &mut buf_size,
-        &mut item_count,
-        aligned_buf.as_mut_ptr() as *mut c_void,
-    );
-    if status2 != 0 || item_count == 0 {
+    let mut aligned_buf: Vec<u64> = Vec::new();
+    let mut filled = false;
+    for _ in 0..3 {
+        if buf_size == 0 || buf_size > 8 * 1024 * 1024 {
+            return;
+        }
+        let words = (buf_size as usize).div_ceil(8);
+        aligned_buf.resize(words, 0);
+        let status2 = get_arr_fn(
+            counter,
+            format,
+            &mut buf_size,
+            &mut item_count,
+            aligned_buf.as_mut_ptr() as *mut c_void,
+        );
+        if status2 == 0 {
+            filled = item_count > 0;
+            break;
+        }
+        if status2 != PDH_MORE_DATA {
+            return;
+        }
+    }
+    if !filled {
         return;
     }
 

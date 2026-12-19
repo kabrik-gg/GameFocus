@@ -14,6 +14,12 @@ pub struct SessionStatsService {
     pub sessions_file_path: PathBuf,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoadError {
+    Io,
+    CorruptJson,
+}
+
 impl SessionStatsService {
     pub fn new(config_directory: Option<PathBuf>) -> Self {
         let dir = config_directory.unwrap_or_else(default_app_data_dir);
@@ -28,15 +34,15 @@ impl SessionStatsService {
         self.try_load_all_unlocked().unwrap_or_default()
     }
 
-    fn try_load_all_unlocked(&self) -> Result<Vec<GameSessionRecord>, ()> {
+    fn try_load_all_unlocked(&self) -> Result<Vec<GameSessionRecord>, LoadError> {
         if !self.sessions_file_path.exists() {
             return Ok(Vec::new());
         }
         let Ok(json) = fs::read_to_string(&self.sessions_file_path) else {
-            return Err(());
+            return Err(LoadError::Io);
         };
         let Ok(mut items) = serde_json::from_str::<Vec<GameSessionRecord>>(&json) else {
-            return Err(());
+            return Err(LoadError::CorruptJson);
         };
         items.sort_by_key(|a| std::cmp::Reverse(a.started_at_utc));
         Ok(items)
@@ -49,11 +55,21 @@ impl SessionStatsService {
         let _guard = self.sync.lock().unwrap_or_else(|e| e.into_inner());
         let mut list = match self.try_load_all_unlocked() {
             Ok(items) => items,
-            Err(()) => {
+            Err(LoadError::CorruptJson) => {
+                let backup = self.sessions_file_path.with_extension("json.corrupt");
+                let _ = fs::rename(&self.sessions_file_path, backup);
+                Vec::new()
+            }
+            Err(LoadError::Io) => {
                 std::thread::sleep(std::time::Duration::from_millis(50));
                 match self.try_load_all_unlocked() {
                     Ok(items) => items,
-                    Err(()) => return,
+                    Err(LoadError::CorruptJson) => {
+                        let backup = self.sessions_file_path.with_extension("json.corrupt");
+                        let _ = fs::rename(&self.sessions_file_path, backup);
+                        Vec::new()
+                    }
+                    Err(LoadError::Io) => return,
                 }
             }
         };

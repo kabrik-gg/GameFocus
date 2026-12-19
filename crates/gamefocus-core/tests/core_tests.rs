@@ -164,9 +164,19 @@ impl ProcessController for MockProcessController {
             ..Default::default()
         }
     }
-    fn apply_game_boost(&self, pid: u32, boost_priority: bool) -> BoostApplyResult {
+    fn apply_game_boost(
+        &self,
+        pid: u32,
+        expected_start_time_utc: Option<DateTime<Utc>>,
+        boost_priority: bool,
+    ) -> BoostApplyResult {
         if !boost_priority {
             return BoostApplyResult::default();
+        }
+        if let Some(expected) = expected_start_time_utc {
+            if self.query_process_start_time(pid) != Some(expected) {
+                return BoostApplyResult::default();
+            }
         }
         self.boosted.lock().unwrap().insert(pid);
         BoostApplyResult {
@@ -175,7 +185,12 @@ impl ProcessController for MockProcessController {
             original_power_throttling: None,
         }
     }
-    fn trim_working_set(&self, pid: u32) -> f64 {
+    fn trim_working_set(&self, pid: u32, expected_start_time_utc: Option<DateTime<Utc>>) -> f64 {
+        if let Some(expected) = expected_start_time_utc {
+            if self.query_process_start_time(pid) != Some(expected) {
+                return 0.0;
+            }
+        }
         self.trimmed.lock().unwrap().insert(pid);
         12.5
     }
@@ -841,6 +856,7 @@ fn test_live_win32_process_controller_throttle_boost_trim_restore() {
     let res = ctrl.apply_throttle(
         pid,
         &ThrottleOptions {
+            expected_start_time_utc: None,
             action: ThrottleAction::BelowNormal,
             lower_io_priority: true,
             lower_memory_priority: true,
@@ -866,10 +882,10 @@ fn test_live_win32_process_controller_throttle_boost_trim_restore() {
         }
     }
 
-    let boost = ctrl.apply_game_boost(pid, true);
+    let boost = ctrl.apply_game_boost(pid, None, true);
     assert!(boost.success);
 
-    let _trimmed = ctrl.trim_working_set(pid);
+    let _trimmed = ctrl.trim_working_set(pid, None);
 
     let restored = ctrl.restore_process(&RestoreProcessRequest {
         pid,
@@ -899,6 +915,7 @@ fn test_live_win32_process_controller_throttle_boost_trim_restore() {
     let freeze = ctrl.apply_throttle(
         pid,
         &ThrottleOptions {
+            expected_start_time_utc: None,
             action: ThrottleAction::Suspend,
             lower_io_priority: false,
             lower_memory_priority: false,
@@ -4751,4 +4768,469 @@ fn test_utorrent_partial_pause_and_failed_resume_keep_confirmed_batch() {
     assert!(restarted.restore(&config));
     assert!(restarted.recovery_snapshot().is_none());
     server.join().unwrap();
+}
+
+#[test]
+fn test_wave1_pid_identity_and_suspend_minimal_state() {
+    let mut child = Command::new("cmd")
+        .args(["/C", "ping -n 30 127.0.0.1 >nul"])
+        .spawn()
+        .expect("spawn helper process");
+    let pid = child.id();
+    let ctrl = Win32ProcessController::new();
+    let started = ctrl.query_process_start_time(pid).expect("process start time");
+    let wrong_start = started - chrono::Duration::seconds(5);
+
+    // Mismatched start time must reject throttle, boost, trim and kill.
+    let denied_throttle = ctrl.apply_throttle(
+        pid,
+        &ThrottleOptions {
+            expected_start_time_utc: Some(wrong_start),
+            action: ThrottleAction::Idle,
+            ..ThrottleOptions::default()
+        },
+        None,
+        None,
+        None,
+        false,
+    );
+    assert!(!denied_throttle.success);
+    assert!(!ctrl.apply_game_boost(pid, Some(wrong_start), true).success);
+    assert_eq!(ctrl.trim_working_set(pid, Some(wrong_start)), 0.0);
+    assert!(!ctrl.kill_process(pid, Some(wrong_start)));
+
+    // apply_suspend must not record an unmodified priority class.
+    let freeze = ctrl.apply_throttle(
+        pid,
+        &ThrottleOptions {
+            expected_start_time_utc: Some(started),
+            action: ThrottleAction::Suspend,
+            ..ThrottleOptions::default()
+        },
+        None,
+        None,
+        None,
+        false,
+    );
+    assert!(freeze.success);
+    assert!(freeze.is_suspended);
+    assert_eq!(freeze.original_priority_class, 0);
+    assert!(ctrl.resume_process_fast(pid, started));
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn test_wave1_anticheat_and_game_child_work_freeze_protection() {
+    for name in [
+        "randgrid.exe",
+        "ricochet.exe",
+        "gamemon64.des",
+        "npggnt.exe",
+        "beclient_x64.exe",
+        "start_protected_game.exe",
+        "sguard64.exe",
+    ] {
+        assert!(
+            ProtectedProcesses::is_hard_protected(name),
+            "expected {name} to be hard-protected"
+        );
+    }
+
+    let now = Utc::now();
+    let processes = vec![
+        RunningProcessSnapshot {
+            pid: 100,
+            parent_pid: 1,
+            process_name: "code.exe".into(),
+            session_id: 1,
+            start_time_utc: Some(now - chrono::Duration::seconds(60)),
+            ..Default::default()
+        },
+        RunningProcessSnapshot {
+            pid: 200,
+            parent_pid: 100,
+            process_name: "mygame.exe".into(),
+            executable_path: Some(r"C:\Games\MyGame\mygame.exe".into()),
+            session_id: 1,
+            start_time_utc: Some(now - chrono::Duration::seconds(30)),
+            ..Default::default()
+        },
+        RunningProcessSnapshot {
+            pid: 300,
+            parent_pid: 200,
+            process_name: "gamehelper.exe".into(),
+            executable_path: Some(r"C:\Temp\gamehelper.exe".into()),
+            session_id: 1,
+            start_time_utc: Some(now - chrono::Duration::seconds(20)),
+            ..Default::default()
+        },
+    ];
+    let game_pids: HashSet<u32> = [200].into_iter().collect();
+    let groups = RulesEngine::compute_work_freeze_tree_groups(
+        &processes,
+        &game_pids,
+        &[],
+        99999,
+        &AppConfig::default(),
+        None,
+        &HashSet::new(),
+    );
+    assert!(!groups.eligible_processes.contains_key(&200));
+    assert!(!groups.eligible_processes.contains_key(&300));
+}
+
+#[test]
+fn test_wave1_frametime_caps_pause_and_dedupes_dxgi_55() {
+    let mut analyzer = FrameTimeAnalyzer::new(10_000_000.0);
+    let mut qpc = 1_000_000i64;
+    let step = 100_000i64; // 10 ms (100 FPS)
+    for _ in 0..30 {
+        analyzer.record_present_qpc_for_stream(42, 42, 0xABCD, qpc);
+        // DXGI event 55 for the same swapchain shortly after 42 must be deduplicated.
+        analyzer.record_present_qpc_for_stream(42, 55, 0xABCD, qpc + 10_000);
+        qpc += step;
+    }
+    let (live_fps, _) = analyzer.live_metrics();
+    let fps = live_fps.expect("expected live fps");
+    assert!((90.0..=110.0).contains(&fps), "unexpected fps={fps}");
+
+    // 5s Alt+Tab / loading pause must not trigger a false stutter spike.
+    qpc += 50_000_000;
+    analyzer.record_present_qpc_for_stream(42, 42, 0xABCD, qpc);
+    assert!(analyzer.take_stutter_spikes().is_empty());
+    assert_eq!(analyzer.session_stutter_count(), 0);
+}
+
+#[test]
+fn test_wave1_transmission_uses_hash_string_and_backoff() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let mut saw_hash_stop = false;
+        let mut saw_hash_start = false;
+        for stream in listener.incoming().take(3) {
+            let mut socket = stream.unwrap();
+            let mut buf = [0u8; 4096];
+            let mut raw = Vec::new();
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            loop {
+                let n = socket.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&raw[..pos]);
+                        for line in headers.lines() {
+                            if let Some(val) = line
+                                .to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                            {
+                                content_len = val.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+                if let Some(end) = header_end {
+                    if raw.len() >= end + content_len {
+                        break;
+                    }
+                }
+            }
+            let req = String::from_utf8_lossy(&raw);
+            let body = if req.contains("torrent-get") {
+                r#"{"result":"success","arguments":{"torrents":[{"id":1,"hashString":"ABC123HASH","status":6}]}}"#
+            } else if req.contains("torrent-stop") {
+                assert!(req.contains("ABC123HASH"));
+                saw_hash_stop = true;
+                r#"{"result":"success","arguments":{}}"#
+            } else if req.contains("torrent-start") {
+                assert!(req.contains("ABC123HASH"));
+                saw_hash_start = true;
+                r#"{"result":"success","arguments":{}}"#
+            } else {
+                r#"{"result":"success","arguments":{}}"#
+            };
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+        assert!(saw_hash_stop);
+        assert!(saw_hash_start);
+    });
+
+    let config = AppConfig {
+        torrent_control_enabled: true,
+        torrent_web_ui_url: address,
+        torrent_client_type: "Transmission".into(),
+        torrent_action_mode: "PauseAll".into(),
+        ..AppConfig::default()
+    };
+    let mut service = TorrentControlService::default();
+    assert!(service.engage(&config));
+    let snap = service.recovery_snapshot().unwrap();
+    assert_eq!(snap.transmission_paused_hashes, vec!["ABC123HASH".to_string()]);
+    assert!(snap.transmission_paused_ids.is_empty());
+    assert!(service.restore(&config));
+    server.join().unwrap();
+
+    // Closed port engages backoff so the next immediate engage skips the socket quickly.
+    let dead_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_url = format!("http://{}", dead_listener.local_addr().unwrap());
+    drop(dead_listener);
+    let dead_cfg = AppConfig {
+        torrent_control_enabled: true,
+        torrent_web_ui_url: dead_url,
+        torrent_client_type: "Transmission".into(),
+        torrent_action_mode: "AltSpeed".into(),
+        ..AppConfig::default()
+    };
+    assert!(!service.engage(&dead_cfg));
+    let start = std::time::Instant::now();
+    assert!(!service.engage(&dead_cfg));
+    assert!(start.elapsed() < Duration::from_millis(100));
+}
+
+#[test]
+fn test_wave1_system_suspend_and_resume_shifts_deadlines() {
+    let clock = Arc::new(Mutex::new(Utc::now()));
+    let clock_fn = {
+        let clock = Arc::clone(&clock);
+        Arc::new(move || *clock.lock().unwrap())
+    };
+    let mock = Arc::new(MockProcessController::new());
+    let cfg = AppConfig {
+        monitoring_enabled: true,
+        ..AppConfig::default()
+    };
+    let monitor = GameMonitorService::new(
+        mock,
+        cfg,
+        Vec::new(),
+        Some(clock_fn),
+        MonitorDependencies::default(),
+    );
+    monitor.pause_temporarily(60);
+    monitor.handle_system_suspend();
+    *clock.lock().unwrap() += chrono::Duration::seconds(120);
+    monitor.handle_system_resume();
+    let snap = monitor.run_single_tick();
+    let rem = snap
+        .temporary_pause_remaining_seconds
+        .expect("pause should still be active after sleep");
+    assert!((55..=60).contains(&rem), "unexpected rem={rem}");
+}
+
+#[test]
+fn test_wave2a_path_normalization_and_fullscreen_exclusions() {
+    assert!(RulesEngine::is_path_inside_directory(
+        r"\\?\C:\Games\MyGame\bin\game.exe",
+        r"C:\Games\MyGame"
+    ));
+    assert!(!RulesEngine::is_path_inside_directory(
+        r"C:\Games\MyGame\..\Other\app.exe",
+        r"C:\Games\MyGame"
+    ));
+    assert!(!RulesEngine::is_path_inside_directory(
+        r"C:\Games\MyGame2\app.exe",
+        r"C:\Games\MyGame"
+    ));
+
+    for exe in ["powerpnt.exe", "msrdc.exe", "zoom.exe", "arc.exe", "thorium.exe", "floorp.exe"] {
+        assert!(
+            !RulesEngine::is_eligible_fullscreen_game_candidate(Some(exe), Some(r"C:\Apps\dummy.exe")),
+            "expected {exe} to be excluded from auto-suggestion"
+        );
+    }
+}
+
+#[test]
+fn test_wave2a_intel_core_ultra_and_battery_balanced_fallback() {
+    use gamefocus_core::services::cpu_topology::CpuSetEntry;
+    let cpu_sets = vec![
+        CpuSetEntry { id: 1, group: 0, logical_processor_index: 0, last_level_cache_index: 0, efficiency_class: 2 },
+        CpuSetEntry { id: 2, group: 0, logical_processor_index: 1, last_level_cache_index: 0, efficiency_class: 2 },
+        CpuSetEntry { id: 3, group: 0, logical_processor_index: 2, last_level_cache_index: 0, efficiency_class: 1 },
+        CpuSetEntry { id: 4, group: 0, logical_processor_index: 3, last_level_cache_index: 0, efficiency_class: 0 },
+    ];
+    let topo = classify_topology(4, &cpu_sets, &[]);
+    assert_eq!(topo.kind, CpuTopologyKind::IntelHybrid);
+    assert_eq!(topo.game_cpu_set_ids, vec![1, 2]);
+    assert_eq!(topo.background_cpu_set_ids, vec![3, 4]);
+
+    let cfg = AppConfig {
+        battery_auto_switch_power_plan: true,
+        battery_power_plan_guid: None,
+        game_power_plan_guid: Some("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c".into()),
+        ..AppConfig::default()
+    };
+    let eff = GameMonitorService::resolve_effective_settings(&[], true, &cfg);
+    assert_eq!(
+        eff.power_plan_guid.as_deref(),
+        Some("381b4222-f694-41f0-9685-ff5bb260df2e")
+    );
+}
+
+#[test]
+fn test_wave2a_corrupt_sessions_json_recovers_with_backup() {
+    let dir = std::env::temp_dir().join(format!(
+        "gamefocus_corrupt_sessions_{}_{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or_default()
+    ));
+    let _ = fs::create_dir_all(&dir);
+    let svc = SessionStatsService::new(Some(dir.clone()));
+    fs::write(&svc.sessions_file_path, "{ not valid json").unwrap();
+
+    svc.record_session(gamefocus_core::models::GameSessionRecord {
+        game_id: "steam:1".into(),
+        game_name: "TestGame".into(),
+        started_at_utc: Utc::now(),
+        duration_seconds: 120,
+        ..Default::default()
+    });
+
+    assert!(svc.sessions_file_path.with_extension("json.corrupt").exists());
+    let loaded = svc.load_all();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].game_name, "TestGame");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_wave2a_direct_game_switch_splits_sessions() {
+    let dir = std::env::temp_dir().join(format!(
+        "gamefocus_game_switch_{}_{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or_default()
+    ));
+    let _ = fs::create_dir_all(&dir);
+    let stats = SessionStatsService::new(Some(dir.clone()));
+    let clock = Arc::new(Mutex::new(Utc::now()));
+    let clock_fn = {
+        let clock = Arc::clone(&clock);
+        Arc::new(move || *clock.lock().unwrap())
+    };
+    let mock = Arc::new(MockProcessController::new());
+    let game_a = GameEntry {
+        id: "steam:10".into(),
+        name: "Alpha".into(),
+        executable_names: vec!["alpha.exe".into()],
+        executable_path: Some(r"C:\Games\Alpha\alpha.exe".into()),
+        is_enabled: true,
+        source: GameSource::Steam,
+        ..Default::default()
+    };
+    let game_b = GameEntry {
+        id: "steam:20".into(),
+        name: "Beta".into(),
+        executable_names: vec!["beta.exe".into()],
+        executable_path: Some(r"C:\Games\Beta\beta.exe".into()),
+        is_enabled: true,
+        source: GameSource::Steam,
+        ..Default::default()
+    };
+    let monitor = GameMonitorService::new(
+        Arc::clone(&mock) as Arc<dyn ProcessController>,
+        AppConfig {
+            monitoring_enabled: true,
+            restore_delay_seconds: 0,
+            ..AppConfig::default()
+        },
+        vec![game_a, game_b],
+        Some(clock_fn),
+        MonitorDependencies {
+            session_stats_service: Some(stats.clone()),
+            ..Default::default()
+        },
+    );
+
+    *mock.processes.lock().unwrap() = vec![RunningProcessSnapshot {
+        pid: 1001,
+        process_name: "alpha".into(),
+        executable_path: Some(r"C:\Games\Alpha\alpha.exe".into()),
+        session_id: 1,
+        has_visible_window: true,
+        start_time_utc: Some(*clock.lock().unwrap()),
+        ..Default::default()
+    }];
+    let _ = monitor.run_single_tick();
+
+    *clock.lock().unwrap() += chrono::Duration::seconds(30);
+    *mock.processes.lock().unwrap() = vec![RunningProcessSnapshot {
+        pid: 2002,
+        process_name: "beta".into(),
+        executable_path: Some(r"C:\Games\Beta\beta.exe".into()),
+        session_id: 1,
+        has_visible_window: true,
+        start_time_utc: Some(*clock.lock().unwrap()),
+        ..Default::default()
+    }];
+    let _ = monitor.run_single_tick();
+
+    *clock.lock().unwrap() += chrono::Duration::seconds(30);
+    mock.processes.lock().unwrap().clear();
+    let _ = monitor.run_single_tick();
+
+    let sessions = stats.load_all();
+    assert_eq!(sessions.len(), 2);
+    assert!(sessions.iter().any(|s| s.game_name == "Alpha"));
+    assert!(sessions.iter().any(|s| s.game_name == "Beta"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_wave2b_import_rejects_oversized_files() {
+    let dir = std::env::temp_dir().join(format!(
+        "gamefocus_oversized_import_{}_{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or_default()
+    ));
+    let _ = fs::create_dir_all(&dir);
+    let path = dir.join("big.json");
+    let data = vec![b' '; 2 * 1024 * 1024 + 16];
+    fs::write(&path, data).unwrap();
+
+    let cfg_err = ConfigService::read_import(&path).unwrap_err();
+    assert!(cfg_err.contains("2 МБ"), "unexpected err: {cfg_err}");
+    let prof_err = ConfigService::read_profiles_import(&path, &AppConfig::default()).unwrap_err();
+    assert!(prof_err.contains("2 МБ"), "unexpected err: {prof_err}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_wave3_release_url_blocks_encoded_traversal_and_torrent_hydrate() {
+    use gamefocus_core::services::updater::is_safe_release_url;
+    assert!(!is_safe_release_url(
+        "https://github.com/kabrik-gg/GameFocus/releases/tag/%2e%2e/secret"
+    ));
+    assert!(!is_safe_release_url(
+        "https://github.com/kabrik-gg/GameFocus/releases/download/v1.1.6%2fbad"
+    ));
+    assert!(!is_safe_release_url(
+        "https://github.com/kabrik-gg/GameFocus/releases/download/v1.1.6%5cbad"
+    ));
+    assert!(is_safe_release_url(
+        "https://github.com/kabrik-gg/GameFocus/releases/tag/v1.1.6"
+    ));
+
+    let snap = gamefocus_core::services::torrent::TorrentRecoverySnapshot {
+        client_type: "Transmission".into(),
+        web_ui_url: "http://127.0.0.1:9091".into(),
+        transmission_paused_hashes: vec!["HASH1".into()],
+        ..Default::default()
+    };
+    let mut svc = TorrentControlService::default();
+    svc.hydrate_pending_recovery(&snap);
+    assert!(svc.is_controlled());
+    let roundtrip = svc.recovery_snapshot().unwrap();
+    assert_eq!(roundtrip.transmission_paused_hashes, vec!["HASH1".to_string()]);
 }

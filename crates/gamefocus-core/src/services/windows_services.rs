@@ -74,44 +74,114 @@ impl WindowsServicesControlService {
         if names.is_empty() || !StartupService::is_current_process_elevated() {
             return names.to_vec();
         }
+        const ERROR_SERVICE_ALREADY_RUNNING: u32 = 1056;
+        const ERROR_SERVICE_DISABLED: u32 = 1058;
+        const ERROR_SERVICE_DOES_NOT_EXIST: u32 = 1060;
+        const ERROR_SERVICE_MARKED_FOR_DELETE: u32 = 1072;
+
         unsafe {
             let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
             if scm.is_null() {
                 return names.to_vec();
             }
             let _scm_guard = ScHandleGuard(scm);
-            names.iter().filter(|name| !Self::restore_service(scm, name)).cloned().collect()
-        }
-    }
 
-    unsafe fn restore_service(scm: SC_HANDLE, name: &str) -> bool {
-        let name_w = to_wide_null(name);
-        let svc = OpenServiceW(scm, name_w.as_ptr(), SERVICE_QUERY_STATUS | SERVICE_START);
-        if svc.is_null() {
-            return false;
-        }
-        let _guard = ScHandleGuard(svc);
-        let mut status: SERVICE_STATUS = std::mem::zeroed();
-        let mut requested = false;
-        for attempt in 0..=34 {
-            if QueryServiceStatus(svc, &mut status) == 0 {
-                return false;
+            let mut pending: Vec<(String, ScHandleGuard, bool)> = Vec::new();
+            let mut failed: Vec<String> = Vec::new();
+
+            for name in names {
+                let name_w = to_wide_null(name);
+                let svc = OpenServiceW(scm, name_w.as_ptr(), SERVICE_QUERY_STATUS | SERVICE_START);
+                if svc.is_null() {
+                    let err = windows_sys::Win32::Foundation::GetLastError();
+                    if matches!(err, ERROR_SERVICE_DOES_NOT_EXIST | ERROR_SERVICE_MARKED_FOR_DELETE)
+                    {
+                        continue;
+                    }
+                    failed.push(name.clone());
+                    continue;
+                }
+                let guard = ScHandleGuard(svc);
+                let mut status: SERVICE_STATUS = std::mem::zeroed();
+                if QueryServiceStatus(guard.0, &mut status) == 0 {
+                    failed.push(name.clone());
+                    continue;
+                }
+                match status.dwCurrentState {
+                    SERVICE_RUNNING => continue,
+                    SERVICE_STOPPED => {
+                        if StartServiceW(guard.0, 0, std::ptr::null()) == 0 {
+                            let err = windows_sys::Win32::Foundation::GetLastError();
+                            if matches!(
+                                err,
+                                ERROR_SERVICE_ALREADY_RUNNING
+                                    | ERROR_SERVICE_DISABLED
+                                    | ERROR_SERVICE_DOES_NOT_EXIST
+                                    | ERROR_SERVICE_MARKED_FOR_DELETE
+                            ) {
+                                continue;
+                            }
+                            failed.push(name.clone());
+                            continue;
+                        }
+                        pending.push((name.clone(), guard, true));
+                    }
+                    SERVICE_START_PENDING | SERVICE_STOP_PENDING => {
+                        pending.push((name.clone(), guard, false));
+                    }
+                    _ => failed.push(name.clone()),
+                }
             }
-            match status.dwCurrentState {
-                SERVICE_RUNNING => return true,
-                SERVICE_STOPPED if !requested => {
-                    requested = true;
-                    if StartServiceW(svc, 0, std::ptr::null()) == 0 {
-                        return false;
+
+            // Poll all pending services together (~2.4s max instead of 20.4s sequential wait).
+            for attempt in 0..=16 {
+                if pending.is_empty() {
+                    break;
+                }
+                let mut still_pending = Vec::new();
+                for (name, guard, start_requested) in pending {
+                    let mut status: SERVICE_STATUS = std::mem::zeroed();
+                    if QueryServiceStatus(guard.0, &mut status) == 0 {
+                        failed.push(name);
+                        continue;
+                    }
+                    match status.dwCurrentState {
+                        SERVICE_RUNNING => {}
+                        SERVICE_STOPPED if start_requested && attempt >= 4 => {
+                            // Trigger-start services (e.g. wuauserv/BITS/DoSvc) may exit cleanly after running.
+                        }
+                        SERVICE_STOPPED if !start_requested => {
+                            if StartServiceW(guard.0, 0, std::ptr::null()) == 0 {
+                                let err = windows_sys::Win32::Foundation::GetLastError();
+                                if !matches!(
+                                    err,
+                                    ERROR_SERVICE_ALREADY_RUNNING
+                                        | ERROR_SERVICE_DISABLED
+                                        | ERROR_SERVICE_DOES_NOT_EXIST
+                                        | ERROR_SERVICE_MARKED_FOR_DELETE
+                                ) {
+                                    failed.push(name);
+                                }
+                            } else {
+                                still_pending.push((name, guard, true));
+                            }
+                        }
+                        SERVICE_STOPPED | SERVICE_START_PENDING | SERVICE_STOP_PENDING => {
+                            still_pending.push((name, guard, start_requested));
+                        }
+                        _ => failed.push(name),
                     }
                 }
-                SERVICE_START_PENDING | SERVICE_STOP_PENDING => {}
-                _ => return false,
+                pending = still_pending;
+                if !pending.is_empty() && attempt < 16 {
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                }
             }
-            if attempt < 34 {
-                std::thread::sleep(std::time::Duration::from_millis(150));
+
+            for (name, _, _) in pending {
+                failed.push(name);
             }
+            failed
         }
-        false
     }
 }

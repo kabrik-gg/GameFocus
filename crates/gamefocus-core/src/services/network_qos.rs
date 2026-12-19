@@ -174,8 +174,9 @@ impl NetworkQoSService {
     pub fn clear_policies(&mut self) -> bool {
         self.applied_limit_kbps = None;
         self.applied_dscp = None;
-        self.background_cleanup_pending = !remove_policies("GameFocus_Bg_*");
-        self.game_cleanup_pending = !remove_policies("GameFocus_GameDscp_*");
+        let cleared = remove_policies("GameFocus_*");
+        self.background_cleanup_pending = !cleared;
+        self.game_cleanup_pending = !cleared;
         self.throttled_exe_names.clear();
         self.prioritized_game_exes.clear();
         !self.has_active_policies()

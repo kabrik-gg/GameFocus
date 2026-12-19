@@ -184,11 +184,15 @@ fn main() {
     let (raw_tray_tx, raw_tray_rx) = mpsc::channel::<TrayEvent>();
     let exit_tray_tx = raw_tray_tx.clone();
     let monitor_for_end = Arc::clone(&monitor);
+    let monitor_for_suspend = Arc::clone(&monitor);
     let tray = Arc::new(TrayHotkeyManager::start(
         raw_tray_tx.clone(),
         Arc::new(move || {
-            monitor_for_end.stop();
-            monitor_for_end.restore_all();
+            let _ = monitor_for_end.stop_with_timeout(std::time::Duration::from_millis(1200));
+            monitor_for_end.fast_restore_for_shutdown();
+        }),
+        Arc::new(move || {
+            monitor_for_suspend.handle_system_suspend();
         }),
     ));
     let hud_toast = Arc::new(HudToastService::start());
@@ -354,6 +358,12 @@ fn main() {
                         TrayEvent::ExitRequested | TrayEvent::SystemEnding => {
                             shutdown_application_cleanly(&h_tray);
                             break;
+                        }
+                        TrayEvent::SystemSuspending => {
+                            state.monitor.log_external_message("Система переходит в режим сна: временные ограничения сняты");
+                        }
+                        TrayEvent::SystemResumed => {
+                            state.monitor.handle_system_resume();
                         }
                     }
                 }

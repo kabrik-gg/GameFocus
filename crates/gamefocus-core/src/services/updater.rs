@@ -11,7 +11,13 @@ pub const ALLOWED_RELEASE_RELEASES_PREFIX: &str = "https://github.com/kabrik-gg/
 
 pub fn is_safe_release_url(raw: &str) -> bool {
     let trimmed = raw.trim();
-    if !trimmed.starts_with(ALLOWED_RELEASE_RELEASES_PREFIX) || trimmed.contains("..") {
+    let lower = trimmed.to_ascii_lowercase();
+    if !trimmed.starts_with(ALLOWED_RELEASE_RELEASES_PREFIX)
+        || trimmed.contains("..")
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+    {
         return false;
     }
     trimmed.chars().all(|c| {

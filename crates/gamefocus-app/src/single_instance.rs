@@ -5,7 +5,9 @@ use std::thread::{self, JoinHandle};
 use gamefocus_core::native::win32::{
     create_user_session_event, has_other_running_process_named, ScopedHandle,
 };
-use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HANDLE, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{
+    GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE, WAIT_OBJECT_0,
+};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateMutexW, GetCurrentProcessId, OpenEventW, ReleaseMutex, SetEvent,
     WaitForMultipleObjects, INFINITE,
@@ -47,8 +49,12 @@ impl SingleInstanceGuard {
         let mutex_w = to_wide_null(MUTEX_NAME);
         let mut mutex_handle =
             ScopedHandle(unsafe { CreateMutexW(std::ptr::null(), 1, mutex_w.as_ptr()) });
-        let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        let last_err = unsafe { GetLastError() };
+        let already_exists = last_err == ERROR_ALREADY_EXISTS;
         if !mutex_handle.is_valid() {
+            if last_err == ERROR_ACCESS_DENIED {
+                Self::signal_existing(SHOW_EVENT_NAME);
+            }
             return None;
         }
         if already_exists {
@@ -106,10 +112,9 @@ impl SingleInstanceGuard {
         });
         self.listener_thread = Some(handle);
     }
-}
 
-impl Drop for SingleInstanceGuard {
-    fn drop(&mut self) {
+    /// Stops listener threads while keeping the single-instance mutex held until process exit.
+    pub fn stop_listeners(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
         unsafe {
             let _ = SetEvent(self.stop_event.0);
@@ -117,6 +122,12 @@ impl Drop for SingleInstanceGuard {
         if let Some(h) = self.listener_thread.take() {
             let _ = h.join();
         }
+    }
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        self.stop_listeners();
         if self.mutex_handle.is_valid() {
             unsafe {
                 let _ = ReleaseMutex(self.mutex_handle.0);

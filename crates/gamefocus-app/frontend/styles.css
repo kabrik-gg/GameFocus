@@ -5,6 +5,7 @@
   --bg-header-row: #17191e;
   --bg-control: #23272e;
   --bg-control-hover: #2c313a;
+  --bg-hover: rgba(255, 255, 255, 0.06);
   --border: #272b33;
   --border-strong: #313640;
   --text-primary: #eef2f6;
@@ -30,6 +31,7 @@ html[data-theme="light"] {
   --bg-header-row: #f7f9fb;
   --bg-control: #f1f3f6;
   --bg-control-hover: #e5e9f0;
+  --bg-hover: rgba(15, 23, 42, 0.06);
   --border: #dce1e8;
   --border-strong: #cbd3df;
   --text-primary: #111827;
@@ -875,6 +877,10 @@ input[type="checkbox"] {
 
 .confirm-dialog::backdrop {
   background: rgba(0, 0, 0, 0.55);
+}
+
+.confirm-dialog .modal-card {
+  height: auto;
 }
 
 .modal-card {

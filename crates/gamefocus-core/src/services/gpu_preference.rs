@@ -55,11 +55,17 @@ impl GpuPreferenceService {
         let _guard = self.update_lock.lock().unwrap_or_else(|e| e.into_inner());
         let current = reg_read_string(HKEY_CURRENT_USER, &self.registry_key_path, &full_path)
             .unwrap_or_default();
+        let pref_count = current
+            .split(';')
+            .filter(|field| gpu_preference_field(field).is_some())
+            .count();
         let existing = current.split(';').find_map(gpu_preference_field);
         if only_if_unset && existing.is_some() {
             return false;
         }
-        if (enabled && existing == Some("2")) || (!enabled && existing != Some("2")) {
+        if (enabled && existing == Some("2") && pref_count == 1)
+            || (!enabled && existing != Some("2") && pref_count <= 1)
+        {
             return true;
         }
 

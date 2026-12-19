@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
 
 use crate::native::win32::{
-    get_logical_processor_information_ex_raw, get_system_cpu_set_information_raw, RELATION_CACHE,
+    get_logical_processor_information_ex_raw, get_system_cpu_set_information_raw, load_proc,
+    load_system_dll, RELATION_CACHE,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -64,6 +65,16 @@ pub fn logical_processor_count() -> usize {
     std::thread::available_parallelism()
         .map(|p| p.get())
         .unwrap_or_else(|_| unsafe {
+            const ALL_PROCESSOR_GROUPS: u16 = 0xFFFF;
+            let k32 = load_system_dll("kernel32.dll");
+            if let Some(get_active) =
+                load_proc::<unsafe extern "system" fn(u16) -> u32>(k32, b"GetActiveProcessorCount\0")
+            {
+                let count = get_active(ALL_PROCESSOR_GROUPS) as usize;
+                if count > 0 {
+                    return count;
+                }
+            }
             let mut info: SYSTEM_INFO = std::mem::zeroed();
             GetSystemInfo(&mut info);
             (info.dwNumberOfProcessors as usize).max(1)
@@ -255,7 +266,7 @@ pub fn classify_topology(
         let mut bg_entries = Vec::new();
         let mut game_entries = Vec::new();
         for entry in cpu_sets {
-            if entry.efficiency_class == min_eff {
+            if entry.efficiency_class < max_eff {
                 bg_entries.push(entry);
             } else {
                 game_entries.push(entry);

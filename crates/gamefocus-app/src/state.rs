@@ -272,7 +272,10 @@ pub fn shutdown_application_cleanly(app: &AppHandle) {
     state.hud_toast.shutdown_now();
     state.tray.shutdown_now();
     if let Ok(mut guard) = state._single_instance.lock() {
-        *guard = None;
+        if let Some(ref mut single) = *guard {
+            // Keep the mutex held until the OS tears down the process so Inno Setup waits for WebView2.
+            single.stop_listeners();
+        }
     }
     if let Ok(mut guard) = state._game_bar_watcher.lock() {
         *guard = None;

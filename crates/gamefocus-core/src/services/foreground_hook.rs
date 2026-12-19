@@ -4,13 +4,13 @@ use std::thread::{self, JoinHandle};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, GetWindowThreadProcessId, PeekMessageW, PostThreadMessageW,
-    TranslateMessage, MSG, PM_NOREMOVE, WM_QUIT,
+    DispatchMessageW, GetMessageW, PeekMessageW, PostThreadMessageW, TranslateMessage, MSG,
+    PM_NOREMOVE, WM_QUIT,
 };
 
 use crate::native::win32::{
-    set_win_event_hook, unhook_win_event, EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS,
+    resolve_real_window_pid, set_win_event_hook, unhook_win_event, EVENT_SYSTEM_FOREGROUND,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
 
 type ForegroundCallback = Arc<dyn Fn(u32) + Send + Sync>;
@@ -32,8 +32,7 @@ unsafe extern "system" fn win_event_proc(
     if event != EVENT_SYSTEM_FOREGROUND || hwnd.is_null() {
         return;
     }
-    let mut pid = 0u32;
-    let _ = GetWindowThreadProcessId(hwnd, &mut pid);
+    let pid = resolve_real_window_pid(hwnd);
     if pid <= 4 {
         return;
     }

@@ -5,6 +5,7 @@ function New-GameFocusPackage {
     if ($appVersion.FileVersion -ne $ver -or $appVersion.ProductVersion -ne $ver) {
         throw 'GameFocus.exe version does not match the release version.'
     }
+    if (Test-Path stage) { Remove-Item -Recurse -Force stage }
     New-Item -ItemType Directory -Force -Path dist, stage | Out-Null
     Copy-Item target/release/GameFocus.exe, target/release/WebView2Loader.dll, README.md, CHANGELOG.md stage/
     Compress-Archive -Path stage/* -DestinationPath dist/GameFocus-windows-x64.zip -Force

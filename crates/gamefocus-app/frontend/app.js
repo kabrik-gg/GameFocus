@@ -910,23 +910,6 @@
       patchOverviewDynamic();
     });
 
-    document.querySelectorAll("#ov-table-body [data-exempt-pid]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const pid = Number(btn.getAttribute("data-exempt-pid"));
-        await invokeCmd("exempt_process_for_session", { pid });
-        showToast(`Ограничение снято для PID ${pid}`);
-      });
-    });
-    document.querySelectorAll("#ov-table-body [data-wl-name]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const name = btn.getAttribute("data-wl-name");
-        b.config = await invokeCmd("whitelist_process", {
-          processName: name,
-          note: "Добавлено из обзора",
-        });
-        showToast(`${name}.exe добавлен в белый список`);
-      });
-    });
     document.querySelectorAll("#ov-stutter-banner [data-always-throttle]").forEach((btn) => {
       btn.addEventListener("click", () => {
         alwaysThrottleInGames(btn.getAttribute("data-always-throttle"));
@@ -961,6 +944,18 @@
     }
   }
 
+  function isUserEditingInWorkspace() {
+    const active = document.activeElement;
+    const ws = document.getElementById("workspace");
+    if (!active || !ws || !ws.contains(active)) return false;
+    return active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.tagName === "SELECT";
+  }
+
+  let lastOvHeroHtml = "";
+  let lastOvSuggestHtml = "";
+  let lastOvStutterHtml = "";
+  let lastOvTableHtml = "";
+
   function patchOverviewDynamic() {
     if (state.tab !== "overview") return;
     const hero = document.getElementById("ov-hero");
@@ -968,19 +963,47 @@
     const stutter = document.getElementById("ov-stutter-banner");
     const body = document.getElementById("ov-table-body");
     if (!hero || !body) return;
-    hero.innerHTML = buildOverviewHeroHtml();
-    suggest.innerHTML = buildOverviewSuggestHtml();
-    if (stutter) stutter.innerHTML = buildOverviewStutterBannerHtml();
+
+    const heroHtml = buildOverviewHeroHtml();
+    const suggestHtml = buildOverviewSuggestHtml();
+    const stutterHtml = stutter ? buildOverviewStutterBannerHtml() : "";
+    const tableHtml = buildOverviewRowsHtml();
+
+    let dynamicChanged = false;
+    if (heroHtml !== lastOvHeroHtml) {
+      hero.innerHTML = heroHtml;
+      lastOvHeroHtml = heroHtml;
+      dynamicChanged = true;
+    }
+    if (suggestHtml !== lastOvSuggestHtml) {
+      suggest.innerHTML = suggestHtml;
+      lastOvSuggestHtml = suggestHtml;
+      dynamicChanged = true;
+    }
+    if (stutter && stutterHtml !== lastOvStutterHtml) {
+      stutter.innerHTML = stutterHtml;
+      lastOvStutterHtml = stutterHtml;
+      dynamicChanged = true;
+    }
     syncOverviewCounts();
-    body.innerHTML = buildOverviewRowsHtml();
-    wireOverviewDynamicHandlers();
+    if (tableHtml !== lastOvTableHtml) {
+      body.innerHTML = tableHtml;
+      lastOvTableHtml = tableHtml;
+    }
+    if (dynamicChanged) {
+      wireOverviewDynamicHandlers();
+    }
   }
 
   function renderOverview(ws) {
+    lastOvHeroHtml = buildOverviewHeroHtml();
+    lastOvSuggestHtml = buildOverviewSuggestHtml();
+    lastOvStutterHtml = buildOverviewStutterBannerHtml();
+    lastOvTableHtml = buildOverviewRowsHtml();
     ws.innerHTML = `
-      <section class="hero-banner" id="ov-hero">${buildOverviewHeroHtml()}</section>
-      <div id="ov-suggest">${buildOverviewSuggestHtml()}</div>
-      <div id="ov-stutter-banner">${buildOverviewStutterBannerHtml()}</div>
+      <section class="hero-banner" id="ov-hero">${lastOvHeroHtml}</section>
+      <div id="ov-suggest">${lastOvSuggestHtml}</div>
+      <div id="ov-stutter-banner">${lastOvStutterHtml}</div>
       <section class="list-card">
         <div class="list-head">
           <div class="section-title">Фоновые процессы во время игры</div>
@@ -1008,16 +1031,38 @@
             <div>Режим ограничений</div>
             <div style="text-align:right;">Быстрое действие</div>
           </div>
-          <div id="ov-table-body">${buildOverviewRowsHtml()}</div>
+          <div id="ov-table-body">${lastOvTableHtml}</div>
         </div>
       </section>
     `;
     syncOverviewCounts();
 
+    const ovTableBody = document.getElementById("ov-table-body");
+    ovTableBody?.addEventListener("click", async (e) => {
+      const b = state.bootstrap;
+      const exemptBtn = e.target.closest("[data-exempt-pid]");
+      if (exemptBtn) {
+        const pid = Number(exemptBtn.getAttribute("data-exempt-pid"));
+        await invokeCmd("exempt_process_for_session", { pid });
+        showToast(`Ограничение снято для PID ${pid}`);
+        return;
+      }
+      const wlBtn = e.target.closest("[data-wl-name]");
+      if (wlBtn) {
+        const name = wlBtn.getAttribute("data-wl-name");
+        b.config = await invokeCmd("whitelist_process", {
+          processName: name,
+          note: "Добавлено из обзора",
+        });
+        showToast(`${name}.exe добавлен в белый список`);
+      }
+    });
+
     const applyOvSearch = () => {
       syncOverviewCounts();
-      document.getElementById("ov-table-body").innerHTML = buildOverviewRowsHtml();
-      wireOverviewDynamicHandlers();
+      const html = buildOverviewRowsHtml();
+      lastOvTableHtml = html;
+      document.getElementById("ov-table-body").innerHTML = html;
     };
 
     const ovSearchEl = document.getElementById("ov-search");
@@ -2054,6 +2099,7 @@
             <div>
               <strong>Доступна новая версия ${esc(upd.latest_version)}</strong>
               <span style="color:var(--text-secondary); margin-left:6px;">(текущая: v${esc(upd.current_version)})</span>
+              <div style="font-size:11.5px; color:var(--text-secondary); margin-top:2px;">Перед установкой релиза без подписи сверьте хэш по файлу SHA256SUMS.txt.</div>
             </div>
             <div style="display:flex; gap:8px;">
               <button class="btn accent" id="btn-open-release">Открыть релиз на GitHub</button>
@@ -2115,6 +2161,7 @@
               : ""
           )}
           ${state.hotkeyHint ? `<div style="font-size:11.5px; color:var(--warning);">${esc(state.hotkeyHint)}</div>` : ""}
+          ${cfg.GlobalHotkeyEnabled && state.bootstrap.hotkey_ok === false ? `<div style="font-size:11.5px; color:var(--warning);">Комбинация занята другим приложением — выберите другую.</div>` : ""}
         </div>
 
         ${advBox(
@@ -3344,7 +3391,7 @@
       if (state.tab === "overview") {
         patchOverviewDynamic();
         renderChrome();
-      } else if (state.tab !== "settings") {
+      } else if (state.tab !== "settings" && !isUserEditingInWorkspace()) {
         renderCurrentTab();
       } else {
         renderChrome();
@@ -3355,7 +3402,7 @@
       if (!state.bootstrap) return;
       state.bootstrap.discovered_games = payload.discovered_games;
       state.bootstrap.gpu_preferences = payload.gpu_preferences;
-      if (state.tab === "games") renderCurrentTab();
+      if (state.tab === "games" && !isUserEditingInWorkspace()) renderCurrentTab();
     });
 
     await listenEvt("sessions-updated", (sessions) => {

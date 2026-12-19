@@ -149,16 +149,20 @@ pub fn get_monitor_snapshot(state: State<'_, AppState>) -> MonitorSnapshot {
 }
 
 #[tauri::command]
-pub fn update_config(
+pub async fn update_config(
     app: AppHandle,
-    state: State<'_, AppState>,
     patch: serde_json::Map<String, serde_json::Value>,
     re_evaluate: Option<bool>,
 ) -> Result<BootstrapPayload, String> {
-    let transaction = state.config_transaction.lock().unwrap_or_else(|e| e.into_inner());
-    let config = ConfigService::apply_patch(&state.current_config(), patch)?;
-    persist_and_apply_config(&app, &state, &transaction, config, re_evaluate.unwrap_or(true))?;
-    Ok(state.build_bootstrap_payload())
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let transaction = state.config_transaction.lock().unwrap_or_else(|e| e.into_inner());
+        let config = ConfigService::apply_patch(&state.current_config(), patch)?;
+        persist_and_apply_config(&app, &state, &transaction, config, re_evaluate.unwrap_or(true))?;
+        Ok(state.build_bootstrap_payload())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -220,6 +224,9 @@ pub fn accept_suggested_game(
     let exe_norm = AppRule::normalize_process_name(Some(&executable_path));
     if exe_norm.is_empty() {
         return Err("Некорректный путь исполняемого файла".to_string());
+    }
+    if ProtectedProcesses::is_hard_protected(&exe_norm) {
+        return Err("Системный или защищённый процесс нельзя добавить как игру.".to_string());
     }
 
     let transaction = state.config_transaction.lock().unwrap_or_else(|e| e.into_inner());
@@ -661,32 +668,37 @@ pub fn remove_rule(
 }
 
 #[tauri::command]
-pub fn get_running_processes(
-    state: State<'_, AppState>,
+pub async fn get_running_processes(
+    app: AppHandle,
     for_manual_game: bool,
-) -> Vec<RunningProcessSnapshot> {
-    let current_pid = state.process_controller.current_process_id();
-    let all = state.process_controller.get_session_processes();
-    let mut by_name: HashMap<String, RunningProcessSnapshot> = HashMap::new();
-    for p in all {
-        if p.pid == current_pid || (for_manual_game && p.session_id == 0) {
-            continue;
-        }
-        let key = p.process_name.to_lowercase();
-        match by_name.get(&key) {
-            Some(prev) if prev.working_set_mb >= p.working_set_mb => {}
-            _ => {
-                by_name.insert(key, p);
+) -> Result<Vec<RunningProcessSnapshot>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let current_pid = state.process_controller.current_process_id();
+        let all = state.process_controller.get_session_processes();
+        let mut by_name: HashMap<String, RunningProcessSnapshot> = HashMap::new();
+        for p in all {
+            if p.pid == current_pid || (for_manual_game && p.session_id == 0) {
+                continue;
+            }
+            let key = p.process_name.to_lowercase();
+            match by_name.get(&key) {
+                Some(prev) if prev.working_set_mb >= p.working_set_mb => {}
+                _ => {
+                    by_name.insert(key, p);
+                }
             }
         }
-    }
-    let mut list: Vec<RunningProcessSnapshot> = by_name.into_values().collect();
-    list.sort_by(|a, b| {
-        b.working_set_mb
-            .partial_cmp(&a.working_set_mb)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    list
+        let mut list: Vec<RunningProcessSnapshot> = by_name.into_values().collect();
+        list.sort_by(|a, b| {
+            b.working_set_mb
+                .partial_cmp(&a.working_set_mb)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        list
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -869,14 +881,16 @@ pub async fn import_config_dialog(app: AppHandle) -> Result<ActionFeedback, Stri
 }
 
 #[tauri::command]
-pub fn reset_defaults(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<BootstrapPayload, String> {
-    let defaults = AppConfig::create_default();
-    let transaction = state.config_transaction.lock().unwrap_or_else(|e| e.into_inner());
-    persist_and_apply_config(&app, &state, &transaction, defaults, true)?;
-    Ok(state.build_bootstrap_payload())
+pub async fn reset_defaults(app: AppHandle) -> Result<BootstrapPayload, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let defaults = AppConfig::create_default();
+        let transaction = state.config_transaction.lock().unwrap_or_else(|e| e.into_inner());
+        persist_and_apply_config(&app, &state, &transaction, defaults, true)?;
+        Ok(state.build_bootstrap_payload())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

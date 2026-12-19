@@ -4,7 +4,7 @@ use std::ffi::c_void;
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
 use windows_sys::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL,
 };
 
 const CLSID_MM_DEVICE_ENUMERATOR: GUID = GUID {
@@ -237,23 +237,38 @@ unsafe fn collect_flow_active_pids(
     true
 }
 
-struct ThreadComInit(bool);
+const COINIT_MULTITHREADED: u32 = 0x0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ComInitState {
+    Uninit,
+    Owned,
+    External,
+    Failed,
+}
+
+struct ThreadComInit(std::cell::Cell<ComInitState>);
 
 impl ThreadComInit {
     fn ensure() -> bool {
         thread_local! {
-            static COM_INIT: ThreadComInit = unsafe {
-                let hr = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
-                ThreadComInit(hr == S_OK || hr == S_FALSE)
+            static COM_INIT: ThreadComInit = const {
+                ThreadComInit(std::cell::Cell::new(ComInitState::Uninit))
             };
         }
-        COM_INIT.with(|init| {
-            if init.0 {
-                true
-            } else {
-                unsafe {
-                    let hr = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
-                    hr == S_OK || hr == S_FALSE || hr == RPC_E_CHANGED_MODE
+        COM_INIT.with(|init| match init.0.get() {
+            ComInitState::Owned | ComInitState::External => true,
+            ComInitState::Uninit | ComInitState::Failed => {
+                let hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED) };
+                if hr == S_OK || hr == S_FALSE {
+                    init.0.set(ComInitState::Owned);
+                    true
+                } else if hr == RPC_E_CHANGED_MODE {
+                    init.0.set(ComInitState::External);
+                    true
+                } else {
+                    init.0.set(ComInitState::Failed);
+                    false
                 }
             }
         })
@@ -262,7 +277,7 @@ impl ThreadComInit {
 
 impl Drop for ThreadComInit {
     fn drop(&mut self) {
-        if self.0 {
+        if self.0.get() == ComInitState::Owned {
             unsafe {
                 CoUninitialize();
             }

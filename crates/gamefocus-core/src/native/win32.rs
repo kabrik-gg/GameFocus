@@ -307,9 +307,136 @@ struct PowrprofApi {
 }
 
 /// Loads a Windows system DLL strictly from System32 to prevent DLL search-order hijacking.
+/// Cached for the lifetime of the process so repeated calls never leak module refcounts.
 pub unsafe fn load_system_dll(name: &str) -> HMODULE {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    static CACHE: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = name.to_ascii_lowercase();
+    if let Ok(guard) = cache.lock() {
+        if let Some(&cached) = guard.get(&key) {
+            return cached as HMODULE;
+        }
+    }
     let wide = to_wide_null(name);
-    LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32)
+    let hmod = LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if !hmod.is_null() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(key, hmod as usize);
+        }
+    }
+    hmod
+}
+
+/// Checks `DWMWA_CLOAKED` (e.g. windows hidden on another virtual desktop or suspended UWP apps).
+pub unsafe fn is_window_cloaked(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    const DWMWA_CLOAKED: u32 = 14;
+    type DwmGetWindowAttributeFn =
+        unsafe extern "system" fn(windows_sys::Win32::Foundation::HWND, u32, *mut c_void, u32) -> i32;
+    static API: OnceLock<Option<DwmGetWindowAttributeFn>> = OnceLock::new();
+    let Some(f) = *API.get_or_init(|| {
+        let dwmapi = load_system_dll("dwmapi.dll");
+        load_proc(dwmapi, b"DwmGetWindowAttribute\0")
+    }) else {
+        return false;
+    };
+    let mut cloaked: u32 = 0;
+    let hr = f(
+        hwnd,
+        DWMWA_CLOAKED,
+        &mut cloaked as *mut u32 as *mut c_void,
+        std::mem::size_of::<u32>() as u32,
+    );
+    hr == 0 && cloaked != 0
+}
+
+/// Resolves the real owning PID for UWP `ApplicationFrameWindow` hosts by inspecting child windows.
+pub unsafe fn resolve_real_window_pid(hwnd: windows_sys::Win32::Foundation::HWND) -> u32 {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+    if hwnd.is_null() {
+        return 0;
+    }
+    let mut host_pid = 0u32;
+    let _ = GetWindowThreadProcessId(hwnd, &mut host_pid);
+    if host_pid <= 4 {
+        return host_pid;
+    }
+
+    type GetClassNameWFn = unsafe extern "system" fn(HWND, *mut u16, i32) -> i32;
+    type EnumChildWindowsFn =
+        unsafe extern "system" fn(HWND, Option<unsafe extern "system" fn(HWND, LPARAM) -> BOOL>, LPARAM) -> BOOL;
+    struct User32WindowApi {
+        get_class_name_w: Option<GetClassNameWFn>,
+        enum_child_windows: Option<EnumChildWindowsFn>,
+    }
+    static API: OnceLock<User32WindowApi> = OnceLock::new();
+    let api = API.get_or_init(|| {
+        let user32 = load_system_dll("user32.dll");
+        User32WindowApi {
+            get_class_name_w: load_proc(user32, b"GetClassNameW\0"),
+            enum_child_windows: load_proc(user32, b"EnumChildWindows\0"),
+        }
+    });
+    let (Some(get_class_name), Some(enum_children)) =
+        (api.get_class_name_w, api.enum_child_windows)
+    else {
+        return host_pid;
+    };
+
+    let mut class_buf = [0u16; 64];
+    let len = get_class_name(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
+    if len <= 0 {
+        return host_pid;
+    }
+    let class_name = String::from_utf16_lossy(&class_buf[..len as usize]);
+    if !class_name.eq_ignore_ascii_case("ApplicationFrameWindow") {
+        return host_pid;
+    }
+
+    struct SearchCtx {
+        host_pid: u32,
+        found_pid: u32,
+    }
+    unsafe extern "system" fn child_cb(child: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam as *mut SearchCtx);
+        let mut child_pid = 0u32;
+        let _ = GetWindowThreadProcessId(child, &mut child_pid);
+        if child_pid > 4 && child_pid != ctx.host_pid {
+            ctx.found_pid = child_pid;
+            return 0;
+        }
+        1
+    }
+
+    let mut ctx = SearchCtx {
+        host_pid,
+        found_pid: host_pid,
+    };
+    let _ = enum_children(hwnd, Some(child_cb), &mut ctx as *mut SearchCtx as LPARAM);
+    ctx.found_pid
+}
+
+/// Non-blocking broadcast notifying Windows Shell about policy/notification registry updates.
+pub fn notify_policy_setting_change() {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    const HWND_BROADCAST: HWND = 0xFFFFusize as HWND;
+    const WM_SETTINGCHANGE: u32 = 0x001A;
+    type SendNotifyMessageWFn = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> i32;
+    static API: OnceLock<Option<SendNotifyMessageWFn>> = OnceLock::new();
+    let Some(send_notify) = *API.get_or_init(|| unsafe {
+        let user32 = load_system_dll("user32.dll");
+        load_proc(user32, b"SendNotifyMessageW\0")
+    }) else {
+        return;
+    };
+    let param = to_wide_null("Policy");
+    unsafe {
+        let _ = send_notify(HWND_BROADCAST, WM_SETTINGCHANGE, 0, param.as_ptr() as LPARAM);
+    }
 }
 
 /// Restricts default DLL search directories to the application directory and System32.
@@ -496,6 +623,179 @@ pub unsafe fn query_current_display_topology() -> Option<u32> {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DisplayConfigLuid {
+    low_part: u32,
+    high_part: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DisplayConfigRational {
+    numerator: u32,
+    denominator: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DisplayConfigPathSourceInfo {
+    adapter_id: DisplayConfigLuid,
+    id: u32,
+    mode_info_idx: u32,
+    status_flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DisplayConfigPathTargetInfo {
+    adapter_id: DisplayConfigLuid,
+    id: u32,
+    mode_info_idx: u32,
+    output_technology: u32,
+    rotation: u32,
+    scaling: u32,
+    refresh_rate: DisplayConfigRational,
+    scan_line_ordering: u32,
+    target_available: i32,
+    status_flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DisplayConfigPathInfo {
+    source_info: DisplayConfigPathSourceInfo,
+    target_info: DisplayConfigPathTargetInfo,
+    flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DisplayConfigModeInfo {
+    info_type: u32,
+    id: u32,
+    adapter_id: DisplayConfigLuid,
+    payload: [u8; 48],
+}
+
+/// Returns `Some(true)` if the primary active monitor (position 0,0) uses an internal
+/// panel technology (LVDS/eDP/internal), `Some(false)` for external monitors, or `None`
+/// when topology cannot be queried reliably.
+pub unsafe fn query_primary_display_is_internal() -> Option<bool> {
+    const QDC_ONLY_ACTIVE_PATHS: u32 = 0x0000_0002;
+    const DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE: u32 = 1;
+    const DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS: u32 = 6;
+    const DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED: u32 = 11;
+    const DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED: u32 = 13;
+    const DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL: u32 = 0x8000_0000;
+
+    debug_assert_eq!(std::mem::size_of::<DisplayConfigPathInfo>(), 72);
+    debug_assert_eq!(std::mem::size_of::<DisplayConfigModeInfo>(), 64);
+
+    let api = user32_extra();
+    let get_sizes = api.get_display_config_buffer_sizes?;
+    let query = api.query_display_config?;
+
+    let mut num_paths = 0u32;
+    let mut num_modes = 0u32;
+    if get_sizes(QDC_ONLY_ACTIVE_PATHS, &mut num_paths, &mut num_modes) != 0 || num_paths == 0 {
+        return None;
+    }
+
+    let mut paths: Vec<DisplayConfigPathInfo> = vec![std::mem::zeroed(); num_paths as usize];
+    let mut modes: Vec<DisplayConfigModeInfo> =
+        vec![std::mem::zeroed(); (num_modes as usize).max(1)];
+    let status = query(
+        QDC_ONLY_ACTIVE_PATHS,
+        &mut num_paths,
+        paths.as_mut_ptr() as *mut c_void,
+        &mut num_modes,
+        modes.as_mut_ptr() as *mut c_void,
+        std::ptr::null_mut(),
+    );
+    if status != 0 {
+        return None;
+    }
+
+    paths.truncate(num_paths as usize);
+    modes.truncate(num_modes as usize);
+
+    for path in &paths {
+        let src_idx = path.source_info.mode_info_idx as usize;
+        if let Some(mode) = modes.get(src_idx) {
+            if mode.info_type == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+                // DISPLAYCONFIG_SOURCE_MODE.position sits at payload offset 12 (x) and 16 (y).
+                let pos_x = i32::from_le_bytes([
+                    mode.payload[12],
+                    mode.payload[13],
+                    mode.payload[14],
+                    mode.payload[15],
+                ]);
+                let pos_y = i32::from_le_bytes([
+                    mode.payload[16],
+                    mode.payload[17],
+                    mode.payload[18],
+                    mode.payload[19],
+                ]);
+                if pos_x == 0 && pos_y == 0 {
+                    let tech = path.target_info.output_technology;
+                    let is_internal = (tech & DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL) != 0
+                        || matches!(
+                            tech,
+                            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS
+                                | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED
+                                | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED
+                        );
+                    return Some(is_internal);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Counts unique display targets currently reported as physically available.
+pub unsafe fn count_available_display_targets() -> Option<usize> {
+    const QDC_ALL_PATHS: u32 = 0x0000_0001;
+    let api = user32_extra();
+    let get_sizes = api.get_display_config_buffer_sizes?;
+    let query = api.query_display_config?;
+
+    let mut num_paths = 0u32;
+    let mut num_modes = 0u32;
+    if get_sizes(QDC_ALL_PATHS, &mut num_paths, &mut num_modes) != 0 || num_paths == 0 {
+        return None;
+    }
+
+    let mut paths: Vec<DisplayConfigPathInfo> = vec![std::mem::zeroed(); num_paths as usize];
+    let mut modes: Vec<DisplayConfigModeInfo> =
+        vec![std::mem::zeroed(); (num_modes as usize).max(1)];
+    let status = query(
+        QDC_ALL_PATHS,
+        &mut num_paths,
+        paths.as_mut_ptr() as *mut c_void,
+        &mut num_modes,
+        modes.as_mut_ptr() as *mut c_void,
+        std::ptr::null_mut(),
+    );
+    if status != 0 {
+        return None;
+    }
+
+    paths.truncate(num_paths as usize);
+    let mut targets = std::collections::HashSet::new();
+    for path in &paths {
+        if path.target_info.target_available != 0 {
+            targets.insert((
+                path.target_info.adapter_id.low_part,
+                path.target_info.adapter_id.high_part,
+                path.target_info.id,
+            ));
+        }
+    }
+    Some(targets.len())
+}
+
 pub unsafe fn set_display_config(
     num_path_array_elements: u32,
     path_array: *const c_void,
@@ -546,7 +846,7 @@ pub unsafe fn unhook_win_event(hook: HANDLE) -> bool {
     f(hook) != 0
 }
 
-unsafe fn load_proc<T: Copy>(hmod: HMODULE, name: &[u8]) -> Option<T> {
+pub(crate) unsafe fn load_proc<T: Copy>(hmod: HMODULE, name: &[u8]) -> Option<T> {
     if hmod.is_null() {
         return None;
     }
@@ -1174,11 +1474,12 @@ pub fn run_hidden_command_with_env(
         }
     }
 
-    let out = stdout_thread.join().unwrap_or_default();
-    let _ = stderr_thread.join();
     if timed_out {
+        // Avoid hanging forever if a grandchild inherited the stdout/stderr pipes.
         return (false, String::new());
     }
+    let out = stdout_thread.join().unwrap_or_default();
+    let _ = stderr_thread.join();
     (success, decode_console_output(&out))
 }
 
@@ -1407,13 +1708,13 @@ pub struct ScopedHandle(pub HANDLE);
 
 impl ScopedHandle {
     pub fn is_valid(&self) -> bool {
-        !self.0.is_null()
+        !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE
     }
 }
 
 impl Drop for ScopedHandle {
     fn drop(&mut self) {
-        if !self.0.is_null() {
+        if self.is_valid() {
             unsafe {
                 let _ = CloseHandle(self.0);
             }
@@ -1939,7 +2240,10 @@ pub fn atomic_write_file(dest: &Path, data: &[u8]) -> Result<(), String> {
         std::process::id(),
         random_hex_128()
     ));
-    fs::write(&tmp, data).map_err(|e| e.to_string())?;
+    if let Err(e) = fs::write(&tmp, data) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
 
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
     const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;

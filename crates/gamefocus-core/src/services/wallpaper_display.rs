@@ -8,7 +8,8 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CMONITORS};
 
 use crate::native::win32::{
-    query_current_display_topology, set_display_config, spawn_unelevated_hidden,
+    count_available_display_targets, query_current_display_topology,
+    query_primary_display_is_internal, set_display_config, spawn_unelevated_hidden,
 };
 use crate::services::process_controller::RunningProcessSnapshot;
 
@@ -43,6 +44,18 @@ pub struct DisplayApplyResult {
 impl DisplayApplyResult {
     pub fn is_managed(&self) -> bool {
         self.applied_hz.is_some() || self.secondary_disabled
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DisplayRestoreResult {
+    pub topology_restored: bool,
+    pub hz_restored: bool,
+}
+
+impl DisplayRestoreResult {
+    pub fn is_complete(&self) -> bool {
+        self.topology_restored && self.hz_restored
     }
 }
 
@@ -220,12 +233,14 @@ impl WallpaperDisplayService {
     pub fn resume_live_wallpapers(&self, state: &WallpaperPauseState) -> WallpaperPauseState {
         let mut pending = state.clone();
         if pending.wallpaper_engine_exe.as_deref().is_some_and(|exe| {
-            spawn_wallpaper_cli(exe, WallpaperAppKind::WallpaperEngine, &["-control", "play"])
+            !Path::new(exe).exists()
+                || spawn_wallpaper_cli(exe, WallpaperAppKind::WallpaperEngine, &["-control", "play"])
         }) {
             pending.wallpaper_engine_exe = None;
         }
         if pending.lively_exe.as_deref().is_some_and(|exe| {
-            spawn_wallpaper_cli(exe, WallpaperAppKind::Lively, &["app", "--pause", "false"])
+            !Path::new(exe).exists()
+                || spawn_wallpaper_cli(exe, WallpaperAppKind::Lively, &["app", "--pause", "false"])
         }) {
             pending.lively_exe = None;
         }
@@ -243,16 +258,23 @@ impl WallpaperDisplayService {
             unsafe {
                 let monitors = GetSystemMetrics(SM_CMONITORS);
                 if monitors > 1 {
-                    let orig_topo = query_current_display_topology();
-                    if let Some(0) = set_display_config(
-                        0,
-                        std::ptr::null(),
-                        0,
-                        std::ptr::null(),
-                        SDC_TOPOLOGY_INTERNAL | SDC_APPLY,
-                    ) {
-                        res.secondary_disabled = true;
-                        res.original_topology = orig_topo;
+                    let target_topology = match query_primary_display_is_internal() {
+                        Some(true) => Some(SDC_TOPOLOGY_INTERNAL),
+                        Some(false) => Some(SDC_TOPOLOGY_EXTERNAL),
+                        None => None,
+                    };
+                    if let Some(target_topo) = target_topology {
+                        let orig_topo = query_current_display_topology();
+                        if let Some(0) = set_display_config(
+                            0,
+                            std::ptr::null(),
+                            0,
+                            std::ptr::null(),
+                            target_topo | SDC_APPLY,
+                        ) {
+                            res.secondary_disabled = true;
+                            res.original_topology = orig_topo;
+                        }
                     }
                 }
             }
@@ -331,33 +353,60 @@ impl WallpaperDisplayService {
         secondary_disabled: bool,
         original_topology: Option<u32>,
     ) -> bool {
+        self.restore_display_settings_detailed(original_hz, secondary_disabled, original_topology)
+            .is_complete()
+    }
+
+    pub fn restore_display_settings_detailed(
+        &self,
+        original_hz: Option<u32>,
+        secondary_disabled: bool,
+        original_topology: Option<u32>,
+    ) -> DisplayRestoreResult {
+        let mut topology_restored = !secondary_disabled;
         if secondary_disabled {
             let topo = original_topology
                 .map(|t| t & SDC_TOPOLOGY_SUPPLIED)
                 .filter(|&t| t != 0)
                 .unwrap_or(SDC_TOPOLOGY_EXTEND);
-            if !unsafe {
-                set_display_config(0, std::ptr::null(), 0, std::ptr::null(), topo | SDC_APPLY) == Some(0)
-            } {
-                return false;
+            let applied = unsafe {
+                set_display_config(0, std::ptr::null(), 0, std::ptr::null(), topo | SDC_APPLY)
+                    == Some(0)
+            };
+            if applied {
+                topology_restored = true;
+            } else if unsafe { count_available_display_targets() }.is_some_and(|n| n <= 1) {
+                // Secondary monitor is physically disconnected; stop retrying.
+                topology_restored = true;
             }
         }
 
-        let Some(hz) = original_hz else { return true };
-        unsafe {
-            let mut mode: DEVMODEW = std::mem::zeroed();
-            mode.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
-            if EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut mode) == 0 {
-                return false;
-            }
-            if mode.dmDisplayFrequency == hz {
-                return true;
-            }
-            mode.dmFields = DM_DISPLAYFREQUENCY;
-            mode.dmDisplayFrequency = hz;
-            ChangeDisplaySettingsExW(
-                std::ptr::null(), &mode, std::ptr::null_mut(), 0, std::ptr::null(),
-            ) == DISP_CHANGE_SUCCESSFUL
+        let hz_restored = match original_hz {
+            None => true,
+            Some(hz) => unsafe {
+                let mut mode: DEVMODEW = std::mem::zeroed();
+                mode.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+                if EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut mode) == 0 {
+                    false
+                } else if mode.dmDisplayFrequency == hz {
+                    true
+                } else {
+                    mode.dmFields = DM_DISPLAYFREQUENCY;
+                    mode.dmDisplayFrequency = hz;
+                    ChangeDisplaySettingsExW(
+                        std::ptr::null(),
+                        &mode,
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null(),
+                    ) == DISP_CHANGE_SUCCESSFUL
+                }
+            },
+        };
+
+        DisplayRestoreResult {
+            topology_restored,
+            hz_restored,
         }
     }
 }

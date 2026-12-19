@@ -31,6 +31,10 @@ use crate::hotkeys::try_parse_hotkey;
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 const WM_EXEC_CMD: u32 = WM_APP + 2;
+const WM_POWERBROADCAST: u32 = 0x0218;
+const PBT_APMSUSPEND: WPARAM = 0x0004;
+const PBT_APMRESUMESUSPEND: WPARAM = 0x0007;
+const PBT_APMRESUMEAUTOMATIC: WPARAM = 0x0012;
 const HOTKEY_ID: i32 = 0x4746;
 
 const CMD_OPEN: usize = 1001;
@@ -50,6 +54,8 @@ pub enum TrayEvent {
     HotkeyPressed,
     ExitRequested,
     SystemEnding,
+    SystemSuspending,
+    SystemResumed,
 }
 
 #[derive(Clone, Default)]
@@ -71,13 +77,15 @@ enum WorkerCommand {
         preset: String,
         reply: SyncSender<bool>,
     },
-    Shutdown,
+    Shutdown(Option<SyncSender<()>>),
 }
 
 struct WindowUserData {
     cmd_rx: Receiver<WorkerCommand>,
     event_tx: Sender<TrayEvent>,
     on_system_ending: Arc<dyn Fn() + Send + Sync>,
+    on_system_suspending: Arc<dyn Fn() + Send + Sync>,
+    shutdown_reply: Option<SyncSender<()>>,
     state: TraySnapshotState,
     nid_added: bool,
     icon_idle: HICON,
@@ -99,12 +107,19 @@ impl TrayHotkeyManager {
     pub fn start(
         event_tx: Sender<TrayEvent>,
         on_system_ending: Arc<dyn Fn() + Send + Sync>,
+        on_system_suspending: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
         let (hwnd_tx, hwnd_rx) = mpsc::sync_channel::<usize>(1);
 
         let worker = thread::spawn(move || {
-            run_win32_tray_loop(cmd_rx, event_tx, on_system_ending, hwnd_tx);
+            run_win32_tray_loop(
+                cmd_rx,
+                event_tx,
+                on_system_ending,
+                on_system_suspending,
+                hwnd_tx,
+            );
         });
 
         let hwnd_raw = hwnd_rx.recv().unwrap_or(0);
@@ -171,10 +186,12 @@ impl TrayHotkeyManager {
 
     pub fn shutdown_now(&self) {
         if self.hwnd_raw != 0 {
-            let _ = self.cmd_tx.send(WorkerCommand::Shutdown);
+            let (tx, rx) = mpsc::sync_channel::<()>(1);
+            let _ = self.cmd_tx.send(WorkerCommand::Shutdown(Some(tx)));
             unsafe {
                 let _ = PostMessageW(self.hwnd_raw as HWND, WM_EXEC_CMD, 0, 0);
             }
+            let _ = rx.recv_timeout(std::time::Duration::from_millis(600));
         }
     }
 }
@@ -182,7 +199,7 @@ impl TrayHotkeyManager {
 impl Drop for TrayHotkeyManager {
     fn drop(&mut self) {
         if self.hwnd_raw != 0 {
-            let _ = self.cmd_tx.send(WorkerCommand::Shutdown);
+            let _ = self.cmd_tx.send(WorkerCommand::Shutdown(None));
             unsafe {
                 let _ = PostMessageW(self.hwnd_raw as HWND, WM_EXEC_CMD, 0, 0);
             }
@@ -200,6 +217,7 @@ fn run_win32_tray_loop(
     cmd_rx: Receiver<WorkerCommand>,
     event_tx: Sender<TrayEvent>,
     on_system_ending: Arc<dyn Fn() + Send + Sync>,
+    on_system_suspending: Arc<dyn Fn() + Send + Sync>,
     hwnd_tx: SyncSender<usize>,
 ) {
     unsafe {
@@ -227,6 +245,8 @@ fn run_win32_tray_loop(
                 cmd_rx,
                 event_tx,
                 on_system_ending,
+                on_system_suspending,
+                shutdown_reply: None,
                 state: TraySnapshotState {
                     is_monitoring_enabled: true,
                     ..Default::default()
@@ -342,6 +362,18 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             0
         }
+        WM_POWERBROADCAST => {
+            if wparam == PBT_APMSUSPEND {
+                run_system_suspending_sync();
+                emit_event(TrayEvent::SystemSuspending);
+                1
+            } else if wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND {
+                emit_event(TrayEvent::SystemResumed);
+                1
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
         WM_DESTROY => {
             PostQuitMessage(0);
             0
@@ -354,6 +386,16 @@ fn run_system_ending_sync() {
     let cb = {
         let guard = WINDOW_STATE.lock().unwrap_or_else(|e| e.into_inner());
         guard.as_ref().map(|d| Arc::clone(&d.on_system_ending))
+    };
+    if let Some(f) = cb {
+        f();
+    }
+}
+
+fn run_system_suspending_sync() {
+    let cb = {
+        let guard = WINDOW_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(|d| Arc::clone(&d.on_system_suspending))
     };
     if let Some(f) = cb {
         f();
@@ -422,7 +464,13 @@ unsafe fn process_pending_commands(hwnd: HWND) {
                 };
                 let _ = reply.send(ok);
             }
-            WorkerCommand::Shutdown => {
+            WorkerCommand::Shutdown(reply) => {
+                if let Some(tx) = reply {
+                    let mut guard = WINDOW_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(ref mut data) = *guard {
+                        data.shutdown_reply = Some(tx);
+                    }
+                }
                 let _ = DestroyWindow(hwnd);
                 return;
             }
@@ -431,34 +479,37 @@ unsafe fn process_pending_commands(hwnd: HWND) {
 }
 
 unsafe fn add_or_update_tray_icon(hwnd: HWND, is_update_check: bool) {
-    let mut guard = WINDOW_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(ref mut data) = *guard else {
-        return;
-    };
-
-    let (icon, tip) = if !data.state.is_monitoring_enabled || data.state.temp_pause_remaining.is_some()
-    {
-        let text = if data.state.temp_pause_remaining.is_some() {
-            "GameFocus — временная пауза".to_string()
-        } else {
-            "GameFocus — мониторинг на паузе".to_string()
+    let (icon, tip, use_modify) = {
+        let guard = WINDOW_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref data) = *guard else {
+            return;
         };
-        (data.icon_paused, text)
-    } else if data.state.is_game_mode_active {
-        let game = data
-            .state
-            .active_game_name
-            .as_deref()
-            .unwrap_or("Ручной режим");
-        (
-            data.icon_active,
-            format!(
-                "GameFocus: {} (ограничено: {})",
-                game, data.state.total_throttled_count
-            ),
-        )
-    } else {
-        (data.icon_idle, "GameFocus — ожидание игры".to_string())
+
+        let (icon, tip) =
+            if !data.state.is_monitoring_enabled || data.state.temp_pause_remaining.is_some() {
+                let text = if data.state.temp_pause_remaining.is_some() {
+                    "GameFocus — временная пауза".to_string()
+                } else {
+                    "GameFocus — мониторинг на паузе".to_string()
+                };
+                (data.icon_paused, text)
+            } else if data.state.is_game_mode_active {
+                let game = data
+                    .state
+                    .active_game_name
+                    .as_deref()
+                    .unwrap_or("Ручной режим");
+                (
+                    data.icon_active,
+                    format!(
+                        "GameFocus: {} (ограничено: {})",
+                        game, data.state.total_throttled_count
+                    ),
+                )
+            } else {
+                (data.icon_idle, "GameFocus — ожидание игры".to_string())
+            };
+        (icon, tip, data.nid_added && is_update_check)
     };
 
     let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
@@ -470,21 +521,22 @@ unsafe fn add_or_update_tray_icon(hwnd: HWND, is_update_check: bool) {
     nid.hIcon = icon;
     write_wide_fixed(&mut nid.szTip, &tip);
 
-    if data.nid_added && is_update_check {
+    if use_modify {
         let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
-    } else {
-        if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
+    } else if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
+        let mut guard = WINDOW_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref mut data) = *guard {
             data.nid_added = true;
         }
     }
 }
 
 unsafe fn show_balloon(hwnd: HWND, title: &str, message: &str) {
-    let guard = WINDOW_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(ref data) = *guard else {
-        return;
+    let nid_added = {
+        let guard = WINDOW_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().is_some_and(|d| d.nid_added)
     };
-    if !data.nid_added {
+    if !nid_added {
         return;
     }
 
@@ -599,31 +651,38 @@ unsafe fn show_context_menu(hwnd: HWND) {
 }
 
 unsafe fn cleanup_tray_resources(hwnd: HWND) {
-    let mut guard = WINDOW_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(ref mut data) = *guard {
-        if data.hotkey_registered && !hwnd.is_null() {
-            let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
-            data.hotkey_registered = false;
+    let reply = {
+        let mut guard = WINDOW_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let taken = guard.take();
+        drop(guard);
+        let mut reply = None;
+        if let Some(data) = taken {
+            reply = data.shutdown_reply;
+            if data.hotkey_registered && !hwnd.is_null() {
+                let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
+            }
+            if data.nid_added && !hwnd.is_null() {
+                let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+                nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+                nid.hWnd = hwnd;
+                nid.uID = 1;
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            }
+            if !data.icon_idle.is_null() {
+                let _ = DestroyIcon(data.icon_idle);
+            }
+            if !data.icon_active.is_null() {
+                let _ = DestroyIcon(data.icon_active);
+            }
+            if !data.icon_paused.is_null() {
+                let _ = DestroyIcon(data.icon_paused);
+            }
         }
-        if data.nid_added && !hwnd.is_null() {
-            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-            nid.hWnd = hwnd;
-            nid.uID = 1;
-            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
-            data.nid_added = false;
-        }
-        if !data.icon_idle.is_null() {
-            let _ = DestroyIcon(data.icon_idle);
-        }
-        if !data.icon_active.is_null() {
-            let _ = DestroyIcon(data.icon_active);
-        }
-        if !data.icon_paused.is_null() {
-            let _ = DestroyIcon(data.icon_paused);
-        }
+        reply
+    };
+    if let Some(tx) = reply {
+        let _ = tx.send(());
     }
-    *guard = None;
 }
 
 unsafe fn create_state_icon(r: u8, g: u8, b: u8) -> HICON {

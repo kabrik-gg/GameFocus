@@ -17,7 +17,7 @@ use windows_sys::Win32::System::Threading::{
     IO_COUNTERS,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
+    EnumWindows, GetForegroundWindow, GetWindowRect, IsWindowVisible,
 };
 
 use crate::models::{AppRule, ThrottleAction};
@@ -25,9 +25,10 @@ use crate::native::audio::get_active_audio_process_ids;
 use crate::services::protected::ProtectedProcesses;
 use crate::native::win32::{
     filetime_to_ms, filetime_to_utc, from_wide_slice, get_memory_priority,
-    get_power_throttling_state, get_process_default_cpu_sets, nt_query_io_priority,
-    nt_resume_process, nt_set_io_priority, nt_suspend_process, process_id_to_session_id,
-    set_memory_priority, set_power_throttling_state, set_process_default_cpu_sets,
+    get_power_throttling_state, get_process_default_cpu_sets, is_window_cloaked,
+    nt_query_io_priority, nt_resume_process, nt_set_io_priority, nt_suspend_process,
+    process_id_to_session_id, resolve_real_window_pid, set_memory_priority,
+    set_power_throttling_state, set_process_default_cpu_sets,
     ProcessPowerThrottlingState, ScopedHandle, ABOVE_NORMAL_PRIORITY_CLASS,
     BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, IO_PRIORITY_VERY_LOW,
     MEMORY_PRIORITY_VERY_LOW, MONITOR_DEFAULTTONEAREST, NORMAL_PRIORITY_CLASS,
@@ -52,8 +53,9 @@ pub struct RunningProcessSnapshot {
     pub is_playing_audio: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ThrottleOptions {
+    pub expected_start_time_utc: Option<DateTime<Utc>>,
     pub action: ThrottleAction,
     pub lower_io_priority: bool,
     pub lower_memory_priority: bool,
@@ -128,8 +130,13 @@ pub trait ProcessController: Send + Sync {
         was_suspended: bool,
     ) -> ThrottleApplyResult;
 
-    fn apply_game_boost(&self, pid: u32, boost_priority: bool) -> BoostApplyResult;
-    fn trim_working_set(&self, pid: u32) -> f64;
+    fn apply_game_boost(
+        &self,
+        pid: u32,
+        expected_start_time_utc: Option<DateTime<Utc>>,
+        boost_priority: bool,
+    ) -> BoostApplyResult;
+    fn trim_working_set(&self, pid: u32, expected_start_time_utc: Option<DateTime<Utc>>) -> f64;
     fn resume_process_fast(&self, pid: u32, start_time_utc: DateTime<Utc>) -> bool;
     fn query_process_name_by_pid(&self, pid: u32) -> Option<String>;
     fn query_process_start_time(&self, pid: u32) -> Option<DateTime<Utc>>;
@@ -215,9 +222,8 @@ impl Win32ProcessController {
 
     fn get_visible_window_pids() -> HashSet<u32> {
         unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-            if IsWindowVisible(hwnd) != 0 {
-                let mut pid = 0u32;
-                let _ = GetWindowThreadProcessId(hwnd, &mut pid);
+            if IsWindowVisible(hwnd) != 0 && !is_window_cloaked(hwnd) {
+                let pid = resolve_real_window_pid(hwnd);
                 if pid > 4 {
                     let set = &mut *(lparam as *mut HashSet<u32>);
                     set.insert(pid);
@@ -236,6 +242,7 @@ impl Win32ProcessController {
     #[allow(clippy::too_many_arguments)]
     fn apply_suspend(
         pid: u32,
+        expected_start_time_utc: Option<DateTime<Utc>>,
         known_original_priority: Option<u32>,
         known_original_throttling: Option<ProcessPowerThrottlingState>,
         known_original_io_priority: Option<i32>,
@@ -264,32 +271,44 @@ impl Win32ProcessController {
             }
             let _guard = ScopedHandle(handle);
 
-            let mut original_priority = known_original_priority.unwrap_or_else(|| GetPriorityClass(handle));
-            if original_priority == 0 {
-                original_priority = NORMAL_PRIORITY_CLASS;
+            if !matches_expected_start_time(handle, expected_start_time_utc) {
+                return ThrottleApplyResult::default();
             }
 
-            let original_memory_priority =
-                known_original_memory_priority.or_else(|| get_memory_priority(handle));
+            let mut applied_priority = GetPriorityClass(handle);
+            if applied_priority == 0 {
+                applied_priority = known_original_priority.unwrap_or(NORMAL_PRIORITY_CLASS);
+            }
+
             if !already_suspended && nt_suspend_process(handle) != 0 {
                 return ThrottleApplyResult::default();
             }
-            let memory_priority_lowered = if lower_memory_priority && original_memory_priority.is_some() {
-                set_memory_priority(handle, MEMORY_PRIORITY_VERY_LOW)
-            } else {
-                if let Some(original) = original_memory_priority {
-                    let _ = set_memory_priority(handle, original);
+
+            let (memory_priority_lowered, out_original_memory_priority) = if lower_memory_priority {
+                let orig_mem =
+                    known_original_memory_priority.or_else(|| get_memory_priority(handle));
+                if orig_mem.is_some() && set_memory_priority(handle, MEMORY_PRIORITY_VERY_LOW) {
+                    (true, orig_mem)
+                } else {
+                    (false, known_original_memory_priority)
                 }
-                false
+            } else if let Some(original) = known_original_memory_priority {
+                if set_memory_priority(handle, original) {
+                    (false, None)
+                } else {
+                    (false, Some(original))
+                }
+            } else {
+                (false, None)
             };
 
             ThrottleApplyResult {
                 success: true,
-                original_priority_class: original_priority,
-                applied_priority_class: original_priority,
+                original_priority_class: known_original_priority.unwrap_or(0),
+                applied_priority_class: applied_priority,
                 original_power_throttling: known_original_throttling,
                 original_io_priority: known_original_io_priority,
-                original_memory_priority,
+                original_memory_priority: out_original_memory_priority,
                 original_cpu_set_ids: known_original_cpu_set_ids,
                 eco_qos_enabled: false,
                 io_priority_lowered: false,
@@ -308,6 +327,13 @@ unsafe fn process_start_time(handle: HANDLE) -> Option<DateTime<Utc>> {
         return None;
     }
     filetime_to_utc(creation)
+}
+
+unsafe fn matches_expected_start_time(handle: HANDLE, expected: Option<DateTime<Utc>>) -> bool {
+    match expected {
+        None => true,
+        Some(exp) => process_start_time(handle) == Some(exp),
+    }
 }
 
 impl ProcessController for Win32ProcessController {
@@ -420,8 +446,7 @@ impl ProcessController for Win32ProcessController {
             if hwnd.is_null() {
                 return None;
             }
-            let mut pid = 0u32;
-            let _ = GetWindowThreadProcessId(hwnd, &mut pid);
+            let pid = resolve_real_window_pid(hwnd);
             if pid > 0 {
                 Some(pid)
             } else {
@@ -436,8 +461,7 @@ impl ProcessController for Win32ProcessController {
             if hwnd.is_null() || IsWindowVisible(hwnd) == 0 {
                 return None;
             }
-            let mut pid = 0u32;
-            let _ = GetWindowThreadProcessId(hwnd, &mut pid);
+            let pid = resolve_real_window_pid(hwnd);
             if pid <= 4 {
                 return None;
             }
@@ -529,6 +553,7 @@ impl ProcessController for Win32ProcessController {
         if options.action == ThrottleAction::Suspend {
             return Self::apply_suspend(
                 pid,
+                options.expected_start_time_utc,
                 known_original_priority,
                 known_original_throttling,
                 known_original_io_priority,
@@ -560,6 +585,10 @@ impl ProcessController for Win32ProcessController {
             }
             let _guard = ScopedHandle(handle);
 
+            if !matches_expected_start_time(handle, options.expected_start_time_utc) {
+                return ThrottleApplyResult::default();
+            }
+
             let original_priority =
                 known_original_priority.unwrap_or_else(|| GetPriorityClass(handle));
             if original_priority == 0 || (was_suspended && nt_resume_process(handle) != 0) {
@@ -582,15 +611,24 @@ impl ProcessController for Win32ProcessController {
                 _ => original_priority,
             };
 
-            let priority_applied = match options.action {
+            let (priority_applied, out_original_priority) = match options.action {
                 ThrottleAction::Idle | ThrottleAction::BelowNormal => {
-                    SetPriorityClass(handle, target_priority) != 0
+                    if SetPriorityClass(handle, target_priority) != 0 {
+                        (true, original_priority)
+                    } else {
+                        (false, known_original_priority.unwrap_or(0))
+                    }
                 }
                 _ => {
                     if let Some(orig) = known_original_priority.filter(|&p| p != 0) {
-                        let _ = SetPriorityClass(handle, orig);
+                        if SetPriorityClass(handle, orig) != 0 {
+                            (true, 0)
+                        } else {
+                            (false, orig)
+                        }
+                    } else {
+                        (true, 0)
                     }
-                    true
                 }
             };
 
@@ -600,31 +638,69 @@ impl ProcessController for Win32ProcessController {
                 state_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
             };
             let eco_applied = set_power_throttling_state(handle, &eco_state);
+            let out_original_throttling = if eco_applied {
+                original_throttling
+            } else {
+                known_original_throttling
+            };
 
-            let mut io_lowered = false;
-            if options.lower_io_priority {
-                io_lowered = nt_set_io_priority(handle, IO_PRIORITY_VERY_LOW);
-            } else if let Some(orig_io) = original_io {
-                let _ = nt_set_io_priority(handle, orig_io);
-            }
-
-            let mut memory_priority_lowered = false;
-            if options.lower_memory_priority {
-                memory_priority_lowered = set_memory_priority(handle, MEMORY_PRIORITY_VERY_LOW);
-            } else if let Some(orig_mem) = original_memory_priority {
-                let _ = set_memory_priority(handle, orig_mem);
-            }
-
-            let mut cpu_sets_restricted = false;
-            if let Some(ref ids) = options.restrict_cpu_set_ids {
-                if !ids.is_empty() {
-                    cpu_sets_restricted = set_process_default_cpu_sets(handle, ids);
+            let (io_lowered, out_original_io) = if options.lower_io_priority {
+                if nt_set_io_priority(handle, IO_PRIORITY_VERY_LOW) {
+                    (true, original_io)
+                } else {
+                    (false, known_original_io_priority)
                 }
-            } else if let Some(ref orig_ids) = options.known_original_cpu_set_ids {
-                let _ = set_process_default_cpu_sets(handle, orig_ids);
-            }
+            } else if let Some(orig_io) = known_original_io_priority {
+                if nt_set_io_priority(handle, orig_io) {
+                    (false, None)
+                } else {
+                    (false, Some(orig_io))
+                }
+            } else {
+                (false, None)
+            };
 
-            if !was_suspended && !priority_applied && !eco_applied && !io_lowered && !memory_priority_lowered && !cpu_sets_restricted {
+            let (memory_priority_lowered, out_original_memory_priority) =
+                if options.lower_memory_priority {
+                    if set_memory_priority(handle, MEMORY_PRIORITY_VERY_LOW) {
+                        (true, original_memory_priority)
+                    } else {
+                        (false, options.known_original_memory_priority)
+                    }
+                } else if let Some(orig_mem) = options.known_original_memory_priority {
+                    if set_memory_priority(handle, orig_mem) {
+                        (false, None)
+                    } else {
+                        (false, Some(orig_mem))
+                    }
+                } else {
+                    (false, None)
+                };
+
+            let (cpu_sets_restricted, out_original_cpu_set_ids) =
+                if let Some(ref ids) = options.restrict_cpu_set_ids {
+                    if !ids.is_empty() && set_process_default_cpu_sets(handle, ids) {
+                        (true, original_cpu_set_ids)
+                    } else {
+                        (false, options.known_original_cpu_set_ids.clone())
+                    }
+                } else if let Some(ref orig_ids) = options.known_original_cpu_set_ids {
+                    if set_process_default_cpu_sets(handle, orig_ids) {
+                        (false, None)
+                    } else {
+                        (false, Some(orig_ids.clone()))
+                    }
+                } else {
+                    (false, None)
+                };
+
+            if !was_suspended
+                && !priority_applied
+                && !eco_applied
+                && !io_lowered
+                && !memory_priority_lowered
+                && !cpu_sets_restricted
+            {
                 return ThrottleApplyResult::default();
             }
 
@@ -635,12 +711,12 @@ impl ProcessController for Win32ProcessController {
 
             ThrottleApplyResult {
                 success: true,
-                original_priority_class: original_priority,
+                original_priority_class: out_original_priority,
                 applied_priority_class: effective_priority,
-                original_power_throttling: original_throttling,
-                original_io_priority: original_io,
-                original_memory_priority,
-                original_cpu_set_ids,
+                original_power_throttling: out_original_throttling,
+                original_io_priority: out_original_io,
+                original_memory_priority: out_original_memory_priority,
+                original_cpu_set_ids: out_original_cpu_set_ids,
                 eco_qos_enabled: eco_applied,
                 io_priority_lowered: io_lowered,
                 memory_priority_lowered,
@@ -650,7 +726,12 @@ impl ProcessController for Win32ProcessController {
         }
     }
 
-    fn apply_game_boost(&self, pid: u32, boost_priority: bool) -> BoostApplyResult {
+    fn apply_game_boost(
+        &self,
+        pid: u32,
+        expected_start_time_utc: Option<DateTime<Utc>>,
+        boost_priority: bool,
+    ) -> BoostApplyResult {
         if !boost_priority {
             return BoostApplyResult::default();
         }
@@ -666,19 +747,24 @@ impl ProcessController for Win32ProcessController {
             }
             let _guard = ScopedHandle(handle);
 
+            if !matches_expected_start_time(handle, expected_start_time_utc) {
+                return BoostApplyResult::default();
+            }
+
             let original_priority = GetPriorityClass(handle);
             if original_priority == 0 {
                 return BoostApplyResult::default();
             }
 
             let original_throttling = get_power_throttling_state(handle);
-            let boosted_priority = if matches!(
+            let should_raise = matches!(
                 original_priority,
                 NORMAL_PRIORITY_CLASS | BELOW_NORMAL_PRIORITY_CLASS | IDLE_PRIORITY_CLASS
-            ) {
+            );
+            let boosted_priority = if should_raise {
                 SetPriorityClass(handle, ABOVE_NORMAL_PRIORITY_CLASS) != 0
             } else {
-                true
+                false
             };
 
             let high_qos = ProcessPowerThrottlingState {
@@ -689,14 +775,22 @@ impl ProcessController for Win32ProcessController {
             let high_qos_applied = set_power_throttling_state(handle, &high_qos);
 
             BoostApplyResult {
-                success: boosted_priority || high_qos_applied,
-                original_priority_class: original_priority,
-                original_power_throttling: original_throttling,
+                success: boosted_priority || high_qos_applied || !should_raise,
+                original_priority_class: if boosted_priority {
+                    original_priority
+                } else {
+                    0
+                },
+                original_power_throttling: if high_qos_applied {
+                    original_throttling
+                } else {
+                    None
+                },
             }
         }
     }
 
-    fn trim_working_set(&self, pid: u32) -> f64 {
+    fn trim_working_set(&self, pid: u32, expected_start_time_utc: Option<DateTime<Utc>>) -> f64 {
         unsafe {
             let handle = OpenProcess(
                 PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION,
@@ -707,6 +801,10 @@ impl ProcessController for Win32ProcessController {
                 return 0.0;
             }
             let _guard = ScopedHandle(handle);
+
+            if !matches_expected_start_time(handle, expected_start_time_utc) {
+                return 0.0;
+            }
 
             let before_mb = Self::query_memory_stats(handle).0;
             if K32EmptyWorkingSet(handle) == 0 {
@@ -774,18 +872,11 @@ impl ProcessController for Win32ProcessController {
             let _guard = ScopedHandle(handle);
 
             if let Some(expected) = expected_start_time_utc {
-                let (mut creation, mut exit, mut kernel, mut user) = (
-                    std::mem::zeroed(),
-                    std::mem::zeroed(),
-                    std::mem::zeroed(),
-                    std::mem::zeroed(),
-                );
-                if GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) != 0 {
-                    if let Some(actual) = filetime_to_utc(creation) {
-                        if (actual - expected).num_milliseconds().abs() > 2000 {
-                            return false;
-                        }
-                    }
+                let Some(actual) = process_start_time(handle) else {
+                    return false;
+                };
+                if (actual - expected).num_milliseconds().abs() > 2000 {
+                    return false;
                 }
             }
 
@@ -802,6 +893,7 @@ impl ProcessController for Win32ProcessController {
         unsafe {
             let query_access = PROCESS_QUERY_LIMITED_INFORMATION;
             let resume_access = if request.was_suspended { PROCESS_SUSPEND_RESUME } else { 0 };
+            let mut can_resume = request.was_suspended;
             let mut handle = OpenProcess(
                 query_access | resume_access | PROCESS_SET_INFORMATION | PROCESS_SET_LIMITED_INFORMATION,
                 0,
@@ -813,6 +905,10 @@ impl ProcessController for Win32ProcessController {
             let can_set = !handle.is_null();
             if handle.is_null() {
                 handle = OpenProcess(query_access | resume_access, 0, request.pid);
+            }
+            if handle.is_null() && resume_access != 0 {
+                can_resume = false;
+                handle = OpenProcess(query_access, 0, request.pid);
             }
             if handle.is_null() {
                 return (GetLastError() != ERROR_INVALID_PARAMETER).then_some(pending);
@@ -831,7 +927,11 @@ impl ProcessController for Win32ProcessController {
                 }
             }
 
-            if pending.was_suspended && nt_resume_process(handle) == 0 {
+            if !can_resume && !can_set {
+                return Some(pending);
+            }
+
+            if can_resume && pending.was_suspended && nt_resume_process(handle) == 0 {
                 pending.was_suspended = false;
             }
             if can_set {

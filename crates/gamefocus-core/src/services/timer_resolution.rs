@@ -1,4 +1,10 @@
-use crate::native::win32::{nt_query_timer_resolution, nt_set_timer_resolution};
+use crate::native::win32::{
+    nt_query_timer_resolution, nt_set_timer_resolution, set_power_throttling_state,
+    ProcessPowerThrottlingState, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+const PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION: u32 = 0x0000_0004;
 
 #[derive(Debug, Default)]
 pub struct TimerResolutionService {
@@ -16,6 +22,14 @@ impl TimerResolutionService {
         }
 
         unsafe {
+            // Opt out of Windows 11 22H2+ ignoring timer resolution requests from background apps.
+            let opt_out = ProcessPowerThrottlingState {
+                version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                control_mask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+                state_mask: 0,
+            };
+            let _ = set_power_throttling_state(GetCurrentProcess(), &opt_out);
+
             let Some((_, max_res, _)) = nt_query_timer_resolution() else {
                 return false;
             };

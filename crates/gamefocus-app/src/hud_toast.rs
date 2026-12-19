@@ -3,24 +3,25 @@ use std::ffi::c_void;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
-use gamefocus_core::native::win32::to_wide_null;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use gamefocus_core::native::win32::{load_system_dll, to_wide_null};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DeleteObject, DrawTextW,
-    EndPaint, FillRect, GetDC, GetDeviceCaps, InvalidateRect, ReleaseDC, SelectObject, SetBkMode,
-    SetTextColor, SetWindowRgn, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_QUALITY, DT_END_ELLIPSIS,
-    DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_SWISS, LOGPIXELSX, OUT_DEFAULT_PRECIS,
-    PAINTSTRUCT, TRANSPARENT,
+    EndPaint, FillRect, GetDC, GetDeviceCaps, GetMonitorInfoW, InvalidateRect, MonitorFromPoint,
+    MonitorFromWindow, ReleaseDC, SelectObject, SetBkMode, SetTextColor, SetWindowRgn,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_QUALITY, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
+    DT_SINGLELINE, DT_VCENTER, FF_SWISS, LOGPIXELSX, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTOPRIMARY, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
 };
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
-    PostMessageW, PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes, SetTimer,
-    SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, GWLP_USERDATA,
-    GetWindowLongPtrW, HWND_TOPMOST, LWA_ALPHA, MSG, SPI_GETWORKAREA, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_DESTROY, WM_ERASEBKGND, WM_PAINT,
-    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP, SetWindowLongPtrW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
+    GetMessageW, GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW,
+    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, TranslateMessage, GWLP_USERDATA, HWND_TOPMOST, LWA_ALPHA, MSG,
+    SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP,
+    WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WM_HUD_CMD: u32 = WM_APP + 10;
@@ -141,24 +142,64 @@ fn query_dpi_scale() -> f32 {
     }
 }
 
-fn position_hud_window(hwnd: HWND, scale: f32) {
-    let w = scale_px(360, scale);
-    let h = scale_px(68, scale);
-    let margin = scale_px(18, scale);
-
-    let mut work: RECT = RECT {
+fn query_target_monitor_and_dpi() -> (RECT, f32) {
+    let mut work = RECT {
         left: 0,
         top: 0,
         right: 1920,
         bottom: 1040,
     };
+    let mut scale = query_dpi_scale();
     unsafe {
-        let _ = SystemParametersInfoW(
-            SPI_GETWORKAREA,
-            0,
-            &mut work as *mut RECT as *mut c_void,
-            0,
-        );
+        let fg = GetForegroundWindow();
+        let hmon = if !fg.is_null() {
+            MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST)
+        } else {
+            MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
+        };
+        if !hmon.is_null() {
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                work = mi.rcWork;
+            } else {
+                let _ = SystemParametersInfoW(
+                    SPI_GETWORKAREA,
+                    0,
+                    &mut work as *mut RECT as *mut c_void,
+                    0,
+                );
+            }
+            type GetDpiForMonitorFn =
+                unsafe extern "system" fn(*mut c_void, u32, *mut u32, *mut u32) -> i32;
+            let shcore = load_system_dll("shcore.dll");
+            if !shcore.is_null() {
+                if let Some(raw) = GetProcAddress(shcore, c"GetDpiForMonitor".as_ptr().cast()) {
+                    let f: GetDpiForMonitorFn = std::mem::transmute(raw);
+                    let mut dpi_x = 96u32;
+                    let mut dpi_y = 96u32;
+                    if f(hmon, 0, &mut dpi_x, &mut dpi_y) == 0 && dpi_x > 0 {
+                        scale = (dpi_x as f32 / 96.0).clamp(1.0, 2.5);
+                    }
+                }
+            }
+        } else {
+            let _ = SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                &mut work as *mut RECT as *mut c_void,
+                0,
+            );
+        }
+    }
+    (work, scale)
+}
+
+fn position_hud_window_on(hwnd: HWND, work: RECT, scale: f32) {
+    let w = scale_px(360, scale);
+    let h = scale_px(68, scale);
+    let margin = scale_px(18, scale);
+    unsafe {
         let x = (work.right - w - margin).max(work.left + 8);
         let y = work.top + margin;
         let _ = SetWindowPos(
@@ -335,19 +376,20 @@ unsafe extern "system" fn hud_wnd_proc(
                         subtitle,
                         active_accent,
                     } => {
+                        let (work, target_dpi) = query_target_monitor_and_dpi();
                         let (alpha, dpi_scale) = {
                             let mut st = cell.borrow_mut();
                             st.title = title;
                             st.subtitle = subtitle;
                             st.active_accent = active_accent;
-                            st.dpi_scale = query_dpi_scale();
+                            st.dpi_scale = target_dpi;
                             st.phase = FadePhase::FadeIn;
                             st.ticks_in_phase = 0;
                             st.alpha = 20;
                             (st.alpha, st.dpi_scale)
                         };
                         let _ = SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
-                        position_hud_window(hwnd, dpi_scale);
+                        position_hud_window_on(hwnd, work, dpi_scale);
                         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                         let _ = InvalidateRect(hwnd, std::ptr::null(), 1);
                         let _ = SetTimer(hwnd, TIMER_FADE, 25, None);

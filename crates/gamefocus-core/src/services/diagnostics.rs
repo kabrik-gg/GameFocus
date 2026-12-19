@@ -193,8 +193,12 @@ impl SystemDiagnosticsService {
 
         // 6. Active Power Plan
         let plans = power_plan_service.get_available_plans();
+        let has_perf_plan = plans.iter().any(|p| {
+            let g = p.guid_string.to_lowercase();
+            g.starts_with("e9a42b02") || g.starts_with("8c5e7fda")
+        });
         let active_plan = plans.into_iter().find(|p| p.is_active);
-        let (pp_status, pp_val, pp_rec, pp_action) = match active_plan {
+        let (pp_status, pp_val, pp_rec, pp_actions) = match active_plan {
             Some(p) => {
                 let g = p.guid_string.to_lowercase();
                 if g.starts_with("a1841308") {
@@ -202,21 +206,28 @@ impl SystemDiagnosticsService {
                         "warn",
                         p.name,
                         "Активна схема «Экономия энергии»: частоты CPU зажаты.",
-                        action("power_plan", true, "Высокая произв.", false),
+                        vec![action("power_plan", true, "Высокая произв.", false)],
                     )
                 } else if g.starts_with("8c5e7fda") || g.starts_with("e9a42b02") {
                     (
                         "ok",
                         p.name,
                         "Используется производительная схема питания.",
-                        action("power_plan", false, "Сбалансированная", false),
+                        vec![action("power_plan", false, "Сбалансированная", false)],
+                    )
+                } else if !has_perf_plan && g.starts_with("381b4222") {
+                    (
+                        "ok",
+                        p.name,
+                        "Modern Standby (S0ix): производительность управляется через сбалансированную схему и режим питания Windows.",
+                        Vec::new(),
                     )
                 } else {
                     (
                         "info",
                         p.name,
                         "Для стабильного frame-time можно переключить на высокую производительность.",
-                        action("power_plan", true, "Высокая произв.", false),
+                        vec![action("power_plan", true, "Высокая произв.", false)],
                     )
                 }
             }
@@ -224,7 +235,7 @@ impl SystemDiagnosticsService {
                 "info",
                 "Не определена".to_string(),
                 "Не удалось прочитать текущую схему электропитания Windows.",
-                action("power_plan", true, "Высокая произв.", false),
+                vec![action("power_plan", true, "Высокая произв.", false)],
             ),
         };
         checks.push(DiagnosticCheckItem {
@@ -233,7 +244,7 @@ impl SystemDiagnosticsService {
             status: pp_status.to_string(),
             current_value: pp_val,
             recommendation: pp_rec.to_string(),
-            actions: vec![pp_action],
+            actions: pp_actions,
         });
 
         // 7. System Timer Resolution

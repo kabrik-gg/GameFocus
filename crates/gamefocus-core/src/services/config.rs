@@ -15,6 +15,16 @@ pub struct ConfigService {
     sync: Arc<Mutex<()>>,
 }
 
+const MAX_IMPORT_JSON_BYTES: u64 = 2 * 1024 * 1024;
+
+fn read_bounded_json_file(file_path: &Path) -> Result<String, String> {
+    let meta = fs::metadata(file_path).map_err(|e| e.to_string())?;
+    if meta.len() > MAX_IMPORT_JSON_BYTES {
+        return Err("Файл слишком большой (максимум 2 МБ).".to_string());
+    }
+    fs::read_to_string(file_path).map_err(|e| e.to_string())
+}
+
 impl ConfigService {
     pub fn new(config_directory: Option<PathBuf>) -> Self {
         let dir = config_directory.unwrap_or_else(default_app_data_dir);
@@ -106,7 +116,7 @@ impl ConfigService {
     }
 
     pub fn read_import(file_path: &Path) -> Result<AppConfig, String> {
-        let json = fs::read_to_string(file_path).map_err(|e| e.to_string())?;
+        let json = read_bounded_json_file(file_path)?;
         let val: serde_json::Value = serde_json::from_str(&json)
             .map_err(|_| "Файл конфигурации пуст или повреждён.".to_string())?;
         let Some(obj) = val.as_object() else {
@@ -191,7 +201,7 @@ impl ConfigService {
     }
 
     pub fn read_profiles_import(file_path: &Path, current: &AppConfig) -> Result<AppConfig, String> {
-        let json = fs::read_to_string(file_path).map_err(|e| e.to_string())?;
+        let json = read_bounded_json_file(file_path)?;
         let val: serde_json::Value = serde_json::from_str(&json)
             .map_err(|_| "Файл профилей пуст или имеет неверный формат.".to_string())?;
         let Some(obj) = val.as_object() else {

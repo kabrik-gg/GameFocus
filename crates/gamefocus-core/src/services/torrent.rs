@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
@@ -15,6 +16,7 @@ pub struct TorrentRecoverySnapshot {
     pub web_ui_url: String,
     pub toggled_alt_speed: bool,
     pub paused_hashes: Vec<String>,
+    pub transmission_paused_hashes: Vec<String>,
     pub transmission_paused_ids: Vec<i64>,
     pub utorrent_original_rates: Option<(i64, i64)>,
 }
@@ -27,15 +29,20 @@ pub struct TorrentControlService {
     engaged_password: Option<String>,
     toggled_alt_speed: bool,
     paused_hashes: Vec<String>,
+    transmission_paused_hashes: Vec<String>,
     transmission_paused_ids: Vec<i64>,
     transmission_session_id: Option<String>,
     utorrent_original_rates: Option<(i64, i64)>,
+    last_engage_failure_utc: Option<DateTime<Utc>>,
+    consecutive_engage_failures: u32,
+    last_failed_target: Option<(String, String)>,
 }
 
 impl TorrentControlService {
     pub fn is_controlled(&self) -> bool {
         self.toggled_alt_speed
             || !self.paused_hashes.is_empty()
+            || !self.transmission_paused_hashes.is_empty()
             || !self.transmission_paused_ids.is_empty()
             || self.utorrent_original_rates.is_some()
     }
@@ -49,24 +56,31 @@ impl TorrentControlService {
             web_ui_url: self.engaged_web_ui_url.clone().unwrap_or_default(),
             toggled_alt_speed: self.toggled_alt_speed,
             paused_hashes: self.paused_hashes.clone(),
+            transmission_paused_hashes: self.transmission_paused_hashes.clone(),
             transmission_paused_ids: self.transmission_paused_ids.clone(),
             utorrent_original_rates: self.utorrent_original_rates,
         })
     }
 
-    pub fn restore_from_snapshot(&mut self, snap: &TorrentRecoverySnapshot, config: &AppConfig) {
+    pub fn hydrate_pending_recovery(&mut self, snap: &TorrentRecoverySnapshot) {
         self.engaged_client_type = Some(snap.client_type.clone());
         // Old journals may contain a query or fragment. Keep the original host and path.
         let saved_endpoint = snap.web_ui_url.split(['?', '#']).next().unwrap_or_default();
         self.engaged_web_ui_url = Some(validate_torrent_url(saved_endpoint).unwrap_or_default());
         self.toggled_alt_speed = snap.toggled_alt_speed;
         self.paused_hashes = snap.paused_hashes.clone();
+        self.transmission_paused_hashes = snap.transmission_paused_hashes.clone();
         self.transmission_paused_ids = snap.transmission_paused_ids.clone();
         self.utorrent_original_rates = snap.utorrent_original_rates;
+    }
+
+    pub fn restore_from_snapshot(&mut self, snap: &TorrentRecoverySnapshot, config: &AppConfig) {
+        self.hydrate_pending_recovery(snap);
         self.restore(config);
     }
 
     pub fn test_connection(&mut self, config: &AppConfig) -> (bool, String) {
+        self.clear_engage_backoff();
         let base_url = match validate_torrent_endpoint(&config.torrent_web_ui_url, config) {
             Ok(url) => url,
             Err(msg) => return (false, msg),
@@ -101,6 +115,27 @@ impl TorrentControlService {
         }
     }
 
+    pub fn clear_engage_backoff(&mut self) {
+        self.last_engage_failure_utc = None;
+        self.consecutive_engage_failures = 0;
+        self.last_failed_target = None;
+    }
+
+    fn is_engage_backed_off(&self, client_type: &str, base_url: &str, now: DateTime<Utc>) -> bool {
+        let Some(failed_at) = self.last_engage_failure_utc else {
+            return false;
+        };
+        let Some((ref prev_client, ref prev_url)) = self.last_failed_target else {
+            return false;
+        };
+        if !prev_client.eq_ignore_ascii_case(client_type) || prev_url != base_url {
+            return false;
+        }
+        let exp = self.consecutive_engage_failures.saturating_sub(1).min(4);
+        let backoff_secs = (10i64 * (1i64 << exp)).min(60);
+        (now - failed_at).num_seconds() < backoff_secs
+    }
+
     pub fn engage(&mut self, config: &AppConfig) -> bool {
         if !config.torrent_control_enabled || self.is_controlled() {
             return false;
@@ -108,6 +143,10 @@ impl TorrentControlService {
         let Ok(base_url) = validate_torrent_endpoint(&config.torrent_web_ui_url, config) else {
             return false;
         };
+        let now = Utc::now();
+        if self.is_engage_backed_off(&config.torrent_client_type, &base_url, now) {
+            return false;
+        }
         let agent = create_agent();
 
         let engaged = if config.torrent_client_type.eq_ignore_ascii_case("Transmission") {
@@ -118,10 +157,22 @@ impl TorrentControlService {
             self.engage_qbittorrent(&agent, &base_url, config)
         };
         if engaged {
+            self.clear_engage_backoff();
             self.engaged_client_type = Some(config.torrent_client_type.clone());
             self.engaged_web_ui_url = Some(base_url);
             self.engaged_username = Some(config.torrent_username.clone());
             self.engaged_password = Some(config.torrent_password.clone());
+        } else {
+            let same_target = self.last_failed_target.as_ref().is_some_and(|(c, u)| {
+                c.eq_ignore_ascii_case(&config.torrent_client_type) && u == &base_url
+            });
+            self.consecutive_engage_failures = if same_target {
+                self.consecutive_engage_failures.saturating_add(1)
+            } else {
+                1
+            };
+            self.last_failed_target = Some((config.torrent_client_type.clone(), base_url));
+            self.last_engage_failure_utc = Some(now);
         }
         engaged
     }
@@ -321,7 +372,7 @@ impl TorrentControlService {
                 agent,
                 base_url,
                 config,
-                r#"{"method":"torrent-get","arguments":{"fields":["id","status"]}}"#,
+                r#"{"method":"torrent-get","arguments":{"fields":["id","hashString","status"]}}"#,
             ) else {
                 return false;
             };
@@ -336,25 +387,30 @@ impl TorrentControlService {
                 return false;
             };
 
-            let mut active_ids = Vec::new();
+            let mut active_hashes = Vec::new();
             for t in torrents {
                 let status = t.get("status").and_then(|s| s.as_i64()).unwrap_or(0);
                 if status != 0 {
-                    if let Some(id) = t.get("id").and_then(|v| v.as_i64()) {
-                        active_ids.push(id);
+                    if let Some(hash) = t
+                        .get("hashString")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        active_hashes.push(hash.to_string());
                     }
                 }
             }
-            if active_ids.is_empty() {
+            if active_hashes.is_empty() {
                 return false;
             }
-            let ids_json = serde_json::to_string(&active_ids).unwrap_or_default();
+            let ids_json = serde_json::to_string(&active_hashes).unwrap_or_default();
             let payload = format!(r#"{{"method":"torrent-stop","arguments":{{"ids":{}}}}}"#, ids_json);
             if self
                 .send_transmission_rpc(agent, base_url, config, &payload)
                 .is_some()
             {
-                self.transmission_paused_ids = active_ids;
+                self.transmission_paused_hashes = active_hashes;
                 return true;
             }
             false
@@ -398,6 +454,21 @@ impl TorrentControlService {
             r#"{"method":"session-set","arguments":{"alt-speed-enabled":false}}"#,
         ).is_some() {
             self.toggled_alt_speed = false;
+        }
+
+        if !self.transmission_paused_hashes.is_empty() {
+            let ids_json =
+                serde_json::to_string(&self.transmission_paused_hashes).unwrap_or_default();
+            let payload = format!(
+                r#"{{"method":"torrent-start","arguments":{{"ids":{}}}}}"#,
+                ids_json
+            );
+            if self
+                .send_transmission_rpc(agent, base_url, config, &payload)
+                .is_some()
+            {
+                self.transmission_paused_hashes.clear();
+            }
         }
 
         if !self.transmission_paused_ids.is_empty() {
@@ -702,7 +773,8 @@ fn has_torrent_credentials(config: &AppConfig) -> bool {
 
 fn create_agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(3))
+        .timeout_connect(Duration::from_millis(750))
+        .timeout(Duration::from_secs(2))
         .redirects(0)
         .try_proxy_from_env(false)
         .resolver(|address: &str| {
